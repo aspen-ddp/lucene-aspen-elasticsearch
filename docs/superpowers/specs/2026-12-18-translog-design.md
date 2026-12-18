@@ -1,6 +1,6 @@
 # Stage 1: the translog in Aspen
 
-Date: 2026-12-18. Status: draft (builder-checked 2026-12-18).
+Date: 2026-12-18. Status: accepted (2026-12-18).
 
 Parent design: `2026-12-17-lucene-aspen-elasticsearch-design.md` ("The fork", change 1; "The plugin", Translog; "Stages",
 1). This document decides what that design left to stage 1: the interface's exact shape, how the Aspen translog fits
