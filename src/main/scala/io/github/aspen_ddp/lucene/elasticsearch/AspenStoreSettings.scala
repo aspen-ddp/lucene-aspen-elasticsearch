@@ -41,7 +41,10 @@ object AspenStoreSettings:
     * replaces. Replicas are refused by `check` and the plugin's update validators instead
     */
   val Enabled: Setting[java.lang.Boolean] =
-    Setting.boolSetting("index.aspen.enabled", false, Setting.Property.IndexScope, Setting.Property.Final)
+    // UnmodifiableOnRestore (a fork change): a restore can neither flip it through index_settings nor remove it, so a
+    // restored index is Aspen exactly when its snapshot's was
+    Setting.boolSetting("index.aspen.enabled", false, Setting.Property.IndexScope, Setting.Property.Final,
+      Setting.Property.UnmodifiableOnRestore)
 
   /** Refuses a replica count above 0 for an Aspen index */
   def checkReplicas(replicas: Int): Unit =

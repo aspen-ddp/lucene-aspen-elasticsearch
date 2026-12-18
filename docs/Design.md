@@ -64,10 +64,16 @@ explains each in full.
   needs of `Translog`, a `TranslogProvider` from `EnginePlugin.getTranslogProvider(IndexSettings)` carried on
   `EngineConfig`, and every shard-level local translog call routed through it; indices without a plugin provider get
   `LocalTranslogProvider`, which runs the code those call sites ran before.
+- **In-sync check for shared-store allocators (implemented, stage 2).** `IndexMetadataUpdater` accepts an
+  existing-store primary with a fresh allocation id for any non-gateway existing-shards allocator, not only
+  `stateless`'s, so the `aspen` allocator's lost and restarted primaries pass its assertion.
+- **Index settings a restore keeps (implemented, stage 2).** `Setting.Property.UnmodifiableOnRestore`: a restore
+  refuses to change or remove such a setting, as it does the core list. `index.aspen.enabled` has it, so a restore
+  cannot turn an index's Aspen store on or off.
 - **Per-index shard roles (planned, stage 3).**
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
-- **Generalised stateless-only checks (planned, stages 2 and 3):** the allocator-name assertion in
-  `IndexMetadataUpdater`, realtime term vectors on search replicas, `Engine.getSegmentInfo`'s visibility.
+- **Generalised stateless-only checks (planned, stage 3):** realtime term vectors on search replicas,
+  `Engine.getSegmentInfo`'s visibility.
 - **Search replicas kept serving while a lost primary is reallocated (planned, stage 3, conditional).**
 - **Non-blocking engine reset (planned, stage 3, probably unneeded).**
 

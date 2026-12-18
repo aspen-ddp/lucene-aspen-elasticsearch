@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** three changes are implemented (sections 4, 5 and 6); the others are planned, in the stages of
+**Status:** four changes are implemented (sections 4 to 7); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
 builds them.
 
@@ -25,9 +25,10 @@ builds them.
 4. [MockNode without ESTestCase](#4-mocknode-without-estestcase)
 5. [The translog provider](#5-the-translog-provider)
 6. [The in-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators)
-7. [New public API at a glance](#7-new-public-api-at-a-glance)
-8. [Compatibility](#8-compatibility)
-9. [Reviewing tips](#9-reviewing-tips)
+7. [Index settings a restore keeps](#7-index-settings-a-restore-keeps)
+8. [New public API at a glance](#8-new-public-api-at-a-glance)
+9. [Compatibility](#9-compatibility)
+10. [Reviewing tips](#10-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -76,6 +77,7 @@ extension points.
 | [MockNode without ESTestCase](#4-mocknode-without-estestcase) | implemented (`Let MockNode start without ESTestCase`) | `MockNode` (test framework) |
 | [Translog provider](#5-the-translog-provider) | implemented (eight commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
 | [In-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators) | implemented (`Accept shared-store primaries in in-sync check`, stage 2) | `IndexMetadataUpdater` |
+| [Index settings a restore keeps](#7-index-settings-a-restore-keeps) | implemented (`Add UnmodifiableOnRestore index setting property`, stage 2) | `Setting.Property`, `RestoreService` |
 | Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
@@ -235,7 +237,47 @@ allocator named `test_shared`: the fresh id becomes the in-sync set) and
 `testExistingStorePrimaryWithFreshAllocationIdStillAssertsForGatewayAllocator` (the gateway allocator still trips the
 assertion). The allocation test package runs unchanged.
 
-## 7. New public API at a glance
+## 7. Index settings a restore keeps
+
+### The problem
+
+A restore request may change index settings (`index_settings`) and remove them (`ignore_index_settings`).
+`RestoreService` refuses this for a fixed list of core settings that describe how the index's data is laid out (the
+number of shards, the index mode, index sorting and others), but a plugin has no way to add its own. The plugin's
+`index.aspen.enabled` decides where an index's data lives: restoring an Aspen index's snapshot with it set to `false`,
+or a plain index's with it set to `true`, creates an index whose settings disagree with its store, which every shard
+then fails to open (the plugin's settings check runs only when a shard is created; a restore runs no plugin hook, and
+settings validators are not an answer, as `IndexMetadataVerifier` archives settings that fail validation on restore
+instead of refusing them).
+
+### The change
+
+A new property, `Setting.Property.UnmodifiableOnRestore`, for index-scoped settings (`Setting` refuses it on any other).
+`RestoreService.updateIndexSettings` refuses to change or remove a setting with it, as it refuses the core list: a
+restore whose `index_settings` names it fails `cannot modify setting [...] on restore`, one whose
+`ignore_index_settings` names it fails `cannot remove setting [...] on restore`, and a wildcard in
+`ignore_index_settings` leaves it in place. The settings are looked up in the node's `IndexScopedSettings`
+(`IndicesService.getIndexScopedSettings`), which holds the plugins' settings.
+
+### Why it is built this way
+
+It is the core list's rule, opened to any setting through the property, as `NotCopyableOnResize` opens resize's rule.
+OpenSearch has a property of the same name with the same meaning. A plugin setting a value the snapshot does not have is
+refused too (the plain index's case), since the setting's absence is as much the snapshot's value as its presence.
+
+### Compatibility
+
+No existing setting has the property, so restores behave exactly as before until a plugin marks one.
+`updateIndexSettings` becomes package-private and takes the `IndexScopedSettings`, for its tests.
+
+### Tests
+
+`RestoreServiceTests`: `testUnmodifiableOnRestoreSettingCannotBeChanged`, `...CannotBeAdded`, `...CannotBeRemoved`
+(including a wildcard that keeps it) and `testOtherIndexSettingsCanBeChangedAndRemoved`, over an `IndexScopedSettings`
+with two test settings; `SettingTests.testRejectNonIndexScopedUnmodifiableOnRestoreSetting`. The plugin's
+`AspenSnapshotSuite` restores with `index.aspen.enabled` flipped both ways and removed: all refused, no index made.
+
+## 8. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -248,8 +290,9 @@ assertion). The allocation test package runs unchanged.
 | `IndexModule` constructor taking a `TranslogProvider` | The old constructor stays, with the local provider |
 | `Store#trimUnsafeCommits(CheckedFunction<String, Long, IOException>)` | The `Path` form is deprecated |
 | `TranslogConfig.hasTranslog(IndexSettings)` | The rule `hasTranslog()` applies, before a shard exists |
+| `Setting.Property.UnmodifiableOnRestore` | An index setting a restore can neither change nor remove |
 
-## 8. Compatibility
+## 9. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -260,8 +303,9 @@ For clusters that do not use these extension points, nothing changes:
   that called `InternalEngine.getTranslog()` (package-private) and needs the concrete class goes through
   `EngineTestCase.getTranslog(Engine)`.
 - **The in-sync check:** an assertion only; indices on the gateway allocator are checked as before.
+- **Index settings a restore keeps:** no existing setting has the new property, so every restore behaves as before.
 
-## 9. Reviewing tips
+## 10. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

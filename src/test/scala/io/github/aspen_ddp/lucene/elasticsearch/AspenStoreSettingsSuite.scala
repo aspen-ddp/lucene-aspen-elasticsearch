@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.cluster.metadata.IndexMetadata
-import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.index.{IndexModule, IndexVersion}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -86,3 +86,8 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     val plugin = AspenPlugin()
     assert(plugin.getSettings.contains(AspenStoreSettings.Enabled))
     assert(AspenStoreSettings.Enabled.hasIndexScope && AspenStoreSettings.Enabled.isFinal)
+
+  test("index.aspen.enabled is final, and a restore can neither change nor remove it"):
+    val properties = AspenStoreSettings.Enabled.getProperties
+    assert(properties.contains(Setting.Property.Final))
+    assert(properties.contains(Setting.Property.UnmodifiableOnRestore))

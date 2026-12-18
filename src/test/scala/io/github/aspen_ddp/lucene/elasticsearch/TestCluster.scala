@@ -76,6 +76,9 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
   /** A client of node `i`, which must be running */
   def client(i: Int = 0): Client = node(i).client()
 
+  /** The root of `fs` snapshot repositories, shared by every node (`path.repo`) */
+  def repoPath: Path = baseDir.resolve("repo")
+
   /** Node `i`'s applied cluster state */
   def state(i: Int = running.head): ClusterState = clusterService(i).state()
 
@@ -172,6 +175,8 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
         (if bootstrap then (0 until dataNodes).map(nodeName) else Seq.empty).asJava)
       .put("discovery.find_peers_interval", "100ms")
       .put("cluster.routing.allocation.disk.threshold_enabled", false)
+      // Every node shares one file system snapshot repository root
+      .put("path.repo", repoPath.toString)
       .put("indices.store.delete.shard.timeout", "1s")
       .put(aspenSettings)
       .put(settings)
