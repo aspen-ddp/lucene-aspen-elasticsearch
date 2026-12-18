@@ -85,8 +85,10 @@ explains each in full.
   replica count change) asks those, so one strategy can give an Aspen index `SEARCH_ONLY` replicas and every other
   index `DEFAULT` copies.
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
-- **Generalised stateless-only checks (planned, stage 3):** realtime term vectors on search replicas,
-  `Engine.getSegmentInfo`'s visibility.
+- **Realtime term vectors keyed on shard role (implemented, stage 3).** A realtime term-vectors request on a copy that
+  is not promotable to primary goes through the primary first, as in stateless mode, instead of reading locally.
+  Realtime multi term vectors is still planned.
+- **Segment reporting for engine subclasses (implemented, stage 3).** `Engine.getSegmentInfo` is `protected final`.
 - **Search replicas kept serving while a lost primary is reallocated (planned, stage 3, conditional).**
 - **Non-blocking engine reset (planned, stage 3, probably unneeded).**
 

@@ -29,9 +29,11 @@ builds them.
 8. [The size alone for shard placement](#8-the-size-alone-for-shard-placement)
 9. [Restored index metadata validators](#9-restored-index-metadata-validators)
 10. [Per-index shard roles](#10-per-index-shard-roles)
-11. [New public API at a glance](#11-new-public-api-at-a-glance)
-12. [Compatibility](#12-compatibility)
-13. [Reviewing tips](#13-reviewing-tips)
+11. [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role)
+12. [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses)
+13. [New public API at a glance](#13-new-public-api-at-a-glance)
+14. [Compatibility](#14-compatibility)
+15. [Reviewing tips](#15-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -83,7 +85,9 @@ extension points.
 | [Index settings a restore keeps](#7-index-settings-a-restore-keeps) | implemented (`Add UnmodifiableOnRestore index setting property`, stage 2) | `Setting.Property`, `RestoreService` |
 | [The size alone for shard placement](#8-the-size-alone-for-shard-placement) | implemented (`Skip data set size in average shard size`, stage 3) | `Store`, `IndexService` |
 | [Restored index metadata validators](#9-restored-index-metadata-validators) | implemented (`Let plugins validate restored index metadata`, stage 3) | `RestoredIndexMetadataValidator`, `ClusterPlugin`, `RestoreService`, `NodeConstruction` |
-| Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
+| [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime term vectors on shard role`, stage 3) | `TransportTermVectorsAction` |
+| [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses) | implemented (`Let engine subclasses report segments`, stage 3) | `Engine` |
+| Realtime multi term vectors keyed on shard role | planned, stage 3 | `TransportShardMultiTermsVectorAction` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
@@ -413,7 +417,67 @@ strategy, two nodes, `special` and `plain` created with one replica (replica all
 are checked); the routing table shows the roles above, and again after the update-settings API raises both to two
 replicas. `ShardRoutingRoleIT` passes unchanged.
 
-## 11. New public API at a glance
+## 11. Realtime term vectors keyed on shard role
+
+### The problem
+
+A realtime term-vectors request reads the document as of now, not as of the last refresh. `TransportTermVectorsAction`
+does that locally, except in stateless mode: a search shard has no translog and an unrefreshed index, so it first sends
+`EnsureDocsSearchableAction` through the primary, which makes the document searchable, and then reads it. The branch is
+taken on `DiscoveryNode.isStateless(settings)`, a property of the node. A `SEARCH_ONLY` copy on a non-stateless node
+(an Aspen index's replica) is in the same position as a stateless search shard, yet it reads locally and may miss a
+document the primary has accepted and not yet refreshed.
+
+### The change
+
+The branch is decided by `mustEnsureDocsSearchable(ShardRouting, boolean stateless)`, package-private and static: true
+in stateless mode, and on any node for a copy whose routing entry is not `isPromotableToPrimary()`. A promotable copy
+outside stateless mode still reads locally.
+
+### Why it is built this way
+
+What the branch needs is a copy that cannot serve the document itself, which is the role, not the node. A copy that
+cannot be promoted has no translog to read from, in stateless mode or not. The stateless flag stays in the condition, so
+nothing changes in stateless mode (where the unpromotable copies are the search shards the branch exists for). The
+decision is a static method so a unit test observes it directly; the action's own paths need a started shard and a
+client.
+
+### Compatibility
+
+Indices whose copies are all promotable, which is every index without `SEARCH_ONLY` roles, behave as before on a
+non-stateless node, and stateless mode is untouched. No wire format change.
+
+### Tests
+
+`TransportTermVectorsActionTests`: `testRealtimeOnUnpromotableShardGoesThroughPrimaryWithoutStateless`,
+`testRealtimeOnPromotableShardStaysLocal` (primary and `DEFAULT` replica) and `testStatelessModeIsUnchanged`.
+
+## 12. Segment reporting for engine subclasses
+
+### The problem
+
+`Engine.getSegmentInfo(SegmentInfos)` and `getSegmentInfo(SegmentInfos, boolean, boolean)` build the `Segment[]` that
+the segments and stats APIs report, from the searcher and a last commit. They are package-private, so an engine in a
+plugin, which has its own commit information, cannot call them and would have to reimplement them.
+
+### The change
+
+Both overloads become `protected final`, with javadoc. Parameters and behaviour are unchanged.
+
+### Why it is built this way
+
+`InternalEngine` and `ReadOnlyEngine` call them from the same package; subclasses elsewhere need the same logic, and
+`final` keeps it from being overridden into something the callers do not expect.
+
+### Compatibility
+
+Visibility only; no behaviour changes.
+
+### Tests
+
+None of their own: the existing segments tests (`EngineTests`, the segments API tests) exercise the methods.
+
+## 13. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -431,8 +495,9 @@ replicas. `ShardRoutingRoleIT` passes unchanged.
 | `RestoredIndexMetadataValidator`, `ClusterPlugin#getRestoredIndexMetadataValidators()` | A plugin's check of each restored index, before the restore changes anything |
 | `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
+| `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
 
-## 12. Compatibility
+## 14. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -450,7 +515,7 @@ For clusters that do not use these extension points, nothing changes:
 - **Per-index shard roles:** the new strategy methods default to the old ones, so a strategy that does not override
   them gives the same roles; the deprecated `updateNumberOfReplicas` forms behave as before.
 
-## 13. Reviewing tips
+## 15. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
