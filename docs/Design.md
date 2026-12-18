@@ -118,8 +118,9 @@ explains each in full.
   - `manage_threads`: Aspen, Netty and Scala's global execution context start threads;
   - `load_native_libraries`: zstd-jni, and Netty's native transports (QUIC's quiche, which Aspen's client needs, and
     epoll);
-  - `files`, read-write under the data path: mirrors and the block cache's disk tier.
-  Installing the plugin lists them for the operator to accept. Elasticsearch accepts the policy (the load check).
+  Files under the data path, for mirrors and the block cache's disk tier, are granted with the stages that write them
+  (4 and 5), not before: each grant needs an observed or documented need (`CLAUDE.md`), and `AspenPluginSuite` pins
+  the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
   Whether each is enough at runtime is shown once the Aspen client runs (stage 2's `check-plugin-aspen.sh`).
 - **No shading.** Unlike OpenSearch's, Elasticsearch's `lib/` holds none of the bundled libraries (protobuf, reactor
   and Netty clashed there), so nothing is shaded (`build.sbt`, `shadedPackages`). zstd-jni is bundled: Elasticsearch's
@@ -142,9 +143,11 @@ off the classpath (with the runner there, Elasticsearch's `Randomness` fails on 
 - and `-Des.set.netty.runtime.available.processors=false`, so several nodes in one JVM do not each set Netty's
   processor count.
 
-On the test classpath, sbt resolves Netty to Aspen's 4.2 rather than Elasticsearch's 4.1, and Elasticsearch's
-transport runs on it. In a real node they do not meet: the transport module and the plugin have their own class
-loaders.
+Elasticsearch's test framework brings its transport with Netty 4.1, and Aspen brings 4.2, which splits `netty-codec`
+into several modules. Left alone, sbt kept 4.1's `netty-codec` and `netty-codec-http` beside 4.2's jars, with classes
+in both, so which copy loaded depended on classpath order. `build.sbt` moves those two to 4.2 for the tests, so the
+test classpath has one Netty line (`TestClasspathSuite` checks it) and Elasticsearch's transport runs on 4.2 there. In
+a real node the two never meet: the transport module and the plugin have their own class loaders.
 
 ## Key trade-offs
 

@@ -91,7 +91,8 @@ standards and is proposable as is, and the plugin never copies Elastic License 2
   the load check finds.
 - **Entitlements** replace the security manager. The zip carries an `entitlement-policy.yaml` granting `ALL-UNNAMED`:
   `outbound_network`, `manage_threads` (Aspen's and Scala's threads), `load_native_libraries` (zstd-jni, Netty's
-  native transports), and `files` read-write relative to the data path (mirrors and the cache's disk tier).
+  native transports); `files` read-write relative to the data path (mirrors and the cache's disk tier) is added with
+  stages 4 and 5, which write there (amended 2026-12-17: no grant before its need).
 - **Licences.** Fork changes are Elasticsearch server code and carry its licences (AGPL-3.0 / SSPL-1.0 / Elastic
   License 2.0); proposing them upstream needs Elastic's contributor agreement. The plugin is LGPL-2.1.
 - **Crash-only**, as in the OpenSearch plugin: no clean-shutdown step is relied on; anything released on close also

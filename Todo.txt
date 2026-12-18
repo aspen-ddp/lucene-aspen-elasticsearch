@@ -53,7 +53,8 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
 
 4. Caches and warming (stage 4)
    Fix: aspen.cache.* (an off-heap block cache with an optional disk tier under the data path), and warming new
-   segments before searches see them, ported from lucene-aspen-opensearch.
+   segments before searches see them, ported from lucene-aspen-opensearch. The disk tier writes under the data path:
+   add the files entitlement (read-write, relative to data) then, with the need it meets.
    Needs from lucene-aspen: nothing new expected.
 
 5. Hot and warm tiers (stage 5)

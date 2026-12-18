@@ -1,11 +1,8 @@
-# Entitlements for every bundled jar (the plugin loads in the unnamed module): Aspen's client connects out to Aspen's
-# hosts; Aspen, Netty and Scala's global execution context start threads; zstd-jni and Netty's native transports
-# (QUIC's quiche, epoll) load native libraries; mirrors and the block cache's disk tier live under the data path
+# Entitlements for every bundled jar (the plugin loads in the unnamed module), each for a need of a bundled library:
+# Aspen's client connects out to Aspen's hosts; Aspen, Netty and Scala's global execution context start threads;
+# zstd-jni and Netty's native transports (QUIC's quiche, which Aspen's client needs, and epoll) load native libraries.
+# Files under the data path (mirrors, the block cache's disk tier) are added with the stages that write them
 ALL-UNNAMED:
   - outbound_network
   - manage_threads
   - load_native_libraries
-  - files:
-      - relative_path: ""
-        relative_to: data
-        mode: read_write

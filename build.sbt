@@ -36,6 +36,13 @@ lazy val root = (project in file(".")).
       "org.scalatest"        %% "scalatest"     % "3.2.18" % Test,
     ),
 
+    // One Netty line on the test classpath. Elasticsearch's test framework brings its transport with Netty 4.1, Aspen
+    // brings 4.2, which splits netty-codec into codec-base and others: left alone, sbt keeps 4.1's netty-codec and
+    // netty-codec-http beside 4.2's jars, with classes in both. These two move to 4.2 (whose netty-codec carries the
+    // split modules), which Elasticsearch's transport runs on in these tests. In a real node the two never meet: the
+    // transport module and this plugin have their own class loaders. TestClasspathSuite checks there is one version
+    dependencyOverrides ++= Seq("netty-codec", "netty-codec-http").map(a => "io.netty" % a % "4.2.19.Final" % Test),
+
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
     Test / fork := true,
     Test / testForkedParallel := true,
