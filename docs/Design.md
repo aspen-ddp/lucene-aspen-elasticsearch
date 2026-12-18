@@ -9,8 +9,8 @@ are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDes
 **Status:** stages 0 to 2 of 5 are implemented, and stage 3's copy-free search replicas
 (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the
 search engine, replica recovery, moves and failures, all implemented, and checked against a real Aspen system by
-`scripts/check-plugin-aspen.sh`); only its copy-free primary relocation is still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
-a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
+`scripts/check-plugin-aspen.sh`); only its copy-free primary relocation is still to come. Stage 0
+(`docs/superpowers/plans/2026-12-17-skeleton.md`): the build, a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
 cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
 over an `AspenLog`, and the engine factory, tested at the engine level. Stage 2
 (`docs/superpowers/specs/2026-12-18-store-design.md`): the `aspen` store, its settings and interim refusals, the

@@ -6,11 +6,11 @@
 #     path on either node has a local index or translog folder;
 #   - creates a one-shard index with one search replica: a search pinned to each node (preference=_only_nodes) finds
 #     every document after a refresh, and no local index or translog folder exists;
-#   - snapshots it into a file system repository and restores it under a new name: green, store type aspen, every
-#     document, writable; a restore changing its store type is refused, creating nothing;
+#   - snapshots the first index into a file system repository and restores it under a new name: green, store type
+#     aspen, every document, writable; a restore changing its store type is refused, creating nothing;
 #   - stops the data node and starts it again: the index green with every document, writable;
-#   - deletes both indices and checks that the master deleted their Aspen indexes (aspen_deletions and the cleaner's log
-#     line);
+#   - deletes the first index and its restore (the replica index is deleted where it is checked) and checks that the
+#     master deleted their Aspen indexes (aspen_deletions and the cleaner's log line);
 #   - fails on any entitlement failure in either node's log, and records the native libraries the node loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
 # Usage: scripts/check-plugin-aspen.sh <elasticsearch-checkout> <aspen-checkout>
@@ -184,8 +184,10 @@ sed 's/^/  /' "$scratch/shards.out"
 # A search replica opens its primary's Aspen index in place: one shard, one replica, so each node holds a copy; after a
 # refresh a search pinned to each node finds every document, and neither node has a local index or translog folder
 curl -s --max-time 120 -XPUT "$h/aspen-replicas" "${json[@]}" \
-  -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":1,"number_of_replicas":1}}' > "$scratch/create-replicas.out"
-grep -q '"acknowledged":true' "$scratch/create-replicas.out" || { cat "$scratch/create-replicas.out"; fail "creating the index with a replica"; }
+  -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":1,"number_of_replicas":1}}' \
+  > "$scratch/create-replicas.out"
+grep -q '"acknowledged":true' "$scratch/create-replicas.out" \
+  || { cat "$scratch/create-replicas.out"; fail "creating the index with a replica"; }
 green aspen-replicas || fail "the index with a replica did not go green"
 rep_uuid="$(uuid_of aspen-replicas)"
 [ -n "$rep_uuid" ] || fail "no index UUID in the replica index's settings"
@@ -208,7 +210,8 @@ for n in check-node check-node-2; do
   [ "$rfound" = "10" ] || fail "a search on $n found '$rfound' documents of the replica index, not 10"
 done
 no_local_folders "$rep_uuid" || fail "a local index or translog folder exists under a replica index's shard path"
-echo "Index $rep_uuid with a replica: both nodes find all 10 documents after a refresh; no local index or translog folder"
+echo "Index $rep_uuid with a replica: both nodes find all 10 documents after a refresh;" \
+  "no local index or translog folder"
 sed 's/^/  /' "$scratch/replica-shards.out"
 curl -s --max-time 60 -XDELETE "$h/aspen-replicas" | grep -q '"acknowledged":true' || fail "deleting the replica index"
 
