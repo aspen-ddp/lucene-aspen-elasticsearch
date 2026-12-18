@@ -72,6 +72,13 @@ explains each in full.
 - **Index settings a restore keeps (implemented, stage 2).** `Setting.Property.UnmodifiableOnRestore`: a restore
   refuses to change or remove such a setting, as it does the core list. `index.aspen.enabled` has it, so a restore
   cannot turn an index's Aspen store on or off.
+- **The size alone for shard placement (implemented, stage 3).** `Store.estimateSizeInBytes`: `IndexService` places a
+  new shard by the average size of the index's shards on the node, on the cluster applier thread, and now reads only
+  their sizes there, not their data-set sizes, which for an Aspen shard means listing its files in Aspen.
+- **Restored index metadata validators (implemented, stage 3).** `ClusterPlugin.getRestoredIndexMetadataValidators`:
+  a plugin checks each index a restore is about to create or replace, against its snapshot, after `index_settings` and
+  `ignore_index_settings` apply and before the cluster state changes; a refusal fails the whole restore. The plugin
+  refuses an Aspen index restored with another store type.
 - **Per-index shard roles (planned, stage 3).**
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
 - **Generalised stateless-only checks (planned, stage 3):** realtime term vectors on search replicas,
@@ -255,9 +262,11 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
 - **Snapshots and restores.** Elasticsearch's own snapshot code reads the primaries' commits from Aspen; a restore under
   a new name writes new Aspen indexes through the store's `AspenDirectory`, and one over the closed original writes
   into its Aspen indexes (same UUID), leaving the documents of the snapshot only. A restore that changes or removes
-  `index.aspen.enabled` is refused by Elasticsearch before any index is made (the fork's `UnmodifiableOnRestore`). A
-  restore that changes `index.store.type` of an Aspen snapshot is not refused there (the store type is a core setting
-  the plugin cannot mark): the index is created and its shards fail on the settings check, leaving a red index.
+  `index.aspen.enabled` is refused by Elasticsearch before any index is made (the fork's `UnmodifiableOnRestore`). One
+  that changes `index.store.type` of an Aspen snapshot's index, or removes it (`ignore_index_settings`), is refused
+  before any index is made by the plugin's restore validator (`AspenStoreSettings.checkRestore`, through the fork's
+  `RestoredIndexMetadataValidator`), naming the index and the store type; the store type of a plain index may still
+  change on restore. Tested in `AspenSnapshotSuite` and against a real Aspen system.
 
 Known gaps, left open (the remedy for the first two is an orphan sweep by the master, deleting any
 `elasticsearch/<uuid>/*` Aspen index whose UUID is neither an index nor pending; it needs lucene-aspen's registry
@@ -269,10 +278,9 @@ listed by prefix):
   node creating a shard from a state older than the deletion, after the cleaner deleted that Aspen index, leaves a
   fresh empty one. Only a node lagging the deletion by more than `cluster.publish.timeout` (30 s), which is removed
   after `cluster.follower_lag.timeout` (90 s), can do so.
-- **A restore changing `index.store.type`, `index.number_of_replicas` or `index.auto_expand_replicas`** of an Aspen
-  snapshot (through `index_settings`) gives a red index rather than a refusal: a restore runs no plugin hook, so the
-  settings check first runs when each shard is created and fails it. The remedy is a fork hook letting plugins validate
-  restored index metadata; stage 3 removes the replica part by lifting the replica refusal.
+- **A restore changing `index.number_of_replicas` or `index.auto_expand_replicas`** of an Aspen snapshot (through
+  `index_settings`) gives a red index rather than a refusal: the settings check first runs when each shard is created
+  and fails it. Lifting the replica refusals, later in stage 3, removes it.
 - **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
   open (up to the 30 s connection wait, then Aspen's `ioTimeout` per step) instead of failing within 10 s as before.
   Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
@@ -332,7 +340,8 @@ listed by prefix):
 - **The real Aspen check.** `scripts/check-plugin-aspen.sh ../elasticsearch ../aspen` bootstraps a one-host Aspen
   system from the Aspen checkout on fixed free ports, installs the zip into two copies of the local distribution, and
   runs two nodes connected to it: an Aspen index of two shards created, indexed and searched with no local `index/` or
-  `translog/` folder; a snapshot and a restore under a new name; a restart of the data node; deletion of both indices
+  `translog/` folder; a snapshot and a restore under a new name, and a restore changing the store type refused with
+  nothing created; a restart of the data node; deletion of both indices
   through the cleaner (`aspen_deletions` and its log line). It fails on any entitlement failure and records the native
   libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
 

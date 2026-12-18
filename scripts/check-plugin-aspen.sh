@@ -5,7 +5,7 @@
 #   - creates an index.aspen.enabled index of two shards, indexes and searches documents, and checks that no shard
 #     path on either node has a local index or translog folder;
 #   - snapshots it into a file system repository and restores it under a new name: green, store type aspen, every
-#     document, writable;
+#     document, writable; a restore changing its store type is refused, creating nothing;
 #   - stops the data node and starts it again: the index green with every document, writable;
 #   - deletes both indices and checks that the master deleted their Aspen indexes (aspen_deletions and the cleaner's log
 #     line);
@@ -206,6 +206,21 @@ no_local_folders "$ruuid" || fail "a local index or translog folder exists under
 curl -s --max-time 60 -XPUT "$h/aspen-restored/_doc/new?refresh=true" "${json[@]}" -d '{"msg":"after restore"}' \
   | grep -q '"result":"created"' || fail "indexing into the restored index"
 echo "Restored index $ruuid from the snapshot: $expected documents, and writable"
+
+# A restore changing the store type is refused by the plugin's restore validator, before any index is made
+code="$(curl -s -o "$scratch/restore-fs.out" -w '%{http_code}' --max-time 120 \
+  -XPOST "$h/_snapshot/check-repo/snap-1/_restore?wait_for_completion=true" "${json[@]}" \
+  -d '{"indices":"aspen-check","rename_pattern":"aspen-check","rename_replacement":"aspen-fs",
+       "index_settings":{"index.store.type":"fs"}}')"
+case "$code" in
+  4*|5*) ;;
+  *) cat "$scratch/restore-fs.out"; fail "a restore changing the store type was not refused (HTTP $code)" ;;
+esac
+grep -q 'index.store.type' "$scratch/restore-fs.out" \
+  || { cat "$scratch/restore-fs.out"; fail "the store type refusal does not name index.store.type"; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$h/aspen-fs")" = "404" ] \
+  || fail "a refused restore created the index aspen-fs"
+echo "A restore changing the store type was refused (HTTP $code), and created nothing"
 
 # A restart of the data node: its shards are placed again at once (on either node), from Aspen alone
 stop "$es2_pid"

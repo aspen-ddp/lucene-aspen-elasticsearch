@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
+import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
 import org.elasticsearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 
 import java.util.concurrent.{Executors, ThreadFactory}
@@ -173,6 +174,13 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
       AspenDirectoryFactory(aspenNode(_), () => aspenConnection.isDefined, aspenConnectWait,
         aspenOpenDirectory))
+
+  /** Refuses, before anything changes, a restore that would give an Aspen index another store type
+    * (`AspenStoreSettings.checkRestore`)
+    */
+  override def getRestoredIndexMetadataValidators: java.util.Collection[RestoredIndexMetadataValidator] =
+    Collections.singletonList[RestoredIndexMetadataValidator]((_, snapshot, restored) =>
+      AspenStoreSettings.checkRestore(snapshot, restored))
 
   /** Refuses moving started shards of Aspen indices until copy-free relocation (`AspenMoveDecider`) */
   override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)

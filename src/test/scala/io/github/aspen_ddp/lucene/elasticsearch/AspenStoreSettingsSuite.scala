@@ -4,11 +4,12 @@ import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.index.{IndexModule, IndexVersion}
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
 
 import java.time.Instant
 import scala.jdk.CollectionConverters.*
 
-class AspenStoreSettingsSuite extends AnyFunSuite:
+class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
   EsLogging.ensure()
 
   private def settings(kv: (String, Any)*): Settings =
@@ -91,3 +92,37 @@ class AspenStoreSettingsSuite extends AnyFunSuite:
     val properties = AspenStoreSettings.Enabled.getProperties
     assert(properties.contains(Setting.Property.Final))
     assert(properties.contains(Setting.Property.UnmodifiableOnRestore))
+
+  /** Index metadata of a one-shard index with `kv` among its settings */
+  private def metadata(kv: (String, Any)*): IndexMetadata =
+    IndexMetadata.builder("idx")
+      .settings(settings((Seq[(String, Any)](
+        IndexMetadata.SETTING_VERSION_CREATED -> IndexVersion.current(),
+        IndexMetadata.SETTING_NUMBER_OF_SHARDS -> 1,
+        IndexMetadata.SETTING_NUMBER_OF_REPLICAS -> 0) ++ kv)*))
+      .build()
+
+  private val aspenStore = store -> "aspen"
+
+  test("checkRestore accepts an Aspen index restored with its store type"):
+    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, aspenStore))
+
+  test("checkRestore refuses an Aspen index restored with another store type, naming it"):
+    val e = intercept[IllegalArgumentException](
+      AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, store -> "fs")))
+    e.getMessage should (include("index.store.type") and include("[fs]") and include("aspen"))
+
+  test("checkRestore refuses an Aspen index restored without its store type"):
+    val e = intercept[IllegalArgumentException](
+      AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled)))
+    e.getMessage should include("index.store.type")
+
+  test("checkRestore accepts any store type change on a plain index"):
+    AspenStoreSettings.checkRestore(metadata(store -> "fs"), metadata(store -> "niofs"))
+    AspenStoreSettings.checkRestore(metadata(store -> "fs"), metadata())
+
+  test("the plugin registers a restore validator that runs checkRestore"):
+    val validators = AspenPlugin().getRestoredIndexMetadataValidators.asScala.toSeq
+    validators should have size 1
+    intercept[IllegalArgumentException](validators.head.validate(null, metadata(enabled, aspenStore),
+      metadata(enabled, store -> "fs")))

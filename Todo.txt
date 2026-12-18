@@ -56,9 +56,8 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    search engine over AspenNrtReaderManager, handlers for StatelessUnpromotableRelocationAction and
    StatelessPrimaryRelocationAction, writer failover by primary term, and their tests.
    First, from stage 2's review (docs/superpowers/specs/2026-12-18-applier-and-restore-design.md): the Aspen directory
-   opened off the cluster applier thread -- DONE; and refuse, before the index is made, a restore whose
-   index_settings change an Aspen snapshot's index.store.type (a fork hook for plugins to validate restored index
-   metadata), which now gives a red index.
+   opened off the cluster applier thread, and a restore changing an Aspen snapshot's index.store.type refused before
+   the index is made (a fork hook for plugins to validate restored index metadata) -- DONE.
    Lift stage 2's interim refusals: replicas (index.number_of_replicas above 0, auto_expand_replicas) and moves
    (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement); revisit the replica default
    the IndexSettingProvider sets (0) once replicas are copy-free.

@@ -27,9 +27,10 @@ builds them.
 6. [The in-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators)
 7. [Index settings a restore keeps](#7-index-settings-a-restore-keeps)
 8. [The size alone for shard placement](#8-the-size-alone-for-shard-placement)
-9. [New public API at a glance](#9-new-public-api-at-a-glance)
-10. [Compatibility](#10-compatibility)
-11. [Reviewing tips](#11-reviewing-tips)
+9. [Restored index metadata validators](#9-restored-index-metadata-validators)
+10. [New public API at a glance](#10-new-public-api-at-a-glance)
+11. [Compatibility](#11-compatibility)
+12. [Reviewing tips](#12-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -80,6 +81,7 @@ extension points.
 | [In-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators) | implemented (`Accept shared-store primaries in in-sync check`, stage 2) | `IndexMetadataUpdater` |
 | [Index settings a restore keeps](#7-index-settings-a-restore-keeps) | implemented (`Add UnmodifiableOnRestore index setting property`, stage 2) | `Setting.Property`, `RestoreService` |
 | [The size alone for shard placement](#8-the-size-alone-for-shard-placement) | implemented (`Skip data set size in average shard size`, stage 3) | `Store`, `IndexService` |
+| [Restored index metadata validators](#9-restored-index-metadata-validators) | implemented (`Let plugins validate restored index metadata`, stage 3) | `RestoredIndexMetadataValidator`, `ClusterPlugin`, `RestoreService`, `NodeConstruction` |
 | Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
@@ -313,7 +315,50 @@ throws; `estimateSizeInBytes` returns its size, and fails once the store is clos
 records every Aspen call made on an applier thread; before this change it recorded `listAll` and `fileLength` from
 `IndexService.getAvgShardSizeInBytes`, and now none.
 
-## 9. New public API at a glance
+## 9. Restored index metadata validators
+
+### The problem
+
+A restore may change index settings (`index_settings`) and remove them (`ignore_index_settings`). Some settings decide
+how a plugin stores an index: an Aspen index restored with `index.store.type` changed or removed is created, and then
+every shard fails, since its data is in Aspen and its store type now says otherwise; the user gets a red index instead
+of an error. `UnmodifiableOnRestore` (section 7) cannot help: `index.store.type` is a core setting, legitimately changed
+on restore for other indices, and the rule is about one combination (an Aspen index's store type), not one setting. No
+plugin code runs on a restore before the index is created. `IndexMetadataRestoreTransformer` does not fit either: it is
+a single service provider (one per node, so not for any plugin), and it runs on the snapshot's metadata before the
+request's settings are applied, so it cannot see the change.
+
+### The change
+
+`RestoredIndexMetadataValidator`, a functional interface: `validate(Snapshot, IndexMetadata snapshotIndexMetadata,
+IndexMetadata restoredIndexMetadata)` throws to refuse. `ClusterPlugin.getRestoredIndexMetadataValidators()` (default
+empty) supplies them; `NodeConstruction` collects every plugin's and passes them to `RestoreService`, which calls each
+for every index in the restore's cluster state update, after `updateIndexSettings` and `verifyIndexMetadata`, before
+any index is put. A `SnapshotRestoreException` from a validator is passed on as it is; any other exception becomes
+`cannot restore index [<name>]: <message>`. One refusal fails the whole restore, and the cluster state is unchanged.
+
+### Why it is built this way
+
+It follows `RepositoryPlugin.addPreRestoreVersionCheck`, the other per-plugin restore check, and `ClusterPlugin`'s
+collections of listeners from every plugin. Running after verification means a validator sees exactly the metadata that
+would be restored. Running inside the cluster state update, like the existing checks there, means a refusal needs no
+undo.
+
+### Compatibility
+
+With no plugin supplying a validator, restores behave as before. `RestoreService`'s constructor gains a last parameter
+(the validators); its callers in this repository (`NodeConstruction` and two test helpers) pass it.
+
+### Tests
+
+`RestoreServiceTests`: `testValidateRestoredIndexMetadataWithoutValidators`, `...Accepting` (the validator sees the
+snapshot's metadata and the restored one with the changed setting), `...Refusing` (the message names the index and the
+reason; a validator's own `SnapshotRestoreException` passes as is). `RestoredIndexMetadataValidatorIT`: a test plugin
+locking a setting refuses a restore changing it, creating no index; refuses a two-index restore with one locked index,
+creating neither; and accepts a restore keeping it. The plugin's `AspenSnapshotSuite` refuses an Aspen index's restore
+with `index.store.type` changed or removed, and accepts a plain index's store type change.
+
+## 10. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -328,8 +373,9 @@ records every Aspen call made on an applier thread; before this change it record
 | `TranslogConfig.hasTranslog(IndexSettings)` | The rule `hasTranslog()` applies, before a shard exists |
 | `Setting.Property.UnmodifiableOnRestore` | An index setting a restore can neither change nor remove |
 | `Store#estimateSizeInBytes()` | A store's size without its data-set size |
+| `RestoredIndexMetadataValidator`, `ClusterPlugin#getRestoredIndexMetadataValidators()` | A plugin's check of each restored index, before the restore changes anything |
 
-## 10. Compatibility
+## 11. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -342,8 +388,10 @@ For clusters that do not use these extension points, nothing changes:
 - **The in-sync check:** an assertion only; indices on the gateway allocator are checked as before.
 - **Index settings a restore keeps:** no existing setting has the new property, so every restore behaves as before.
 - **The size alone for shard placement:** the same size is read; only an unused estimate is skipped.
+- **Restored index metadata validators:** none exist unless a plugin supplies one; `RestoreService`'s constructor gains
+  a parameter.
 
-## 11. Reviewing tips
+## 12. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

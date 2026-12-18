@@ -102,3 +102,30 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
         include("cannot remove setting [index.aspen.enabled] on restore")
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen", "plain")
+
+  atest("a restore changing or removing an Aspen index's store type is refused and creates nothing"):
+    withAspenCluster(2): cluster =>
+      repository(cluster)
+      create(cluster, "aspen", aspenIndex(1))
+      snapshot(cluster, "snap", "aspen")
+      messages(restore(cluster, "snap", Settings.builder().put("index.store.type", "fs").build(),
+        rename = Some("aspen" -> "aspen-fs"), indices = Seq("aspen"))) should
+        (include("cannot restore index [aspen]") and include("index.store.type") and include("[fs]"))
+      messages(cluster.client(cluster.master).admin().cluster().prepareRestoreSnapshot(timeout, "repo", "snap")
+        .setIndices("aspen").setRenamePattern("aspen").setRenameReplacement("aspen-no-store")
+        .setIgnoreIndexSettings("index.store.type").setWaitForCompletion(true).get()) should
+        include("index.store.type")
+      cluster.waitForGreen("aspen")
+      cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
+        Set("aspen")
+
+  atest("a restore of a plain index changing its store type still succeeds"):
+    withAspenCluster(2): cluster =>
+      repository(cluster)
+      create(cluster, "plain", Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0)
+        .build())
+      snapshot(cluster, "snap", "plain")
+      restore(cluster, "snap", Settings.builder().put("index.store.type", "niofs").build(),
+        rename = Some("plain" -> "plain-niofs"), indices = Seq("plain"))
+      cluster.waitForGreen("plain-niofs")
+      settingOf(cluster, "plain-niofs", "index.store.type") shouldBe "niofs"

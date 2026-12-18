@@ -84,6 +84,24 @@ object AspenStoreSettings:
         if !input.keySet.contains(ReplicasKey) then
           additionalSettings.put(ReplicasKey, 0)
 
+  /** Throws if a restore would give an Aspen index's snapshot a store type other than `aspen` (through `index_settings`
+    * or `ignore_index_settings`): such an index would be created, then fail every shard. Run by the plugin's
+    * `RestoredIndexMetadataValidator` (a fork hook) before the restore changes anything. `index.aspen.enabled` itself
+    * cannot change on a restore (`UnmodifiableOnRestore`)
+    *
+    * @param snapshot the index's metadata as snapshotted
+    * @param restored the index's metadata as it would be restored
+    */
+  def checkRestore(snapshot: IndexMetadata, restored: IndexMetadata): Unit =
+    if Enabled.get(snapshot.getSettings) then
+      val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings)
+      if storeType != AspenPlugin.StoreType then
+        throw new IllegalArgumentException(RestoreWithOtherStoreMessage.format(storeType))
+
+  /** Why a restore changing an Aspen index's store type is refused; `%s` is the restored store type */
+  val RestoreWithOtherStoreMessage: String = s"$StoreTypeKey [%s] is not [${AspenPlugin.StoreType}]: an " +
+    s"${Enabled.getKey} index keeps $StoreTypeKey [${AspenPlugin.StoreType}] on restore"
+
   /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses replicas on an Aspen index. For a
     * new index those are its final settings, with the provider's values; an index template's validation may build a
     * temporary index without the provider's values, so an unset store type and allocator are accepted (the provider
