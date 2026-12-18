@@ -6,9 +6,11 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stage 0 of 5 is implemented (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build, a plugin zip
-that installs and loads in the fork's distribution with entitlements enforced, and an in-process test cluster. Nothing
-is stored in Aspen yet: every part below marked planned is still to come, in the stages of
+**Status:** stages 0 and 1 of 5 are implemented. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
+a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
+cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
+over an `AspenLog`, and the engine factory, tested at the engine level. No index can use them yet: the `aspen` store
+type that selects them comes with stage 2. Every part below marked planned is still to come, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`.
 
 ## What it is
@@ -58,8 +60,10 @@ explains each in full.
 - **`MockNode` without `ESTestCase` (implemented).** The test framework's `MockNode` no longer loads `ESTestCase` when
   its settings give a transport port, so this project's tests, which run outside Elasticsearch's randomized runner,
   can start nodes.
-- **Translog provider (planned, stage 1).** A pluggable translog for an engine plugin, and every shard-level local
-  translog call routed through it.
+- **Translog provider (implemented, stage 1).** An `EngineTranslog` interface extracted from what `InternalEngine`
+  needs of `Translog`, a `TranslogProvider` from `EnginePlugin.getTranslogProvider(IndexSettings)` carried on
+  `EngineConfig`, and every shard-level local translog call routed through it; indices without a plugin provider get
+  `LocalTranslogProvider`, which runs the code those call sites ran before.
 - **Per-index shard roles (planned, stage 3).**
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
 - **Generalised stateless-only checks (planned, stages 2 and 3):** the allocator-name assertion in
@@ -76,15 +80,68 @@ explains each in full.
 - **Store (planned, stage 2).** The `aspen` store type: one Aspen client per node, an `AspenDirectory` per shard
   (writer or reader by the shard's routing), restarts that reopen the shard's Aspen index, index deletion, snapshots
   and restores.
-- **Translog (planned, stage 1).** A translog over an `AspenLog`, through the fork's translog provider, with no local
-  files.
-- **Primary engine (planned, stage 1).** Elasticsearch's `InternalEngine` with the Aspen translog, publishing each
-  refresh to Aspen and fencing older writers by its primary term.
+- **Translog (implemented, stage 1).** A translog over an `AspenLog`, through the fork's translog provider, with no
+  local files: see [The translog](#the-translog-implemented-stage-1).
+- **Primary engine (implemented, stage 1).** `AspenEngineFactory`: Elasticsearch's own `InternalEngine`, opened once
+  older writers are fenced by the primary term. Publishing each refresh to Aspen for search replicas comes with stage 3.
+- **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
+  is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
+  Elasticsearch's own apply.
 - **Search engine, recovery and relocation (planned, stage 3).** A read-only engine for search replicas; copy-free
   replica recovery and primary relocation.
 - **Allocation (planned, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the balancer
   places it on any eligible node at once.
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
+
+## The translog (implemented, stage 1)
+
+Ported from lucene-aspen-opensearch's translog (its records, locations over log positions, trim markers, oversized
+operation chunks, snapshots, retention, the global-checkpoint record, locks and failure), onto the fork's
+`EngineTranslog`. The decisions are in `docs/superpowers/specs/2026-12-18-translog-design.md`; where it and this
+section differ, this section is current.
+
+- **Pieces.** `AspenTranslog` is the `EngineTranslog` over an `AspenLog` named `translog` in the shard's
+  `AspenDirectory`, whose history id is the translog UUID. `AspenTranslogProvider` is the `TranslogProvider`: it opens
+  an `AspenTranslog`; reads the newest global-checkpoint record through a read-only walk back from the log's tail;
+  creates an empty translog by setting the directory's lock token to the primary term, taking `write.lock`, writing a
+  global-checkpoint record and trimming before it; reads stats; and trims a closed shard's log (for `NoOpEngine`) by
+  writing a new global-checkpoint record. It refuses a store whose directory is not an `AspenDirectory`.
+- **Records.** Each operation (index, delete, no-op) is one log record; a record larger than the log's limit is split
+  into chunks. Trim markers record `trimOperations`. Global-checkpoint records carry the global checkpoint, the
+  primary term and the generation. An operation's `Translog.Location` carries the generation, the log position packed
+  into `translogLocation` (segment in the high 32 bits, offset in the low 32) and the record's size, so locations order
+  as the log does, across reopens too.
+- **Batched records.** Elasticsearch writes a sub-batch of index operations as one
+  `IndexOperationBatch.TranslogRecord`, whose location covers the whole batch. It is stored as its own record kind,
+  holding Elasticsearch's own serialized form of the batch (no copy of the format), chunked like an operation when it
+  is large. The operation index holds every row with a sequence number (indexed and no-op rows; preflight errors have
+  none), so retention, replay, `getMaxSeqNo` and the persisted-sequence-number consumer see each row.
+  `readOperation(location, rowIndex)` returns one row, a batch read without a row fails as `Translog`'s does, and
+  snapshots yield a batch's rows as single operations.
+- **Generations.** `InternalEngine` decides flushes and trims by generation, where the OpenSearch port used the log
+  segment as the generation and never rolled, which here would leave the flush condition stuck while operations share
+  a segment. So `AspenTranslog` keeps a counter of its own, recorded in every global-checkpoint record. A new translog
+  writes generation 1; on opening, the counter starts one above the newest record's generation, read by the tail walk
+  before `InternalEngine` takes `write.lock` (it asks for the generation first), and raised if the full load of the log
+  finds a higher one. `rollGeneration` increments the counter and then syncs, so the roll's global-checkpoint record
+  carries the new generation and nothing is left to sync after it, as with `Translog`; a sync writes a record when only
+  the generation changed. `shouldRollGeneration` compares the current generation's bytes with
+  `index.translog.generation_threshold_size`. Each indexed operation has its generation, which gives
+  `getMinGenerationForSeqNo` and `sizeInBytesByMinGen`. Generations never go back, which matters because a location
+  can outlive its translog: the engine merges queued syncs by the greatest location, and an engine reset (stage 3) can
+  hand them to a new translog. Retention is by the deletion policy's safe-commit local checkpoint; generations only
+  shape the flush decisions and stats.
+- **Durability.** An append joins the log's open batch; `ensureSynced` waits until a global-checkpoint record after
+  the location is durable in Aspen, so under `index.translog.durability: request` a write is acknowledged only once
+  its batch is. `close` syncs first, as `Translog.close` does.
+- **Fencing.** `AspenEngineFactory` sets the directory's lock token to the config's primary term and takes and
+  releases `write.lock` before `InternalEngine`'s constructor, which reads the last commit and opens the translog before
+  its `IndexWriter` takes `write.lock`: a live older writer could otherwise commit and trim the log after that read,
+  and the new engine would start from a stale commit with operations missing. A higher term takes the lock at once
+  (lucene-aspen's token rule); the same term waits for a crashed writer's lease (the directory's `lockWait`); a lower
+  term fails with `LockSuperseded`. The fenced writer's next append, sync or commit fails; the failure becomes the
+  translog's tragic exception and fails that write. Its engine fails at its next operation, which meets the tragic
+  exception, as with Elasticsearch's translog.
 
 ## Constraints
 
@@ -153,6 +210,13 @@ into several modules. Left alone, sbt kept 4.1's `netty-codec` and `netty-codec-
 in both, so which copy loaded depended on classpath order. `build.sbt` moves those two to 4.2 for the tests, so the
 test classpath has one Netty line (`TestClasspathSuite` checks it) and Elasticsearch's transport runs on 4.2 there. In
 a real node the two never meet: the transport module and the plugin have their own class loaders.
+
+The translog and engine suites drive Elasticsearch's own classes without its test bases: the translog suites drive
+`AspenTranslog` directly, as `TranslogTests` drives `Translog`, and `EngineFixture` builds `InternalEngine` through
+`AspenEngineFactory` the way `EngineTestCase.config` does (a mapper service, a codec, a thread pool, the provider on
+its `EngineConfig`). They cover crash and replay, takeovers by term (including one during the old engine's flush, and
+an engine waiting for a live writer's lease), acknowledgements waiting for durability, batched bulks replayed and read
+by row, generation rolls and trims at flush, and no file under the shard's translog path.
 
 ## Key trade-offs
 

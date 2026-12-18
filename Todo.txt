@@ -6,13 +6,14 @@ shard opening that one index in place; no local file a shard needs. The plan is
 docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md: a plugin plus a small fork of Elasticsearch
 (branch lucene-on-aspen of ../elasticsearch). Stage 0 is built: the build, a plugin zip that loads in the fork's
 distribution with entitlements enforced, an in-process test cluster, and these documents (docs/Design.md,
-docs/ElasticsearchForkDesign.md). Each stage below gets its own spec and plan in docs/superpowers/, updates both
+docs/ElasticsearchForkDesign.md). Stage 1 is built: the fork's translog provider, the translog over an AspenLog and the
+engine factory (docs/superpowers/specs/2026-12-18-translog-design.md). Each stage below gets its own spec and plan in docs/superpowers/, updates both
 documents, and ends tested.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
 
-1. Translog (stage 1)
+1. Translog (stage 1) -- DONE (docs/superpowers/plans/2026-12-18-translog.md)
    Gap: Elasticsearch's InternalEngine writes the concrete, file-based Translog, and shard-level code reads and creates
    local translog files outside the engine (Store.trimUnsafeCommits, IndexShard.readGlobalCheckpointForRecovery,
    StoreRecovery and RecoveryTarget bootstraps, ReadOnlyEngine and NoOpEngine).
@@ -29,7 +30,9 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    node-left delay; auto-expanded replicas and resize targets refused); the aspen directory factory over one Aspen
    client per node, its directories ByteSizeDirectory; the aspen allocator declining every shard; the fork's
    generalised in-sync assertion in IndexMetadataUpdater; restarts; index deletion by the elected master; snapshots and
-   restores; in-process cluster suites; scripts/check-plugin-aspen.sh against a real Aspen system, which also shows
+   restores; in-process cluster suites, which also check that a shard of an Aspen index never creates its local
+   translog/ folder (Elasticsearch's shard path code may still make it: if so, the fork stops it for a plugin
+   provider); scripts/check-plugin-aspen.sh against a real Aspen system, which also shows
    whether the entitlement policy is enough at runtime, and how Elasticsearch's JVM-wide Netty settings
    (io.netty.noUnsafe, noKeySetOptimization, recycler.maxCapacityPerThread=0; docs/Design.md, "Packaging") affect the
    Aspen client there.

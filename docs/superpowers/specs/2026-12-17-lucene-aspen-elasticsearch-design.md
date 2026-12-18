@@ -141,8 +141,10 @@ change), is spotless-formatted, tested in Elasticsearch's own suites, and is
 its own commit with a message that stands alone. `docs/ElasticsearchForkDesign.md` explains each (problem, change, why
 this way, compatibility), as `OpenSearchForkDesign.md` does.
 
-1. **Translog provider** (the largest change; stage 1). `InternalEngine` uses the concrete, file-based `Translog`
-   directly, and shard-level code reads and creates local translog files outside the engine. The fork:
+1. **Translog provider** (the largest change; stage 1; its shape as built is in
+   `2026-12-18-translog-design.md` and `docs/ElasticsearchForkDesign.md`, section 5). `InternalEngine` uses the
+   concrete, file-based `Translog` directly, and shard-level code reads and creates local translog files outside the
+   engine. The fork:
    - extracts the operations `InternalEngine` needs from `Translog` (add, sync and ensure-synced, read by location,
      snapshots, roll and trim by generation, deletion-policy queries, stats, last synced global checkpoint,
      translog UUID, tragic exception) into an interface, implemented by the existing `Translog` unchanged in
