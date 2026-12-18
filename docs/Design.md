@@ -105,8 +105,21 @@ explains each in full.
   restarts that reopen the shard's Aspen index, index deletion, snapshots and restores. Primaries only until stage 3.
 - **Translog (implemented, stage 1).** A translog over an `AspenLog`, through the fork's translog provider, with no
   local files: see [The translog](#the-translog-implemented-stage-1).
-- **Primary engine (implemented, stage 1).** `AspenEngineFactory`: Elasticsearch's own `InternalEngine`, opened once
-  older writers are fenced by the primary term. Publishing each refresh to Aspen for search replicas comes with stage 3.
+- **Primary engine (implemented, stage 1; publishing implemented, stage 3).** `AspenEngineFactory` opens an
+  `AspenPrimaryEngine` once older writers are fenced by the primary term. It is Elasticsearch's own `InternalEngine`
+  through its protected hooks: `createWriter` keeps the `IndexWriter`, and `createInternalReaderManager` adds a refresh
+  listener to the internal reader manager that publishes the writer's point to Aspen (lucene-aspen's
+  `AspenNrtPublisher`, which opens its own NRT reader on the writer) at each internal refresh. Every external refresh
+  runs an internal one first, and a flush refreshes internally, so each refresh a caller sees has published before it
+  returns. Nothing is published while translog recovery is pending: until then the writer holds only the last commit
+  and part of the translog, behind the point the previous writer published, which replicas would otherwise show (points
+  are ordered by writer epoch); the publisher is built, publishing, at the first internal refresh after it. Each point's
+  user data (`CheckpointUserData`, keys as in lucene-aspen-opensearch) carries the processed local checkpoint captured
+  before the refresh (also given as the max sequence number) and the primary term; every commit carries the primary
+  term too (`getCommitExtraUserData`), so whichever of the two a replica shows has its term. A `WriterFenced` publish
+  (another writer took `write.lock`) fails the engine and the refresh; any other publish failure is logged and the next
+  refresh publishes again; failures once the engine is closing are logged at debug. Close, `flushAndClose` and
+  `failEngine` close the publisher, but nothing depends on it: its holds are in the writer and vanish with it.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.

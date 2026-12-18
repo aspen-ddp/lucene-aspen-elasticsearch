@@ -1,0 +1,143 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, WriterFenced}
+import org.apache.lucene.index.{IndexWriter, IndexWriterConfig, SegmentInfos}
+import org.apache.lucene.search.ReferenceManager
+import org.apache.lucene.store.Directory
+import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
+import org.elasticsearch.index.engine.{ElasticsearchReaderManager, EngineConfig, InternalEngine}
+
+import scala.compiletime.uninitialized
+
+/** The engine of an Aspen primary: Elasticsearch's `InternalEngine`, whose every internal refresh also publishes the
+  * writer's point as the index's NRT checkpoint (`AspenNrtPublisher`), which search replicas on other nodes open in
+  * place. Every external refresh runs an internal one first, and a flush refreshes internally, so each refresh a caller
+  * sees has published before it returns. Each point's user data carries `CheckpointUserData`: the processed local
+  * checkpoint captured before the refresh (every operation up to it is in the point) and the primary term at the
+  * publish. Every commit carries the primary term too (`getCommitExtraUserData`), so whichever of the two a replica
+  * shows has its term.
+  *
+  * Nothing is published until the engine's translog recovery is done (`pendingTranslogRecovery`): the publisher is
+  * built, which publishes the writer's point, at the first internal refresh after it. Until then the writer holds only
+  * the last commit and the part of the translog replayed so far, which may be far behind the point the previous writer
+  * published; as checkpoints are ordered by writer epoch, replicas would show it in place of that point.
+  *
+  * A `WriterFenced` publish (another writer took `write.lock`) fails the engine and is rethrown, failing the refresh;
+  * any other publish failure is logged and leaves the refresh successful, the next refresh publishing again. The
+  * publisher is closed first on close and on failure; a publish failing once the engine is stopping is logged at
+  * debug. Nothing depends on the close: the publisher's holds are in the writer, and vanish with it.
+  *
+  * `createWriter` and `createInternalReaderManager` run inside `InternalEngine`'s constructor, before this class's own
+  * initialisers: the fields they set are `uninitialized` (no initialiser resets them), and the publishing state lives
+  * in the listener, built there. Other writers are fenced by `AspenEngineFactory` before this constructor runs. Ported
+  * from lucene-aspen-opensearch's `AspenPrimaryEngine` (its publishing, not its warming, which comes with stage 4)
+  */
+final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(config):
+
+  /** The engine's `IndexWriter`, kept by `createWriter` */
+  private var writer: IndexWriter = uninitialized
+
+  /** Publishes on each internal refresh; set by `createInternalReaderManager` */
+  private var publishing: Publishing = uninitialized
+
+  /** Tests: runs as each point is published, before its record is written; an exception fails that publish */
+  @volatile private[elasticsearch] var beforePublish: () => Unit = () => ()
+
+  override protected def createWriter(directory: Directory, iwc: IndexWriterConfig): IndexWriter =
+    val w = super.createWriter(directory, iwc)
+    writer = w
+    w
+
+  override protected def createInternalReaderManager(reader: ElasticsearchDirectoryReader)
+    : ElasticsearchReaderManager =
+    val manager = super.createInternalReaderManager(reader)
+    val p = new Publishing
+    publishing = p
+    manager.addListener(p)
+    manager
+
+  /** `InternalEngine`'s, plus the primary term, so every commit carries it */
+  override protected def getCommitExtraUserData(localCheckpoint: Long): java.util.Map[String, String] =
+    val data = new java.util.HashMap[String, String](super.getCommitExtraUserData(localCheckpoint))
+    data.put(CheckpointUserData.PrimaryTermKey, engineConfig.getPrimaryTermSupplier.getAsLong.toString)
+    data
+
+  /** The publishing state and the internal reader manager's listener that publishes. Built inside `InternalEngine`'s
+    * constructor, so it reads only what `Engine`'s constructor has set
+    */
+  private final class Publishing extends ReferenceManager.RefreshListener:
+    private val directory: AspenDirectory = AspenTranslogProvider.aspenDirectoryOf(engineConfig.getStore)
+
+    /** Set once the engine begins to close or fail: publishing stops, and its failures are logged at debug */
+    @volatile var stopping = false
+
+    /** The processed local checkpoint the next publish records, captured in `beforeRefresh` */
+    @volatile private var localCheckpoint: Long = 0L
+
+    /** Whether the last publish failed, so the next refresh publishes even if the engine's reader is unchanged */
+    @volatile private var retry = false
+
+    /** Built at the first refresh once translog recovery is done; null until then. Guarded by `this` */
+    private var publisher: AspenNrtPublisher = null
+
+    override def beforeRefresh(): Unit = localCheckpoint = getProcessedLocalCheckpoint
+
+    override def afterRefresh(didRefresh: Boolean): Unit =
+      if didRefresh || retry || synchronized(publisher == null) then publish()
+
+    private def userData(infos: SegmentInfos): java.util.Map[String, String] =
+      beforePublish()
+      CheckpointUserData.encode(localCheckpoint, engineConfig.getPrimaryTermSupplier.getAsLong)
+
+    /** Publishes the writer's newest point, building the publisher (which publishes it) on the first call once
+      * translog recovery is done. Runs inside the internal reader manager's refresh, after `beforeRefresh`
+      */
+    private def publish(): Unit =
+      if !stopping && !pendingTranslogRecovery() then
+        try
+          synchronized:
+            if publisher == null then
+              if !stopping then publisher = new AspenNrtPublisher(writer, directory, Some(userData))
+            else
+              publisher.publish()
+          retry = false
+        catch
+          case e: Exception if stopping || isClosed.get =>
+            logger.debug(s"Publishing the NRT checkpoint of $shardId failed while the engine is closing", e)
+          case e: WriterFenced =>
+            retry = true
+            failEngine("the NRT checkpoint publish was fenced: another writer took over the index", e)
+            // Deliberate: the refresh fails too, so its caller sees the fence. failEngine has logged the failure, and
+            // the caller may log it again
+            throw e
+          case e: Exception =>
+            // A lost lease surfaces as WriterFenced (above); an IllegalStateException that the lock is "not held"
+            // arises only once the engine is closed, which the guard above covers. Anything else (an Aspen I/O
+            // failure) is transient: the next refresh publishes again
+            retry = true
+            logger.warn(s"Publishing the NRT checkpoint of $shardId failed; the next refresh publishes again", e)
+
+    /** Stops publishing and closes the publisher, if built. Never fails: a failure is logged at debug */
+    def close(): Unit =
+      stopping = true
+      synchronized:
+        if publisher != null then
+          try publisher.close()
+          catch case e: Exception => logger.debug(s"Closing the NRT publisher of $shardId", e)
+
+  /** Stops publishing; `publishing` is null if `InternalEngine`'s constructor failed before building it */
+  private def closePublisher(): Unit =
+    if publishing != null then publishing.close()
+
+  override def close(): Unit =
+    closePublisher()
+    super.close()
+
+  /** Flushes (which publishes) and closes, then closes the publisher */
+  override def flushAndClose(): Unit =
+    try super.flushAndClose()
+    finally closePublisher()
+
+  override def failEngine(reason: String, failure: Exception): Unit =
+    closePublisher()
+    super.failEngine(reason, failure)

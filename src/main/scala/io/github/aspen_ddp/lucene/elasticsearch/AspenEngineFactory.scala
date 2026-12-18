@@ -2,10 +2,10 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenDirectory
 import org.apache.lucene.store.LockObtainFailedException
-import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory, InternalEngine}
+import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
 
-/** The engine factory of a shard whose store is in Aspen: Elasticsearch's own `InternalEngine`, once other writers are
-  * fenced. The directory's lock token is set to the config's primary term, and `write.lock` is taken and released: a
+/** The engine factory of a shard whose store is in Aspen: an `AspenPrimaryEngine` (Elasticsearch's `InternalEngine`,
+  * publishing each refresh to Aspen), once other writers are fenced. The directory's lock token is set to the config's primary term, and `write.lock` is taken and released: a
   * writer at a lower term loses the lock at once and its next append or commit fails, and a crashed writer at the same
   * term is waited out (the directory's `lockWait`). This has to happen before `InternalEngine`'s constructor, which
   * reads the last commit and opens the translog before its `IndexWriter` takes `write.lock`: a live old writer could
@@ -25,4 +25,4 @@ final class AspenEngineFactory extends EngineFactory:
       case e: IllegalArgumentException =>
         throw new LockObtainFailedException(s"cannot set the lock token to primary term $term", e)
     config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
-    new InternalEngine(config)
+    new AspenPrimaryEngine(config)

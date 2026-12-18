@@ -112,11 +112,14 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
       .translogProvider(provider)
       .build()
 
+  /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending */
+  def newEngine(): Engine = AspenEngineFactory().newReadWriteEngine(config)
+
   /** Opens an engine on the shard through `AspenEngineFactory` and recovers it from its translog, as
     * `EngineTestCase.createEngine` does
     */
   def openEngine(): Engine =
-    val engine = AspenEngineFactory().newReadWriteEngine(config)
+    val engine = newEngine()
     try
       engine.recoverFromTranslog(new TranslogHandler(mapperService), Long.MaxValue)
       engine
