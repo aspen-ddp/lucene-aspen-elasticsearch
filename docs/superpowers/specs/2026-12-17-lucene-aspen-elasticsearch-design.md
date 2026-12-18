@@ -1,6 +1,6 @@
 # lucene-aspen-elasticsearch: design
 
-Date: 2026-12-17. Status: proposed.
+Date: 2026-12-17. Status: accepted (2026-12-17).
 
 ## Intent
 

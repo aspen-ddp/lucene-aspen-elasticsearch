@@ -1,0 +1,89 @@
+# lucene-aspen-elasticsearch
+
+An Elasticsearch plugin that stores each shard's Lucene index and translog in [Aspen](https://github.com/aspen-ddp/aspen),
+a distributed transactional object store, through the [lucene-aspen](../lucene-aspen) library. Each shard's data
+exists once, in Aspen, which erasure codes or replicates it across its own disks, hosts and sites. Elasticsearch nodes
+are the compute that indexes and searches it: every copy of a shard (the primary, its search replicas, a relocation
+target) opens that one index in place. A node's local disk holds, at most, a cache. Acknowledged writes survive the
+loss of every Elasticsearch node.
+
+It is the Elasticsearch counterpart of [lucene-aspen-opensearch](../lucene-aspen-opensearch), an open-source
+enhancement that anyone can use, and runs on a fork of Elasticsearch whose changes are written as general extension
+points, meant to be proposed upstream. [The fork's design guide](docs/ElasticsearchForkDesign.md) explains each of them
+for reviewers; [the design document](docs/Design.md) describes what is built, its constraints and packaging.
+
+**Status:** stage 0 of 5. The plugin builds, installs and loads in the fork's distribution with Elasticsearch's
+entitlements enforced, and an in-process test cluster runs it. **Nothing is stored in Aspen yet.** The stages still to
+come, in order: the translog in Aspen; the `aspen` store; copy-free replicas, relocation and failover; caches and
+warming; hot and warm tiers ([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages
+build, the same as lucene-aspen-opensearch offers on OpenSearch today.
+
+## Why this exists
+
+### How Elasticsearch deployments are protected today
+
+In stock Elasticsearch a shard's data lives on the local disks of the nodes that serve it. A production deployment
+builds its protection against data loss, and its scale and availability, out of full copies on those disks:
+
+- **Replicas, for durability and availability.** Each replica is a full copy of its shard on another node, kept in
+  step by re-indexing every operation. One or two replicas are usual in production: two or three full copies of
+  everything.
+- **Allocation awareness, for zones and racks.** To survive the loss of an availability zone, copies are spread by
+  `cluster.routing.allocation.awareness.attributes`, which takes a full copy per zone.
+- **RAID, or not, under the copies.** Striped disks lose every shard on a node to one failed drive, each then rebuilt
+  by copying from other nodes; mirrored disks double the raw capacity again.
+- **Headroom on every disk.** Disk-based allocation stops placing shards on a node at the low watermark (85% by
+  default), moves shards off it at the high watermark (90%), and blocks writes to its indices at the flood stage (95%).
+- **Snapshots, for everything else.** Replicas share every mistake, so backups go to a snapshot repository.
+
+So most of what a cluster does besides indexing and searching is moving bytes between nodes: a lost replica is
+rebuilt by copying the whole shard, a relocation copies the whole shard, draining or rebalancing copies every shard it
+moves, and adding search capacity means adding full copies. Searchable snapshots and the frozen tier move older data
+to an object store, but each mounted copy still caches it per node, and they are read-only.
+
+### What Aspen changes
+
+Aspen's storage pools replicate or erasure-code their objects across Aspen's own hosts, and move them between drives,
+machines and data centers while the system runs. Its `RandomAccessReedSolomon` pools let an erasure-coded object be
+appended to and read by byte range, so Lucene files and the translog can be written to erasure-coded storage as they
+are produced. lucene-aspen builds a Lucene `Directory` on it with one fenced writer on any host, any number of readers
+on any hosts that see each refresh, and a durable, fenced operation log. That makes an Elasticsearch shard a *serving
+role* rather than a pile of local files: durability, redundancy and placement become properties of the storage layer,
+and recovering, relocating or adding a copy of a shard is a matter of opening it, not copying it.
+
+## What it will offer an Elasticsearch deployment
+
+- **Less disk for the same failure tolerance.** An erasure-coded pool of width 6 with `k` 4 survives the loss of any 2
+  of its stores at 1.5 times the data's size, where two replicas on striped disks take 3 times, plus headroom.
+- **No RAID on Elasticsearch nodes, and no full local copies required.** A warm node holds nothing a shard needs; a
+  hot node's local copy is a cache that recovery never reads.
+- **Running out of local disk degrades performance; it does not fail.**
+- **One writer per shard, enforced by the storage.** A shard's `write.lock` token is its primary term, so a new
+  primary takes over at once and a stale one fails at its next write: a split never forks the data.
+- **Durability without replicas.** Each acknowledged write (`index.translog.durability: request`) is a fenced append
+  to the shard's log in Aspen.
+- **Replicas for search capacity only.** A replica opens the primary's index read-only and serves searches; it holds
+  no data, receives no writes and copies no files. Replicas are optional: the primary searches too.
+- **Failover in seconds, and moves without copying.** A lost primary is allocated on any node at once; relocations
+  hand the writer role over without copying data.
+
+How this differs from Elasticsearch's own replication model, and its drawbacks (reads that may go over the network,
+an Aspen transaction per durable write, another system to run, a fork), will be documented here stage by stage, as
+lucene-aspen-opensearch's README documents them for OpenSearch.
+
+## Building
+
+The plugin targets a fork of Elasticsearch (branch `lucene-on-aspen` of `../elasticsearch`, 9.7.0-SNAPSHOT) and builds
+against locally published jars:
+
+1. `sbt publishLocal` in `../aspen`, then in `../lucene-aspen`
+2. `JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew publishToMavenLocal localDistro` in `../elasticsearch`
+3. Here: `sbt test` runs the tests (they also need the fork's local distribution, for Elasticsearch's native
+   libraries); `sbt pluginZip` builds `target/lucene-aspen-elasticsearch-<version>.zip`
+
+`scripts/check-plugin-loads.sh ../elasticsearch` checks that the zip installs and loads in the fork's distribution.
+See `CLAUDE.md` and `docs/Design.md` for details.
+
+## License
+
+LGPL-2.1 (`LICENSE`). The fork's changes to Elasticsearch are under Elasticsearch's own licences.

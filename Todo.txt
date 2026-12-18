@@ -1,0 +1,82 @@
+lucene-aspen-elasticsearch: what is left, in order
+
+The goal is parity with lucene-aspen-opensearch (../lucene-aspen-opensearch, its README and docs/Design.md) on
+Elasticsearch: each shard's Lucene index and translog stored once, in Aspen, through lucene-aspen; every copy of a
+shard opening that one index in place; no local file a shard needs. The plan is
+docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md: a plugin plus a small fork of Elasticsearch
+(branch lucene-on-aspen of ../elasticsearch). Stage 0 is built: the build, a plugin zip that loads in the fork's
+distribution with entitlements enforced, an in-process test cluster, and these documents (docs/Design.md,
+docs/ElasticsearchForkDesign.md). Each stage below gets its own spec and plan in docs/superpowers/, updates both
+documents, and ends tested.
+
+lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
+published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
+
+0. lucene-aspen on Elasticsearch's Lucene (decide before stage 3)
+   Gap: lucene-aspen (Lucene 10.6.1) matches on CorruptSegmentInfoException, which Lucene 10.5.2 (the fork's) lacks:
+   on 10.5.2 that match throws NoClassDefFoundError, and lucene-aspen's NRT reader and mirror suites hang
+   (docs/Design.md, "Constraints").
+   Fix, one of: (a) in lucene-aspen, recognise a missing file as the cause of any CorruptIndexException rather than
+   naming the 10.6-only class, so it runs on 10.5 and 10.6 alike, then run its whole suite on both; (b) wait for
+   Elasticsearch main to move to Lucene 10.6; (c) move the fork to Lucene 10.6 (large, and not proposable upstream).
+   Needs from lucene-aspen: (a) is a lucene-aspen change.
+
+1. Translog (stage 1)
+   Gap: Elasticsearch's InternalEngine writes the concrete, file-based Translog, and shard-level code reads and creates
+   local translog files outside the engine (Store.trimUnsafeCommits, IndexShard.readGlobalCheckpointForRecovery,
+   StoreRecovery and RecoveryTarget bootstraps, ReadOnlyEngine and NoOpEngine).
+   Fix: in the fork, a translog provider on EnginePlugin, carried on EngineConfig, with an interface extracted from
+   what InternalEngine needs of Translog (the existing Translog its local implementation), and every shard-level call
+   routed through it. In the plugin, the translog over an AspenLog ported from lucene-aspen-opensearch (records,
+   locations over log positions, trim markers, oversized-op chunks, the global-checkpoint record), the engine plugin,
+   and engine-level tests (crash, takeover, acknowledgements waiting for durability).
+   Needs from lucene-aspen: nothing new expected (AspenLog, lock tokens).
+
+2. Store (stage 2)
+   Gap: no index is stored in Aspen yet.
+   Fix: index.aspen.enabled and an IndexSettingProvider (store type aspen, existing-shards allocator aspen, zero
+   node-left delay; auto-expanded replicas and resize targets refused); the aspen directory factory over one Aspen
+   client per node, its directories ByteSizeDirectory; the aspen allocator declining every shard; the fork's
+   generalised in-sync assertion in IndexMetadataUpdater; restarts; index deletion by the elected master; snapshots and
+   restores; in-process cluster suites; scripts/check-plugin-aspen.sh against a real Aspen system, which also shows
+   whether the entitlement policy is enough at runtime.
+   Needs from lucene-aspen: nothing new expected.
+
+3. Copy-free replicas, relocation and failover (stage 3)
+   Gap: replicas of Aspen indices would copy or re-index, and a primary relocation would copy the shard.
+   Fix: in the fork, per-index shard roles, copy-free relocation of a searchable primary, realtime term vectors on
+   search replicas gated on the role, Engine.getSegmentInfo protected; and, as the stage's spec decides, search
+   replicas kept serving while a lost primary is reallocated, and a non-blocking engine reset. In the plugin, the
+   search engine over AspenNrtReaderManager, handlers for StatelessUnpromotableRelocationAction and
+   StatelessPrimaryRelocationAction, writer failover by primary term, and their tests.
+   Needs from lucene-aspen: nothing new expected.
+
+4. Caches and warming (stage 4)
+   Fix: aspen.cache.* (an off-heap block cache with an optional disk tier under the data path), and warming new
+   segments before searches see them, ported from lucene-aspen-opensearch.
+   Needs from lucene-aspen: nothing new expected.
+
+5. Hot and warm tiers (stage 5)
+   Fix: aspen.node.tier (hot nodes mirror their shards with lucene-aspen's serve-first mirror mode), indices moving
+   between tiers with Elasticsearch's data-tier allocation and ILM as copy-free relocations, and disk accounting
+   through ByteSizeDirectory. The stage's spec decides whether aspen.node.tier defaults from the node's data-tier
+   roles.
+   Needs from lucene-aspen: nothing new expected.
+
+Later:
+
+6. Propose the fork's changes upstream
+   Each as its own pull request with its tests, under Elastic's contributor agreement; then target a stock
+   Elasticsearch release that includes them.
+
+7. Builds for released Elasticsearch 9.x versions
+   A branch of the fork's changes on a release branch, and a plugin built for each version (a classic plugin must
+   match the running version exactly). Once the upstream proposals settle what the changes look like.
+
+8. Shrink, split and clone of Aspen indices
+   Refused in stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters more
+   on Elasticsearch than it did on OpenSearch.
+
+9. Lucene 10.6
+   When Elasticsearch main moves to Lucene 10.6, rebase the fork, rerun everything, and drop the Lucene note in
+   docs/Design.md, "Constraints".
