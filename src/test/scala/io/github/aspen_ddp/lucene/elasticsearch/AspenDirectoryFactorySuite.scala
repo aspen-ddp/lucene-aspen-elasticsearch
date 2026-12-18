@@ -111,11 +111,32 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       try second.listAll() should contain("kept")
       finally second.close()
 
-  atest("a replica's directory is refused until copy-free replicas"):
+  atest("a replica's directory never creates its Aspen index"):
     val n = aspenNode
     blockingly:
-      val e = intercept[IllegalStateException](open(factory(n), indexSettings(), primary = false))
-      e.getMessage should include("copy-free replicas")
+      val settings = indexSettings()
+      val dir = open(factory(n), settings, primary = false)
+      try intercept[IOException](dir.listAll())
+      finally dir.close()
+      settings
+    .flatMap: settings =>
+      AspenIndex.open(client, AspenDirectoryFactory.indexName(settings.getUUID, 0), n.options)(using executionContext)
+        .transform(t => scala.util.Success(t))(using executionContext)
+    .map: t =>
+      t.failed.get shouldBe a[NoSuchIndex]
+
+  atest("a replica's directory sets no lock token"):
+    val n = aspenNode
+    blockingly:
+      val settings = indexSettings(term = 7)
+      val primary = open(factory(n), settings)
+      try primary.listAll()
+      finally primary.close()
+      val dir = open(factory(n), settings, primary = false)
+      try
+        dir shouldBe a[ByteSizeDirectory]
+        aspenOf(dir).lockToken shouldBe 0
+      finally dir.close()
 
   atest("a node without aspen.client.config fails the shard, naming the setting"):
     blockingly:

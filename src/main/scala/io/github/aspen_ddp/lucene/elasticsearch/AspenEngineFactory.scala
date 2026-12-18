@@ -13,12 +13,19 @@ import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
   * and the new engine would start from a stale commit with the operations between it and the trim missing. The lock
   * is taken through the store's directory, so its wrappers see it. See "Pieces" in
   * docs/superpowers/specs/2026-12-18-translog-design.md
+  *
+  * A search replica's config (not promotable to primary) gets an `AspenSearchEngine`, which reads the primary's index
+  * in place: it neither sets a lock token nor takes `write.lock`, so it never fences the primary
   */
 final class AspenEngineFactory extends EngineFactory:
-  /** Fences other writers, then opens the engine. A lock last taken at a higher term fails `LockSuperseded`; a token
-    * the directory refuses (one below its own) fails `LockObtainFailedException`
+  /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
+    * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
+    * replica's engine is opened as is
     */
   override def newReadWriteEngine(config: EngineConfig): Engine =
+    if config.isPromotableToPrimary then newPrimaryEngine(config) else new AspenSearchEngine(config)
+
+  private def newPrimaryEngine(config: EngineConfig): Engine =
     val dir = AspenTranslogProvider.aspenDirectoryOf(config.getStore)
     val term = config.getPrimaryTermSupplier.getAsLong
     try dir.setLockToken(term)

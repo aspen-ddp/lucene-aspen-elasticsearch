@@ -123,8 +123,26 @@ explains each in full.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
-- **Search engine, recovery and relocation (planned, stage 3).** A read-only engine for search replicas; copy-free
-  replica recovery and primary relocation.
+- **Search engine (implemented, stage 3).** For a config not promotable to primary, `AspenEngineFactory` opens an
+  `AspenSearchEngine` without fencing anyone (no lock token, no `write.lock`). Ported from lucene-aspen-opensearch's
+  `AspenReplicaEngine`, it reads the primary's index in place through an `AspenNrtReaderManager` on the shard's own
+  directory, showing the newer of the newest published point and the newest commit, its readers wrapped as
+  `ReadOnlyEngine` wraps them (soft deletes, `ElasticsearchDirectoryReader`), warmed with the config's warmer before
+  they are shown, with the config's internal and external refresh listeners wired. `refreshNeeded` is always true, so
+  the scheduled refresh polls Aspen; `maybeRefresh` does not block, `refresh` does. Sequence-number stats come from the
+  shown point's user data (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint (the data
+  is durable in Aspen). There is no translog (empty stats); writes and `getForUpdate` are refused, and flushes, merges
+  and history operations answered as `ReadOnlyEngine` answers them. A get is answered from the shown point, as
+  `ReadOnlyEngine` answers it: realtime term vectors and gets that end on a replica do so after the primary made the
+  document searchable. `segments` goes through `Engine.getSegmentInfo` (fork change 3). A failed refresh (Aspen
+  unreachable) is logged and keeps the shown reader; it never fails the engine.
+  `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first successful
+  refresh begun after the listener was added whose shown point (a commit's included) carries a primary term at least
+  the one asked; the generation asked is not compared, ordering making it unnecessary (spec: "Search engine"). Adding
+  a listener starts a refresh on the refresh pool; while listeners wait, a failed refresh is retried after a second,
+  so a search-idle shard completes them too; those still waiting when the engine closes fail with
+  `AlreadyClosedException`.
+- **Replica recovery and relocation (planned, stage 3).** Copy-free replica recovery and primary relocation.
 - **Allocation (implemented, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the
   balancer places it on any eligible node at once, and a decider refusing to move started Aspen shards until stage 3.
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
@@ -215,10 +233,12 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
 - **Shard to Aspen index.** `AspenDirectoryFactory` (store type `aspen`) opens, or creates, the Aspen index
   `elasticsearch/<index UUID>/<shard number>`; an index UUID is never reused, so names do not collide across an
   index's lifetime or across clusters sharing an Aspen system. A restore over a closed index keeps its UUID, so it
-  restores into the same Aspen indexes. A replica routing is refused (none exist until stage 3).
+  restores into the same Aspen indexes. A replica routing opens the same index without ever creating it (a replica
+  allocated before its primary's index exists fails, and its allocation is retried) and sets no lock token: a replica
+  never writes.
 - **No Aspen I/O on the cluster applier thread.** `newDirectory` runs there, and a node still applying a cluster state
   after `cluster.follower_lag.timeout` (90 s) is removed from the cluster, its other indices with it. So it only makes
-  its checks (a replica, a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
+  its check (a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
   `AspenPendingDirectory`, whose open runs on the factory's own daemon threads: up to 30 s waiting for the node's
   connection (`aspenConnectWait`; one wait shared by every shard opened meanwhile, so a node given many shards while
   Aspen is unreachable holds one thread for it), then opening or creating the index and its directory, each Aspen step
@@ -402,7 +422,10 @@ The translog and engine suites drive Elasticsearch's own classes without its tes
 `AspenEngineFactory` the way `EngineTestCase.config` does (a mapper service, a codec, a thread pool, the provider on
 its `EngineConfig`). They cover crash and replay, takeovers by term (including one during the old engine's flush, and
 an engine waiting for a live writer's lease), acknowledgements waiting for durability, batched bulks replayed and read
-by row, generation rolls and trims at flush, and no file under the shard's translog path.
+by row, generation rolls and trims at flush, and no file under the shard's translog path. `AspenSearchEngineSuite`
+runs a primary engine and a search engine over two directories of one Aspen index: what the replica shows and when,
+the term-and-generation listener's ordering (a refresh held in flight by the warmer cannot complete a listener added
+after it began), Aspen failing a refresh, and that the replica never locks, sets a token or writes.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting

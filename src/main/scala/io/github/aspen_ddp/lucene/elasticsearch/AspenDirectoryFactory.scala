@@ -30,7 +30,9 @@ import scala.util.Try
   * directory, and sets the directory's lock token to the shard's primary term, so every write the shard makes through
   * it is fenced at that term: Elasticsearch's own writes before the engine starts (an empty store's first commit, a
   * restore's files and new history) as well as the engine's. Every primary placement raises the term in the index
-  * metadata, which is current when the shard is created.
+  * metadata, which is current when the shard is created. A replica's directory reads its primary's index in place: its
+  * open never creates the index (a replica allocated before its primary's index exists fails, and is retried) and sets
+  * no lock token, as a replica never writes nor takes `write.lock`.
   *
   * @param node          the node's Aspen client and options (`AspenPlugin.aspenNode`), waiting at most the given time
   *                      for the connection: `None` on a node without `aspen.client.config`, and an `IOException` while
@@ -66,22 +68,22 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
       s"only with its routing (${shardPath.getShardId})")
 
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath, shardRouting: ShardRouting): Directory =
-    if !shardRouting.primary then
-      throw new IllegalStateException(s"${shardRouting.shardId} is a replica of an index.aspen.enabled index, which " +
-        "has none until copy-free replicas (stage 3)")
     if !configured() then throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage)
     val shard = shardPath.getShardId.id
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shard)
-    val term = indexSettings.getIndexMetadata.primaryTerm(shard)
+    // A replica reads its primary's index in place: it never creates it, nor fences anyone
+    val term = if shardRouting.primary then Some(indexSettings.getIndexMetadata.primaryTerm(shard)) else None
     AspenShardDirectory(AspenPendingDirectory(name, wanted =>
       given ExecutionContext = AspenDirectoryFactory.openers
+      val mayCreate = if shardRouting.primary then wanted else () => false
       connection()
         .map(_.getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage)))
-        .flatMap(n => AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options, wanted),
+        .flatMap(n => AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options, mayCreate),
           openTimeout(n.options)))
         .map: directory =>
           try
-            setLockToken(directory, term)
+            val aspen = aspenOf(directory)
+            term.foreach(aspen.setLockToken)
             directory
           catch
             case e: Throwable =>
@@ -89,9 +91,9 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
               Try(directory.close())
               throw e))
 
-  private def setLockToken(directory: Directory, term: Long): Unit =
+  private def aspenOf(directory: Directory): AspenDirectory =
     FilterDirectory.unwrap(directory) match
-      case dir: AspenDirectory => dir.setLockToken(term)
+      case dir: AspenDirectory => dir
       case other => throw new IllegalStateException(s"Expected an AspenDirectory, got ${other.getClass.getName}")
 
 object AspenDirectoryFactory:
@@ -144,7 +146,8 @@ object AspenDirectoryFactory:
     AspenIndex.open(n.client, name, options)
       .recoverWith:
         case _: NoSuchIndex if !mayCreate() =>
-          Future.failed(new IOException(s"The shard's directory was closed before its Aspen index $name was created"))
+          Future.failed(new IOException(s"The Aspen index $name does not exist, and this shard may not create it: " +
+            "its directory was closed before it was created, or the shard is a replica"))
         case _: NoSuchIndex =>
           AspenIndex.create(n.client, name, n.config, options).recoverWith:
             case _: IndexNameInUse => AspenIndex.open(n.client, name, options)

@@ -1,0 +1,477 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import io.github.aspen_ddp.lucene.AspenNrtReaderManager
+import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, SegmentInfos, SoftDeletesDirectoryReaderWrapper}
+import org.apache.lucene.search.ReferenceManager
+import org.apache.lucene.store.AlreadyClosedException
+import org.elasticsearch.action.ActionListener
+import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest
+import org.elasticsearch.cluster.routing.SplitShardCountSummary
+import org.elasticsearch.common.lucene.Lucene
+import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
+import org.elasticsearch.core.{IOUtils, TimeValue}
+import org.elasticsearch.index.engine.{CompletionStatsCache, Engine, EngineConfig, EngineCreationFailureException,
+  EngineException, SafeCommitInfo, Segment}
+import org.elasticsearch.index.mapper.{DocumentParser, MappingLookup}
+import org.elasticsearch.index.seqno.SeqNoStats
+import org.elasticsearch.index.shard.ShardLongFieldRange
+import org.elasticsearch.index.translog.{Translog, TranslogStats}
+import org.elasticsearch.search.suggest.completion.CompletionStats
+import org.elasticsearch.threadpool.ThreadPool
+
+import java.io.Closeable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.function.{Consumer, Function}
+import scala.compiletime.uninitialized
+import scala.util.control.NonFatal
+
+/** The engine of a search replica of an Aspen index (a config not promotable to primary): it reads the primary's index
+  * in place through an `AspenNrtReaderManager` on the shard's own `AspenDirectory`, showing the newer of the primary's
+  * latest published NRT point and its newest commit. It never writes to the index, takes `write.lock` or sets a lock
+  * token, and receives no operations: it has no translog. Ported from lucene-aspen-opensearch's `AspenReplicaEngine`
+  * onto Elasticsearch's `Engine`, answering each operation it cannot perform as `ReadOnlyEngine` does.
+  *
+  * Readers are wrapped as `ReadOnlyEngine` wraps them (soft deletes applied, then `ElasticsearchDirectoryReader`), by a
+  * `ReferenceManager` over the Aspen manager that both searcher scopes use, warmed with the config's warmer before they
+  * are shown, and on which the config's internal and external refresh listeners are wired. `refresh` refreshes it
+  * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight), and `refreshNeeded` is always true,
+  * so the scheduled refresh polls Aspen. Sequence-number state comes from the shown point's user data
+  * (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint, the data being durable in Aspen.
+  * A failing refresh is logged at warn and keeps what was shown: Aspen being unreachable never fails the engine.
+  *
+  * `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first refresh
+  * that begins after the listener was added, succeeds, and shows a point whose primary term is at least the one asked
+  * (a point with no term counts as `UNKNOWN_PRIMARY_TERM`). The generation asked is not compared: every request that
+  * waits on a replica is sent after the primary's refresh or flush returned, which published first, so any refresh
+  * begun afterwards shows that point or a newer one (see "Search engine" in
+  * docs/superpowers/specs/2026-12-18-search-replicas-design.md). Adding a listener starts a blocking refresh on the
+  * refresh pool; while listeners wait, a failed refresh is retried after `RetryDelay`, so a search-idle shard that is
+  * not polled still completes them once Aspen answers. Listeners still waiting when the engine closes fail with
+  * `AlreadyClosedException`.
+  *
+  * Closing closes the reader manager. Nothing depends on it: the readers' open files are registered under the
+  * directory's lease, which expires on its own
+  */
+final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
+  import AspenSearchEngine.*
+
+  /** Tests: runs as each refresh begins to read Aspen; an exception fails that refresh */
+  @volatile private[elasticsearch] var beforeAspenRefresh: () => Unit = () => ()
+
+  /** What the shown point holds */
+  @volatile private var shown: Shown = uninitialized
+
+  /** The newest commit, read at open and whenever the shown point changes */
+  @volatile private var lastCommitted: SegmentInfos = uninitialized
+
+  /** How many times the shown point changed: a refresh reports whether it did */
+  private val changes = new AtomicLong()
+
+  // Set once by the constructor; volatile so other threads see them, as final fields would be seen
+  @volatile private var readerManager: SearchReaderManager = uninitialized
+  @volatile private var completionStatsCache: CompletionStatsCache = uninitialized
+
+  /** Guards `begun`, `waiting` and `listenersClosed` */
+  private val listenersLock = new Object
+
+  /** How many refreshes have begun */
+  private var begun = 0L
+
+  /** The term-and-generation listeners still waiting, newest first */
+  private var waiting: List[Waiting] = Nil
+
+  /** Set as the engine closes: listeners added later fail at once */
+  private var listenersClosed = false
+
+  /** Whether a retry of a failed refresh is scheduled for waiting listeners */
+  private val retryScheduled = new AtomicBoolean()
+
+  // The refresh in progress: written under the reader manager's refresh lock only
+  private var ticket = 0L
+  private var succeeded = false
+
+  store.incRef()
+  private var aspenManager: AspenNrtReaderManager = null
+  try
+    lastCommitted = store.readLastCommittedSegmentsInfo()
+    aspenManager = new AspenNrtReaderManager(AspenTranslogProvider.aspenDirectoryOf(store))
+    readerManager = new SearchReaderManager(aspenManager)
+    shown = withReader(Shown.of)
+    // First, so the listeners after it see the state of the point they are told of
+    readerManager.addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit =
+        listenersLock.synchronized:
+          begun += 1
+          ticket = begun
+        succeeded = false
+      override def afterRefresh(didRefresh: Boolean): Unit = if didRefresh then shownChanged()
+    )
+    completionStatsCache = new CompletionStatsCache(() => acquireSearcher("completion_stats"))
+    readerManager.addListener(completionStatsCache)
+    config.getExternalRefreshListener.forEach(l => readerManager.addListener(l))
+    config.getInternalRefreshListener.forEach(l => readerManager.addListener(l))
+    // Last, so a completed listener's caller finds every other listener told of the point
+    readerManager.addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit = ()
+      override def afterRefresh(didRefresh: Boolean): Unit = if succeeded then completeListeners(ticket)
+    )
+  catch
+    case NonFatal(e) =>
+      IOUtils.closeWhileHandlingException(Option(readerManager).getOrElse(aspenManager))
+      store.decRef()
+      throw new EngineCreationFailureException(shardId, "failed to open the search engine of an Aspen replica", e)
+
+  /** Runs `body` on the shown reader */
+  private def withReader[T](body: DirectoryReader => T): T =
+    val reader = readerManager.acquire()
+    try body(reader)
+    finally readerManager.release(reader)
+
+  /** Warms a new reader before it is shown; a failure is logged and the reader shown anyway */
+  private def warm(reader: ElasticsearchDirectoryReader): Unit =
+    try config.getWarmer.warm(reader)
+    catch
+      case NonFatal(e) =>
+        if !isClosed.get then logger.warn(s"Warming a new reader of $shardId failed", e)
+
+  /** The shown point changed: reads its state, and the newest commit again (kept if the read fails) */
+  private def shownChanged(): Unit =
+    changes.incrementAndGet()
+    shown = withReader(Shown.of)
+    try lastCommitted = store.readLastCommittedSegmentsInfo()
+    catch
+      case NonFatal(e) =>
+        if !isClosed.get then logger.warn(s"Reading the newest commit of $shardId failed; keeping the previous", e)
+
+  /** Completes the listeners waiting since before refresh `ticket`, which succeeded, if the shown term suffices */
+  private def completeListeners(ticket: Long): Unit =
+    val s = shown
+    val term = s.primaryTerm.getOrElse(Engine.UNKNOWN_PRIMARY_TERM)
+    val ready = listenersLock.synchronized:
+      val (done, rest) = waiting.partition(w => w.after < ticket && term >= w.minPrimaryTerm)
+      waiting = rest
+      done
+    ready.reverse.foreach: w =>
+      try w.listener.onResponse(java.lang.Long.valueOf(s.generation))
+      catch case NonFatal(e) => logger.warn(s"A primary term and generation listener of $shardId failed", e)
+
+  private def hasWaiting: Boolean = listenersLock.synchronized(waiting.nonEmpty)
+
+  /** Runs a refresh of the reader manager while the engine is open (a close waits for it). A failure is logged and
+    * keeps the shown reader, unless the engine is closed; while listeners wait, a retry is scheduled
+    */
+  private def refreshing(source: String, blocking: Boolean): Unit =
+    val ref = acquireEnsureOpenRef()
+    try
+      if blocking then readerManager.maybeRefreshBlocking()
+      else readerManager.maybeRefresh(): Unit
+    catch
+      case e: AlreadyClosedException if isClosed.get => throw e
+      case NonFatal(e) =>
+        logger.warn(s"Refreshing $shardId ($source) failed; the shown reader stays", e)
+        retryLater()
+    finally ref.close()
+
+  /** A blocking refresh for waiting listeners, on the refresh pool */
+  private def refreshForListeners(): Unit =
+    try
+      config.getThreadPool.executor(ThreadPool.Names.REFRESH).execute(() =>
+        try refreshing("primary_term_and_generation", blocking = true)
+        catch
+          case e: AlreadyClosedException => logger.debug(s"$shardId closed before its listeners' refresh", e)
+          case NonFatal(e) => logger.warn(s"The listeners' refresh of $shardId failed", e))
+    catch
+      case NonFatal(e) =>
+        logger.warn(s"Starting a refresh of $shardId for its listeners failed; retrying", e)
+        retryLater()
+
+  /** Schedules a listeners' refresh after `RetryDelay`, if listeners wait and none is scheduled */
+  private def retryLater(): Unit =
+    if hasWaiting && !isClosed.get && retryScheduled.compareAndSet(false, true) then
+      try
+        config.getThreadPool.schedule(() =>
+          retryScheduled.set(false)
+          refreshForListeners(), RetryDelay, config.getThreadPool.generic())
+        : Unit
+      catch
+        case NonFatal(e) =>
+          retryScheduled.set(false)
+          logger.warn(s"Scheduling a refresh of $shardId for its listeners failed", e)
+
+  private def refreshResult(before: Long): Engine.RefreshResult =
+    val s = shown
+    new Engine.RefreshResult(changes.get != before, s.primaryTerm.getOrElse(Engine.UNKNOWN_PRIMARY_TERM), s.generation)
+
+  override def refresh(source: String): Engine.RefreshResult =
+    val before = changes.get
+    refreshing(source, blocking = true)
+    refreshResult(before)
+
+  override def maybeRefresh(source: String, listener: ActionListener[Engine.RefreshResult]): Unit =
+    ActionListener.completeWith(listener, () =>
+      val before = changes.get
+      refreshing(source, blocking = false)
+      refreshResult(before))
+
+  override def refreshNeeded(): Boolean = true
+
+  override def addPrimaryTermAndGenerationListener(minPrimaryTerm: Long, minGeneration: Long,
+                                                   listener: ActionListener[java.lang.Long]): Unit =
+    val added = listenersLock.synchronized:
+      if listenersClosed then
+        false
+      else
+        waiting = Waiting(minPrimaryTerm, begun, listener) :: waiting
+        true
+    if added then
+      refreshForListeners()
+    else
+      listener.onFailure(new AlreadyClosedException(s"$shardId engine is closed", failedEngine.get))
+
+  override protected def getReferenceManager(scope: Engine.SearcherScope)
+    : ReferenceManager[ElasticsearchDirectoryReader] = readerManager
+
+  /** From the shown point, as `ReadOnlyEngine` answers: a get that follows the primary's refresh finds what it shows */
+  override def get(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
+                   splitShardCountSummary: SplitShardCountSummary,
+                   searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
+    getFromSearcher(get, acquireSearcher("get", Engine.SearcherScope.EXTERNAL, splitShardCountSummary,
+      searcherWrapper), false)
+
+  override def getForUpdate(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
+                            searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
+    throw new UnsupportedOperationException(NoOperations)
+
+  override def getLastCommittedSegmentInfos: SegmentInfos = lastCommitted
+
+  override def getHistoryUUID: String = lastCommitted.getUserData.get(Engine.HISTORY_UUID_KEY)
+
+  override def getWritingBytes: Long = 0
+
+  override def getIndexThrottleTimeInMillis: Long = 0
+
+  override def isThrottled: Boolean = false
+
+  override def trimOperationsFromTranslog(belowTerm: Long, aboveSeqNo: Long): Unit = ()
+
+  override def index(index: Engine.Index): Engine.IndexResult = throw new UnsupportedOperationException(NoOperations)
+
+  override def delete(delete: Engine.Delete): Engine.DeleteResult =
+    throw new UnsupportedOperationException(NoOperations)
+
+  override def noOp(noOp: Engine.NoOp): Engine.NoOpResult = throw new UnsupportedOperationException(NoOperations)
+
+  override def isTranslogSyncNeeded: Boolean = false
+
+  override def asyncEnsureTranslogSynced(location: Translog.Location, listener: Consumer[Exception]): Unit =
+    listener.accept(null)
+
+  override def asyncEnsureGlobalCheckpointSynced(globalCheckpoint: Long, listener: Consumer[Exception]): Unit =
+    listener.accept(null)
+
+  override def syncTranslog(): Unit = ()
+
+  override def acquireHistoryRetentionLock(): Closeable = () => ()
+
+  override def countChanges(source: String, fromSeqNo: Long, toSeqNo: Long): Int = 0
+
+  override def newChangesSnapshot(source: String, fromSeqNo: Long, toSeqNo: Long, requiredFullRange: Boolean,
+                                  singleConsumer: Boolean, accessStats: Boolean, maxChunkSize: Long)
+    : Translog.Snapshot = Translog.Snapshot.EMPTY
+
+  /** As `ReadOnlyEngine`: only when nothing would need replaying */
+  override def hasCompleteOperationHistory(reason: String, startingSeqNo: Long): Boolean =
+    startingSeqNo > shown.maxSeqNo
+
+  /** Nothing is retained here: the history is the primary's */
+  override def getMinRetainedSeqNo: Long = shown.localCheckpoint + 1
+
+  override def getTranslogStats: TranslogStats = new TranslogStats()
+
+  override def getTranslogLastWriteLocation: Translog.Location = new Translog.Location(0, 0, 0)
+
+  override def getMaxSeqNo: Long = shown.maxSeqNo
+
+  override def getProcessedLocalCheckpoint: Long = shown.localCheckpoint
+
+  override def getPersistedLocalCheckpoint: Long = shown.localCheckpoint
+
+  override def getSeqNoStats(globalCheckpoint: Long): SeqNoStats =
+    val s = shown
+    new SeqNoStats(s.maxSeqNo, s.localCheckpoint, globalCheckpoint)
+
+  /** The shown point's local checkpoint: what it holds is durable in Aspen */
+  override def getLastSyncedGlobalCheckpoint: Long = shown.localCheckpoint
+
+  override def getIndexBufferRAMBytesUsed: Long = 0
+
+  override def segments(): java.util.List[Segment] = java.util.Arrays.asList(getSegmentInfo(lastCommitted)*)
+
+  override def segments(includeVectorFormatsInfo: Boolean, includeAutoCalibration: Boolean)
+    : java.util.List[Segment] =
+    java.util.Arrays.asList(getSegmentInfo(lastCommitted, includeVectorFormatsInfo, includeAutoCalibration)*)
+
+  override def writeIndexingBuffer(): Unit = ()
+
+  override def shouldPeriodicallyFlush(): Boolean = false
+
+  /** As `ReadOnlyEngine`: nothing to flush, answered with the newest commit's generation */
+  override protected def flushHoldingLock(force: Boolean, waitIfOngoing: Boolean,
+                                          listener: Engine.FlushResultListener): Unit =
+    listener.onResponse(new Engine.FlushResult(false, lastCommitted.getGeneration))
+
+  override def trimUnreferencedTranslogFiles(): Unit = ()
+
+  override def shouldRollTranslogGeneration(): Boolean = false
+
+  override def rollTranslogGeneration(): Unit = ()
+
+  /** As `ReadOnlyEngine`: refused if it would merge the shown point's segments, a no-op otherwise */
+  override def forceMerge(flush: Boolean, maxNumSegments: Int, onlyExpungeDeletes: Boolean,
+                          forceMergeUUID: String): Unit =
+    if maxNumSegments != ForceMergeRequest.Defaults.MAX_NUM_SEGMENTS then
+      val segments = withReader(r => AspenNrtReaderManager.segmentInfos(r).size)
+      if maxNumSegments < segments then
+        throw new UnsupportedOperationException(s"force merge is not supported on a search replica, target max " +
+          s"number of segments[$maxNumSegments], current number of segments[$segments]")
+
+  /** The newest commit, read now; nothing keeps its files but the primary's deletion policy */
+  override def acquireLastIndexCommit(flushFirst: Boolean): Engine.IndexCommitRef =
+    store.incRef()
+    try
+      val commit = Lucene.getIndexCommit(store.readLastCommittedSegmentsInfo(), store.directory())
+      new Engine.IndexCommitRef(commit, () => store.decRef())
+    catch
+      case NonFatal(e) =>
+        store.decRef()
+        throw new EngineException(shardId, "Unable to read the newest commit", e)
+
+  override def acquireSafeIndexCommit(): Engine.IndexCommitRef = acquireLastIndexCommit(false)
+
+  override def getSafeCommitInfo: SafeCommitInfo =
+    val committed = lastCommitted
+    new SafeCommitInfo(CheckpointUserData.decode(committed.getUserData).localCheckpoint, committed.totalMaxDoc)
+
+  override protected def closeNoLock(reason: String, closedLatch: CountDownLatch): Unit =
+    if isClosed.compareAndSet(false, true) then
+      try
+        failWaiting()
+        IOUtils.close(readerManager)
+      catch case NonFatal(e) => logger.warn(s"Closing the reader manager of $shardId failed", e)
+      finally
+        try store.decRef()
+        finally closedLatch.countDown()
+
+  /** Fails every waiting listener; later ones fail at once */
+  private def failWaiting(): Unit =
+    val failed = listenersLock.synchronized:
+      listenersClosed = true
+      val w = waiting
+      waiting = Nil
+      w
+    failed.reverse.foreach: w =>
+      try w.listener.onFailure(new AlreadyClosedException(s"$shardId engine is closed", failedEngine.get))
+      catch case NonFatal(e) => logger.warn(s"A primary term and generation listener of $shardId failed", e)
+
+  override def activateThrottling(): Unit = ()
+
+  override def deactivateThrottling(): Unit = ()
+
+  override def suspendThrottling(): Unit = ()
+
+  override def resumeThrottling(): Unit = ()
+
+  override def restoreLocalHistoryFromTranslog(runner: Engine.TranslogRecoveryRunner): Int = 0
+
+  override def fillSeqNoGaps(primaryTerm: Long): Int = 0
+
+  /** As `ReadOnlyEngine`: runs `runner` over an empty snapshot */
+  override def recoverFromTranslog(runner: Engine.TranslogRecoveryRunner, recoverUpToSeqNo: Long,
+                                   listener: ActionListener[Void]): Unit =
+    ActionListener.completeWith(listener, () =>
+      val ref = acquireEnsureOpenRef()
+      try
+        try runner.run(this, Translog.Snapshot.EMPTY)
+        catch
+          case NonFatal(e) => throw new EngineException(shardId, "failed to recover from empty translog snapshot", e)
+        null
+      finally ref.close())
+
+  override def skipTranslogRecovery(): Unit = ()
+
+  override def maybePruneDeletes(): Unit = ()
+
+  override def updateMaxUnsafeAutoIdTimestamp(newTimestamp: Long): Unit = ()
+
+  override def getMaxSeqNoOfUpdatesOrDeletes: Long = shown.maxSeqNo
+
+  override def advanceMaxSeqNoOfUpdatesOrDeletes(maxSeqNoOfUpdatesOnPrimary: Long): Unit = ()
+
+  /** Unknown, as `InternalEngine` answers: the shown point changes */
+  override def getRawFieldRange(field: String): ShardLongFieldRange = ShardLongFieldRange.UNKNOWN
+
+  override def completionStats(fieldNamePatterns: String*): CompletionStats =
+    completionStatsCache.get(fieldNamePatterns*)
+
+  /** The readers Elasticsearch searches: each reader of `inner`, its soft deletes applied, wrapped in an
+    * `ElasticsearchDirectoryReader`, as `ReadOnlyEngine` wraps its reader. A refresh refreshes `inner` and wraps its
+    * reader if it changed, warming it before it is shown. Each wrapper owns one reference to the reader of `inner` it
+    * wraps, released when it closes. Closing closes `inner`
+    */
+  private final class SearchReaderManager(inner: AspenNrtReaderManager)
+      extends ReferenceManager[ElasticsearchDirectoryReader]:
+    current = wrap(inner.acquire())
+
+    /** Wraps `reader`, taking over the reference acquired on it */
+    private def wrap(reader: DirectoryReader): ElasticsearchDirectoryReader =
+      try ElasticsearchDirectoryReader.wrap(new SoftDeletesDirectoryReaderWrapper(reader, Lucene.SOFT_DELETES_FIELD),
+        shardId)
+      catch
+        case e: Throwable =>
+          inner.release(reader)
+          throw e
+
+    /** The reader of `inner` under a wrapper of `wrap` */
+    private def unwrap(reader: ElasticsearchDirectoryReader): DirectoryReader =
+      reader.getDelegate.asInstanceOf[FilterDirectoryReader].getDelegate
+
+    override protected def refreshIfNeeded(old: ElasticsearchDirectoryReader): ElasticsearchDirectoryReader =
+      beforeAspenRefresh()
+      inner.maybeRefreshBlocking()
+      val next = inner.acquire()
+      if next.eq(unwrap(old)) then
+        inner.release(next)
+        succeeded = true
+        null
+      else
+        val wrapped = wrap(next)
+        warm(wrapped)
+        succeeded = true
+        wrapped
+
+    override protected def decRef(reference: ElasticsearchDirectoryReader): Unit = reference.decRef()
+
+    override protected def tryIncRef(reference: ElasticsearchDirectoryReader): Boolean = reference.tryIncRef()
+
+    override protected def getRefCount(reference: ElasticsearchDirectoryReader): Int = reference.getRefCount
+
+    override protected def afterClose(): Unit = inner.close()
+
+object AspenSearchEngine:
+  val NoOperations: String = "a search replica of an Aspen index receives no operations"
+
+  /** How long after a failed refresh waiting listeners' refresh is tried again */
+  val RetryDelay: TimeValue = TimeValue.timeValueSeconds(1)
+
+  /** A term-and-generation listener, added when `after` refreshes had begun */
+  private final case class Waiting(minPrimaryTerm: Long, after: Long, listener: ActionListener[java.lang.Long])
+
+  /** The state of a shown point, from its user data: a published point's or a commit's */
+  private final case class Shown(localCheckpoint: Long, maxSeqNo: Long, primaryTerm: Option[Long], generation: Long)
+
+  private object Shown:
+    def of(reader: DirectoryReader): Shown =
+      val infos = AspenNrtReaderManager.segmentInfos(reader)
+      val d = CheckpointUserData.decode(infos.getUserData)
+      Shown(d.localCheckpoint, d.maxSeqNo, d.primaryTerm, infos.getGeneration)

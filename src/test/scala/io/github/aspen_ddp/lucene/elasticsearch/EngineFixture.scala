@@ -77,12 +77,19 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     val uuid = provider.createEmptyTranslog(shard.context, SequenceNumbers.NO_OPS_PERFORMED, primaryTerm.get, null)
     shard.store.associateIndexWithNewTranslog(uuid)
 
-  def config: EngineConfig =
+  def config: EngineConfig = configured(promotable = true, warmer = null)
+
+  /** The config of a search replica's engine on the shard (not promotable to primary), warming each new reader with
+    * `warmer` (none if null)
+    */
+  def searchConfig(warmer: Engine.Warmer = null): EngineConfig = configured(promotable = false, warmer)
+
+  private def configured(promotable: Boolean, warmer: Engine.Warmer): EngineConfig =
     EngineConfig.builder()
       .shardId(shard.shardId)
       .threadPool(threadPool)
       .indexSettings(shard.indexSettings)
-      .warmer(null)
+      .warmer(warmer)
       .store(shard.store)
       .mergePolicy(new TieredMergePolicy())
       .analyzer(new StandardAnalyzer())
@@ -104,13 +111,17 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
       .snapshotCommitSupplier(IndexModule.DEFAULT_SNAPSHOT_COMMIT_SUPPLIER)
       .relativeTimeInNanosSupplier(() => System.nanoTime())
       .indexCommitListener(null)
-      .promotableToPrimary(true)
+      .promotableToPrimary(promotable)
       .mapperService(mapperService)
       .engineResetLock(new EngineResetLock())
       .mergeMetrics(MergeMetrics.NOOP)
       .indexDeletionPolicyWrapper(Function.identity())
       .translogProvider(provider)
       .build()
+
+  /** Opens a search replica's engine on the shard through `AspenEngineFactory` */
+  def newSearchEngine(warmer: Engine.Warmer = null): Engine =
+    AspenEngineFactory().newReadWriteEngine(searchConfig(warmer))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending */
   def newEngine(): Engine = AspenEngineFactory().newReadWriteEngine(config)
