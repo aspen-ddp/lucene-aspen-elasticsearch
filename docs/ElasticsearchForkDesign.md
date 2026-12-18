@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** two changes are implemented (sections 4 and 5); the others are planned, in the stages of
+**Status:** three changes are implemented (sections 4, 5 and 6); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
 builds them.
 
@@ -24,9 +24,10 @@ builds them.
 3. [Map of the changeset](#3-map-of-the-changeset)
 4. [MockNode without ESTestCase](#4-mocknode-without-estestcase)
 5. [The translog provider](#5-the-translog-provider)
-6. [New public API at a glance](#6-new-public-api-at-a-glance)
-7. [Compatibility](#7-compatibility)
-8. [Reviewing tips](#8-reviewing-tips)
+6. [The in-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators)
+7. [New public API at a glance](#7-new-public-api-at-a-glance)
+8. [Compatibility](#8-compatibility)
+9. [Reviewing tips](#9-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -74,7 +75,8 @@ extension points.
 |---|---|---|
 | [MockNode without ESTestCase](#4-mocknode-without-estestcase) | implemented (`Let MockNode start without ESTestCase`) | `MockNode` (test framework) |
 | [Translog provider](#5-the-translog-provider) | implemented (eight commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
-| Generalised stateless-only checks | planned, stages 2 and 3 | `IndexMetadataUpdater`, `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
+| [In-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators) | implemented (`Accept shared-store primaries in in-sync check`, stage 2) | `IndexMetadataUpdater` |
+| Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
@@ -194,7 +196,46 @@ to put the translog. Stateless mode keeps local files and replicates them, which
   with its translog UUID. `IndexShardTestCase` has a `translogProvider` field for the shards a test creates.
 - Every existing server, test framework and stateless test runs unchanged on the local provider.
 
-## 6. New public API at a glance
+## 6. The in-sync check for shared-store allocators
+
+### The problem
+
+When a primary is initialized with an allocation id outside the shard's in-sync set, `IndexMetadataUpdater` treats it
+as a forced allocation and asserts that it recovers either from a snapshot or, for an index whose
+`index.allocation.existing_shards_allocator` is `stateless`, from an existing store. An allocator for stores shared
+between nodes places a lost primary on any node, with a fresh allocation id, and its recovery opens the one shared
+copy (`EXISTING_STORE`). The plugin's `aspen` allocator does exactly that, and under `-ea` (every test run) the
+assertion fails on the first lost or restarted primary.
+
+### The change
+
+The assertion's helper is keyed on the allocator kind instead of a name: an existing-store recovery is accepted when
+the index's existing-shards allocator is anything but the gateway allocator (`GatewayAllocator.ALLOCATOR_NAME`). The
+in-sync set then becomes the new allocation id, as it already did for `stateless`.
+
+### Why it is built this way
+
+Only the gateway allocator promises to start an existing-store primary on an in-sync copy (it fetches the nodes' shard
+listings and picks one). Any other allocator decides by its own rules, which for a shared store include starting the
+primary anywhere. A declaration on `ExistingShardsAllocator` would have to be threaded from `AllocationService` into
+`MutableRoutingAllocation`'s updater for an assertion alone; the allocator setting is already on the index metadata the
+updater reads, and it is private, so only a plugin (or Elasticsearch) sets it. The hard-coded `stateless` name leaves
+server code.
+
+### Compatibility
+
+Only assertion behaviour changes, and only for indices on a non-gateway allocator: `stateless` keeps the behaviour it
+had; searchable snapshots' allocator, whose primaries recover from snapshots, is now also accepted for an existing-store
+reset that the assertion would have failed before. Indices on the gateway allocator are checked exactly as before.
+
+### Tests
+
+`IndexMetadataUpdaterTests.testExistingStorePrimaryWithFreshAllocationIdAcceptedForNonGatewayAllocator` (an
+allocator named `test_shared`: the fresh id becomes the in-sync set) and
+`testExistingStorePrimaryWithFreshAllocationIdStillAssertsForGatewayAllocator` (the gateway allocator still trips the
+assertion). The allocation test package runs unchanged.
+
+## 7. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -208,7 +249,7 @@ to put the translog. Stateless mode keeps local files and replicates them, which
 | `Store#trimUnsafeCommits(CheckedFunction<String, Long, IOException>)` | The `Path` form is deprecated |
 | `TranslogConfig.hasTranslog(IndexSettings)` | The rule `hasTranslog()` applies, before a shard exists |
 
-## 7. Compatibility
+## 8. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -218,8 +259,9 @@ For clusters that do not use these extension points, nothing changes:
   `InternalEngine` that override them; in this repository there are stateless's `IndexEngine` and a few tests. Code
   that called `InternalEngine.getTranslog()` (package-private) and needs the concrete class goes through
   `EngineTestCase.getTranslog(Engine)`.
+- **The in-sync check:** an assertion only; indices on the gateway allocator are checked as before.
 
-## 8. Reviewing tips
+## 9. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
