@@ -17,6 +17,8 @@ import scala.concurrent.{ExecutionContext, Future, blocking}
 abstract class AspenElasticsearchSuite extends IntegrationTestSuite:
   // Silences logging in the forked test JVM, as Aspen's suites do
   TestLoggingConfig
+  // Elasticsearch's classes log from their static initializers
+  EsLogging.ensure()
 
   override def testIda: IDA = RandomAccessReedSolomon(5, 3, 4, 64)
 

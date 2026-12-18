@@ -16,10 +16,10 @@ import org.elasticsearch.test.DummyShardLock
 import java.nio.file.{Files, Path}
 import java.util.function.LongSupplier
 
-/** A shard of a one-shard index, its `Store` over `dir`, and a `TranslogConfig` over a scratch path that the Aspen
-  * translog must leave empty. `dir` is usually an `AspenDirectory`; the fixture does not close it, nor the store (whose
-  * close would close `dir`). `close` deletes the scratch path. Built by hand: Elasticsearch's own helpers for index
-  * settings need `ESTestCase`, which these tests leave out
+/** A shard of a one-shard index, its `Store` over `dir`, and a `TranslogConfig` whose path, under a scratch shard
+  * directory, the Aspen translog must never create. `dir` is usually an `AspenDirectory`; the fixture does not close it,
+  * nor the store (whose close would close `dir`). `close` deletes the scratch directory. Built by hand: Elasticsearch's
+  * own helpers for index settings need `ESTestCase`, which these tests leave out
   *
   * @param settings index settings added to the fixture's own
   */
@@ -41,8 +41,11 @@ final class ShardFixture(dir: Directory, settings: Settings = Settings.EMPTY) ex
 
   val store: Store = new Store(shardId, indexSettings, dir, new DummyShardLock(shardId))
 
-  /** The translog path Elasticsearch would use; nothing may be written there */
-  val translogPath: Path = Files.createTempDirectory("aspen-translog-scratch")
+  /** The shard's directory, as Elasticsearch's shard path */
+  val shardPath: Path = Files.createTempDirectory("aspen-shard-scratch")
+
+  /** The translog path Elasticsearch would use, not created: nothing may be written there */
+  val translogPath: Path = shardPath.resolve("translog")
 
   val translogConfig: TranslogConfig =
     new TranslogConfig(shardId, translogPath, indexSettings, BigArrays.NON_RECYCLING_INSTANCE)
@@ -65,14 +68,17 @@ final class ShardFixture(dir: Directory, settings: Settings = Settings.EMPTY) ex
       .translogProvider(provider)
       .build()
 
-  /** The files under the scratch translog path */
+  /** The files under the translog path, if it exists */
   def translogFiles: Seq[Path] =
-    val s = Files.list(translogPath)
-    try s.toArray.toSeq.map(_.asInstanceOf[Path])
-    finally s.close()
+    if !Files.exists(translogPath) then
+      Seq.empty
+    else
+      val s = Files.list(translogPath)
+      try s.toArray.toSeq.map(_.asInstanceOf[Path])
+      finally s.close()
 
-  /** Deletes the scratch translog path and anything in it */
-  override def close(): Unit = IOUtils.rm(translogPath)
+  /** Deletes the scratch shard directory and anything in it */
+  override def close(): Unit = IOUtils.rm(shardPath)
 
 object ShardFixture:
   val IndexName = "aspen-index"
