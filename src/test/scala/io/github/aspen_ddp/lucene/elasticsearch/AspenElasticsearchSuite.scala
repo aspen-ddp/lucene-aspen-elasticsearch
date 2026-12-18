@@ -3,13 +3,14 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestLoggingConfig}
 import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
-import io.github.aspen_ddp.lucene.{AspenIndex, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexConfig}
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.IOUtils
 import org.elasticsearch.plugins.Plugin
 
 import java.nio.file.Files
 import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.concurrent.duration.*
 
 /** Base of the suites that run against an in-memory Aspen system. The pool stores objects with a RandomAccessReedSolomon
   * IDA, as lucene-aspen requires (append and range reads).
@@ -48,3 +49,32 @@ abstract class AspenElasticsearchSuite extends IntegrationTestSuite:
         try body(cluster)
         finally cluster.close()
       finally IOUtils.rm(dir)
+
+  /** The directory options of test clusters' shards: the nodes' own (`AspenNode.directoryOptions`), with leases of
+    * `leaseExpiry` (3 s by default, so a crashed node's lease runs out within a test; no shorter, as renewals have
+    * stalled for 1.5 s under the whole test run's load) and lucene-aspen's renewal interval scaled to it
+    */
+  def clusterOptions(leaseExpiry: FiniteDuration = 3.seconds): DirectoryOptions =
+    val o = AspenNode.directoryOptions("test-cluster")
+    o.copy(leaseExpiry = leaseExpiry, leaseRenewInterval = leaseExpiry / 3,
+      lockWait = leaseExpiry + leaseExpiry / 3)
+
+  /** Runs `body` on a `TestCluster` of `nodes` nodes over this test's in-memory Aspen system (shard indexes on the test
+    * pool, with `chunkSize` chunks), in a scratch directory; then closes the cluster, forgets the system's registration
+    * and deletes the directory. All of it runs `blockingly`, so the in-memory system keeps running
+    */
+  def withAspenCluster[T](nodes: Int, options: DirectoryOptions = clusterOptions(), chunkSize: Int = 64 * 1024,
+                          settings: Settings = Settings.EMPTY, nodeSettings: Int => Settings = _ => Settings.EMPTY,
+                          plugins: Seq[Class[? <: Plugin]] = Seq.empty)
+                         (body: TestCluster => T): Future[T] =
+    given ExecutionContext = executionContext
+    val systemId = TestAspenSystems.register(client, IndexConfig(poolAllocatorId, poolAllocatorId, chunkSize), options)
+    blockingly:
+      val dir = Files.createTempDirectory("aspen-test-cluster")
+      try
+        val cluster = TestCluster(nodes, dir, settings, nodeSettings, plugins, Some(systemId))
+        try body(cluster)
+        finally cluster.close()
+      finally
+        TestAspenSystems.unregister(systemId)
+        IOUtils.rm(dir)

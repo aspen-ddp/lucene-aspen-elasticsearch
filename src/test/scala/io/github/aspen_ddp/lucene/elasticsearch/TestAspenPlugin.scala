@@ -1,0 +1,211 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.lucene.{AspenDirectory, DirectoryOptions, IndexConfig}
+import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexOutput, Lock}
+import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.env.Environment
+import org.elasticsearch.node.Node
+
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+
+/** `AspenPlugin` for in-process test clusters: a node's `AspenNode` is built over the in-memory Aspen system that the
+  * node setting `aspen.test.system` names in `TestAspenSystems`, instead of a client opened from
+  * `aspen.client.config`. That setting must still be non-empty (any value) for the plugin to connect at all, and the
+  * `aspen.index.*` allocator settings must parse: `TestCluster` sets them. The index configuration and options come
+  * from the registry, with leases naming the node's id. Releasing a node never shuts down the shared client.
+  *
+  * Each shard's `AspenDirectory` is wrapped in a `TestAspenSystems.CrashableDirectory`, registered under the system
+  * and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`)
+  */
+class TestAspenPlugin extends AspenPlugin:
+  /** The node's settings, kept by `newAspenNode` for `aspenOpenDirectory` */
+  @volatile private var nodeSettings: Settings = Settings.EMPTY
+
+  override def getSettings: java.util.List[Setting[?]] =
+    (super.getSettings.asScala.toSeq :+ TestAspenPlugin.SystemSetting).asJava
+
+  override protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
+    nodeSettings = settings
+    val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
+    Some(new AspenNode(system.client, system.config, system.options.copy(holder = nodeId))(
+      using system.executionContext))
+
+  override protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions)
+      : Future[Directory] =
+    val systemId = TestAspenPlugin.SystemSetting.get(nodeSettings)
+    val nodeName = Node.NODE_NAME_SETTING.get(nodeSettings)
+    super.aspenOpenDirectory(node, name, options).map(TestAspenSystems.track(systemId, nodeName, _))(
+      using node.executionContext)
+
+  override protected def aspenRetryFloor: FiniteDuration = 200.millis
+
+  override protected def aspenConnectWait: FiniteDuration = 10.seconds
+
+object TestAspenPlugin:
+  /** The id, in `TestAspenSystems`, of the in-memory Aspen system the node uses */
+  val SystemSetting: Setting[String] = Setting.simpleString("aspen.test.system", Setting.Property.NodeScope)
+
+/** The in-memory Aspen systems test clusters' nodes use, by id: global, as each node's plugin is instantiated by
+  * Elasticsearch and finds its system only through its settings
+  */
+object TestAspenSystems:
+  /** A registered system: its client, the configuration of shard indexes created in it, the directories' options
+    * (`holder` is replaced by each node's id), and the `ExecutionContext` of the nodes' directories
+    */
+  final case class System(client: AspenClient, config: IndexConfig, options: DirectoryOptions,
+                          executionContext: ExecutionContext)
+
+  private val systems = new ConcurrentHashMap[String, System]()
+
+  /** Registers a system, returning its id for `aspen.test.system`. The directories run on `ec`: in an
+    * `AspenElasticsearchSuite`, the suite's `executionContext`, the one the in-memory system itself runs on
+    */
+  def register(client: AspenClient, config: IndexConfig, options: DirectoryOptions)(using ec: ExecutionContext)
+      : String =
+    val id = UUID.randomUUID().toString
+    systems.put(id, System(client, config, options, ec))
+    id
+
+  def get(id: String): System =
+    val s = systems.get(id)
+    if s == null then
+      throw new IllegalStateException(s"No in-memory Aspen system registered as \"$id\"")
+    s
+
+  /** Forgets a system, and the directories its nodes opened, once its cluster is closed */
+  def unregister(id: String): Unit =
+    systems.remove(id)
+    directories.keySet.removeIf(_._1 == id)
+    lockWaits.keySet.removeIf(_._1 == id)
+    gates.keySet.removeIf(_._1 == id)
+
+  /** The message of the `IOException` a crashed node's directory fails every write with */
+  val CrashedMessage = "simulated crash: this node's directory no longer writes"
+
+  /** The directories nodes opened and have not closed, by system id and node name */
+  private val directories = new ConcurrentHashMap[(String, String), ConcurrentLinkedQueue[CrashableDirectory]]()
+
+  /** How long each `write.lock` taken through a node's directories took to obtain, by system id and node name */
+  private val lockWaits = new ConcurrentHashMap[(String, String), ConcurrentLinkedQueue[FiniteDuration]]()
+
+  /** Wraps the `AspenDirectory` a node's directory factory returned, and registers it under the node's name */
+  def track(systemId: String, nodeName: String, dir: Directory): Directory =
+    val aspen = dir match
+      case d: AspenDirectory => d
+      case other => throw new IllegalStateException(s"Expected an AspenDirectory, got ${other.getClass.getName}")
+    val wrapped = new CrashableDirectory(aspen, (systemId, nodeName))
+    directories.computeIfAbsent((systemId, nodeName), _ => new ConcurrentLinkedQueue()).add(wrapped)
+    wrapped
+
+  /** Makes node `nodeName` of system `systemId` behave, from now on, as a process that has died: each of its open
+    * directories stops renewing its leases, fails every write (so closing the node commits nothing; deletes are dropped
+    * silently), and no longer releases anything on close (neither the directory nor a lock obtained through it). The
+    * `AspenDirectory`s are left open, their `write.lock` fences held under leases that expire `leaseExpiry` after their
+    * last renewal. The node's translog reaches the same `AspenDirectory` unwrapped, so it too keeps the fence.
+    * Directories the node opens later (after a restart) are not affected. Returns the crashed directories
+    */
+  def crash(systemId: String, nodeName: String): Seq[CrashableDirectory] =
+    val open = directories.remove((systemId, nodeName))
+    if open == null then
+      Seq.empty
+    else
+      val crashed = open.asScala.toSeq
+      crashed.foreach(_.crash())
+      crashed
+
+  /** How long each `write.lock` node `nodeName` of `systemId` obtained took, oldest first */
+  def writeLockWaits(systemId: String, nodeName: String): Seq[FiniteDuration] =
+    Option(lockWaits.get((systemId, nodeName))).map(_.asScala.toSeq).getOrElse(Seq.empty)
+
+  /** Holds up the next `write.lock` obtain through one node's directories, for a test to act while the node is about
+    * to take the lock (`afterObtain` false: held before the obtain) or holds it (`afterObtain` true: held once it is
+    * obtained, before `obtainLock` returns). `reached` counts down when the obtain is held; `open` lets it go on. Held
+    * at most `limit`, so a test that fails never leaves a node's thread blocked for good
+    */
+  final class LockGate(val afterObtain: Boolean, limit: FiniteDuration = 60.seconds):
+    val reached = new CountDownLatch(1)
+    private val opened = new CountDownLatch(1)
+
+    def open(): Unit = opened.countDown()
+
+    /** Waits until an obtain is held, failing after `timeout` */
+    def awaitReached(timeout: FiniteDuration): Unit =
+      if !reached.await(timeout.toMillis, TimeUnit.MILLISECONDS) then
+        throw new AssertionError(s"no write.lock obtain reached the gate within $timeout")
+
+    private[TestAspenSystems] def hold(): Unit =
+      reached.countDown()
+      opened.await(limit.toMillis, TimeUnit.MILLISECONDS)
+
+  /** One-shot gates on nodes' next `write.lock` obtain, by system id and node name */
+  private val gates = new ConcurrentHashMap[(String, String), LockGate]()
+
+  /** Holds up the next `write.lock` obtain through node `nodeName`'s directories (see `LockGate`) */
+  def gateWriteLock(systemId: String, nodeName: String, afterObtain: Boolean): LockGate =
+    val gate = new LockGate(afterObtain)
+    gates.put((systemId, nodeName), gate)
+    gate
+
+  /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
+  final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
+    @volatile private var crashed = false
+
+    private[TestAspenSystems] def crash(): Unit =
+      crashed = true
+      aspen.stopLeaseRenewal()
+
+    private def ensureAlive(): Unit =
+      if crashed then
+        throw new IOException(CrashedMessage)
+
+    override def obtainLock(name: String): Lock =
+      val gate = if name == AspenDirectory.WriteLock then Option(gates.remove(key)) else None
+      gate.filterNot(_.afterObtain).foreach(_.hold())
+      val start = java.lang.System.nanoTime()
+      val lock = in.obtainLock(name)
+      if name == AspenDirectory.WriteLock then
+        val waited = (java.lang.System.nanoTime() - start).nanos
+        lockWaits.computeIfAbsent(key, _ => new ConcurrentLinkedQueue()).add(waited)
+      gate.filter(_.afterObtain).foreach(_.hold())
+      new Lock:
+        override def close(): Unit =
+          if !crashed then
+            lock.close()
+
+        override def ensureValid(): Unit = lock.ensureValid()
+
+    override def createOutput(name: String, context: IOContext): IndexOutput =
+      ensureAlive()
+      in.createOutput(name, context)
+
+    override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
+      ensureAlive()
+      in.createTempOutput(prefix, suffix, context)
+
+    override def sync(names: java.util.Collection[String]): Unit =
+      ensureAlive()
+      in.sync(names)
+
+    override def syncMetaData(): Unit =
+      ensureAlive()
+      in.syncMetaData()
+
+    override def rename(source: String, dest: String): Unit =
+      ensureAlive()
+      in.rename(source, dest)
+
+    /** A dead process deletes nothing, but quietly: the writer's rollback on close would warn of a failed delete */
+    override def deleteFile(name: String): Unit =
+      if !crashed then
+        in.deleteFile(name)
+
+    override def close(): Unit =
+      if !crashed then
+        Option(directories.get(key)).foreach(_.remove(this))
+        in.close()

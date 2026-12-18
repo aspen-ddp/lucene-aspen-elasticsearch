@@ -8,12 +8,15 @@ import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings
 import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
 import org.elasticsearch.logging.LogManager
-import org.elasticsearch.plugins.{EnginePlugin, Plugin}
+import io.github.aspen_ddp.lucene.DirectoryOptions
+import org.apache.lucene.store.Directory
+import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
+import org.elasticsearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.{Collections, Optional}
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -24,7 +27,7 @@ import scala.util.Try
   * nothing, so Elasticsearch's own apply. Each node has one connection to Aspen (`AspenNodeConnection`), started in
   * the background of node startup when `aspen.client.config` is set
   */
-class AspenPlugin extends Plugin with EnginePlugin:
+class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin:
   LinkageCheck.run()
 
   private lazy val engineFactory = AspenEngineFactory()
@@ -55,11 +58,13 @@ class AspenPlugin extends Plugin with EnginePlugin:
     */
   override def onIndexModule(indexModule: IndexModule): Unit =
     val settings = indexModule.getSettings
-    AspenStoreSettings.check(settings)
+    // A resize target inherits its source's settings, replicas defaulting to 1: refused as a resize first, so the
+    // message says what was refused
     val aspen = AspenStoreSettings.Enabled.get(settings) ||
       IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType
     if aspen && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
       throw new IllegalArgumentException(AspenPlugin.ResizeMessage)
+    AspenStoreSettings.check(settings)
     if AspenStoreSettings.Enabled.get(settings) then
       // Settings updates: an open index's are applied to its settings through these validators before they are
       // published, so adding replicas is refused (a closed index's are checked by `check`, on a new temporary index)
@@ -135,6 +140,33 @@ class AspenPlugin extends Plugin with EnginePlugin:
   /** As `aspenNode()`, waiting up to `within` for the connection */
   private[elasticsearch] def aspenNode(within: FiniteDuration): Option[AspenNode] =
     aspenConnection.map(_.node(within))
+
+  /** How long a shard's `newDirectory`, on the cluster applier thread, waits for a connection attempt in progress
+    * (`AspenDirectoryFactory.ConnectWait`); tests change it
+    */
+  protected def aspenApplierConnectWait: FiniteDuration = AspenDirectoryFactory.ConnectWait
+
+  /** How long a shard's `newDirectory`, on the cluster applier thread, may take to open or create its Aspen index and
+    * open its directory (`AspenDirectoryFactory.OpenTimeout`); tests change it
+    */
+  protected def aspenOpenTimeout: FiniteDuration = AspenDirectoryFactory.OpenTimeout
+
+  /** Opens or creates a shard's Aspen index and opens its directory (`AspenDirectoryFactory.openOrCreate`); tests wrap
+    * the directory
+    */
+  protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions): Future[Directory] =
+    AspenDirectoryFactory.openOrCreate(node, name, options)
+
+  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client, within the cluster applier
+    * thread's bounds (`aspenApplierConnectWait`, `aspenOpenTimeout`)
+    */
+  override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
+    Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
+      AspenDirectoryFactory(aspenNode(_), aspenApplierConnectWait, aspenOpenTimeout, aspenOpenDirectory))
+
+  /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
+  override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =
+    Collections.singletonMap(AspenStoreSettings.AllocatorName, AspenShardsAllocator())
 
   /** Releases the node's Aspen client if it connected, best-effort: crash-only, nothing depends on it */
   override def close(): Unit =

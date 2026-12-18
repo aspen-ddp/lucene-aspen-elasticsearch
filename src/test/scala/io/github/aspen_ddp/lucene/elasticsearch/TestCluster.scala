@@ -1,11 +1,16 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import org.elasticsearch.client.internal.Client
+import org.elasticsearch.cluster.ClusterState
+import org.elasticsearch.cluster.metadata.ProjectId
+import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.cluster.health.ClusterHealthStatus
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.logging.LogConfigurator
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.TimeValue
+import org.elasticsearch.index.shard.ShardId
 import org.elasticsearch.node.MockNode
 import org.elasticsearch.plugins.Plugin
 import org.elasticsearch.test.MockHttpTransport
@@ -21,8 +26,8 @@ import scala.util.Try
 
 /** A cluster of Elasticsearch nodes in this JVM. `ESIntegTestCase`'s `InternalTestCluster` cannot run outside
   * Elasticsearch's randomized runner, so this starts `MockNode`s itself. Every node is master-eligible and a data node,
-  * with the plugins `AspenPlugin`, `Netty4Plugin` (Elasticsearch's own transport) and `MockHttpTransport.TestPlugin`
-  * (no HTTP server). Each node has a fixed transport port, chosen free at construction and kept across restarts, so
+  * with the plugins `AspenPlugin` (or `TestAspenPlugin`, over an in-memory Aspen system), `Netty4Plugin`
+  * (Elasticsearch's own transport) and `MockHttpTransport.TestPlugin` (no HTTP server). Each node has a fixed transport port, chosen free at construction and kept across restarts, so
   * `discovery.seed_hosts` lists every node's address. Node `i` is named `node-<i>`, its home is `baseDir/node-<i>` and
   * its data path `baseDir/node-<i>/data`, so a restarted node keeps its name, node id and data.
   *
@@ -35,10 +40,14 @@ import scala.util.Try
   * @param settings added to every node's settings
   * @param nodeSettings node `i`'s own settings, added last (read again at each start, so a restart can change them)
   * @param plugins added to every node's plugins
+  * @param systemId the in-memory Aspen system (`TestAspenSystems`) the nodes use: then they run `TestAspenPlugin`
+  *                 instead of `AspenPlugin`, with the Aspen node settings pointing at it. Without one, nodes have no
+  *                 Aspen client
   */
 final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY,
                         nodeSettings: Int => Settings = _ => Settings.EMPTY,
-                        plugins: Seq[Class[? <: Plugin]] = Seq.empty)
+                        plugins: Seq[Class[? <: Plugin]] = Seq.empty,
+                        val systemId: Option[String] = None)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
@@ -66,6 +75,42 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
 
   /** A client of node `i`, which must be running */
   def client(i: Int = 0): Client = node(i).client()
+
+  /** Node `i`'s applied cluster state */
+  def state(i: Int = running.head): ClusterState = clusterService(i).state()
+
+  /** Node `i`'s `ClusterService`; it must be running */
+  def clusterService(i: Int): ClusterService = node(i).injector().getInstance(classOf[ClusterService])
+
+  /** Node `i`'s node id */
+  def nodeId(i: Int): String = clusterService(i).localNode().getId
+
+  /** The index of the node holding `index`'s primary of `shard` */
+  def nodeOf(index: String, shard: Int): Int =
+    val id = state().routingTable(ProjectId.DEFAULT).index(index).shard(shard).primaryShard.currentNodeId
+    running.find(nodeId(_) == id).getOrElse(throw new AssertionError(s"$index[$shard] is on no running node ($id)"))
+
+  /** The index of the elected master */
+  def master: Int =
+    val id = state().nodes.getMasterNodeId
+    running.find(nodeId(_) == id).getOrElse(throw new AssertionError(s"No running node is master ($id)"))
+
+  /** `index`'s UUID */
+  def indexUUID(index: String): String = state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndexUUID
+
+  /** The local paths node `i` keeps for `index`'s `shard` */
+  def shardPaths(i: Int, index: String, shard: Int): Seq[Path] =
+    val shardId = new ShardId(state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex, shard)
+    node(i).getNodeEnvironment.availableShardPaths(shardId).toSeq
+
+  /** Node `i` dies, as a crashed process would: its Aspen directories stop renewing their leases, write nothing more
+    * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
+    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster
+    */
+  def crashNode(i: Int, await: Boolean = true): Unit =
+    node(i)
+    systemId.foreach(id => TestAspenSystems.crash(id, nodeName(i)))
+    stopNode(i, await)
 
   /** Waits until `index` is green, failing after `timeout` */
   def waitForGreen(index: String, timeout: FiniteDuration = TestCluster.Timeout): Unit =
@@ -128,14 +173,29 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
       .put("discovery.find_peers_interval", "100ms")
       .put("cluster.routing.allocation.disk.threshold_enabled", false)
       .put("indices.store.delete.shard.timeout", "1s")
+      .put(aspenSettings)
       .put(settings)
       .put(nodeSettings(i))
       .build()
 
+  /** The Aspen node settings over `systemId`'s in-memory system; none without one */
+  private def aspenSettings: Settings =
+    systemId.fold(Settings.EMPTY): id =>
+      val config = TestAspenSystems.get(id).config
+      Settings.builder()
+        // Any non-empty value: TestAspenPlugin ignores it, but AspenPlugin connects only when it is set
+        .put(AspenNodeSettings.ClientConfig.getKey, "in-memory")
+        .put(AspenNodeSettings.MetadataAllocator.getKey, TestCluster.allocatorSetting(config.metadataAllocator))
+        .put(AspenNodeSettings.ContentAllocator.getKey, TestCluster.allocatorSetting(config.contentAllocator))
+        .put(AspenNodeSettings.ChunkSize.getKey, s"${config.chunkSize}b")
+        .put(TestAspenPlugin.SystemSetting.getKey, id)
+        .build()
+
   private def startNode(i: Int, bootstrap: Boolean): Unit =
     TestCluster.Timeout // initializes the companion, and so Elasticsearch's logging, before the first node
     Files.createDirectories(baseDir.resolve(nodeName(i)))
-    val n = new MockNode(settingsOf(i, bootstrap), (TestCluster.Plugins ++ plugins).asJava)
+    val aspenPlugin = if systemId.isDefined then classOf[TestAspenPlugin] else classOf[AspenPlugin]
+    val n = new MockNode(settingsOf(i, bootstrap), ((aspenPlugin +: TestCluster.Plugins) ++ plugins).asJava)
     try
       n.start()
     catch
@@ -167,8 +227,12 @@ object TestCluster:
 
   private val Host = "127.0.0.1"
 
-  private val Plugins: Seq[Class[? <: Plugin]] =
-    Seq(classOf[AspenPlugin], classOf[Netty4Plugin], classOf[MockHttpTransport.TestPlugin])
+  private val Plugins: Seq[Class[? <: Plugin]] = Seq(classOf[Netty4Plugin], classOf[MockHttpTransport.TestPlugin])
+
+  /** An allocator as the `aspen.index.*` settings write it */
+  def allocatorSetting(id: ObjectAllocatorId): String = id match
+    case PoolObjectAllocatorId(pool) => s"pool:${pool.uuid}"
+    case GroupObjectAllocatorId(group) => s"group:${group.uuid}"
 
   def timeValue(d: FiniteDuration): TimeValue = TimeValue.timeValueMillis(d.toMillis)
 
