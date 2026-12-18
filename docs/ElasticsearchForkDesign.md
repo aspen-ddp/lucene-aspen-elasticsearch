@@ -508,6 +508,13 @@ reader is open on (taken from an acquired searcher, as the `IMMEDIATE` path gets
 non-searchable primary keeps its flush-listener path; a searchable primary with no unpromotable shards, or a write with
 no translog location, completes as before.
 
+The check runs inside the refresh listener for every index, and that listener also fires, with `false`, when the shard
+closes, by which time `getReplicationGroup()` throws `IndexShardClosedException`. A shard that cannot report its
+replication group is therefore taken to have no unpromotable copies, and the write completes with `false` as it did
+before the change; were the exception left to escape, `RefreshListeners` would log it and the write would never
+complete. A failure while building the request for the copies (the shard closing in between) fails the write's
+listener.
+
 ### Why it is built this way
 
 The primary has already refreshed, so no flush need be awaited as in the non-searchable path; the reader's commit
@@ -521,9 +528,11 @@ mode is unchanged. No wire format change.
 
 ### Tests
 
-`PostWriteRefreshTests`: `testWaitUntilRefreshesUnpromotablesOfSearchablePrimary` and
-`testWaitUntilWithoutUnpromotablesSendsNothing`; the non-searchable-primary test (`testPrimaryWithUnpromotables`)
-is unchanged.
+`PostWriteRefreshTests`: `testWaitUntilRefreshesUnpromotablesOfSearchablePrimary` (the request sent carries the
+primary's operation term and its reader's commit generation), `testWaitUntilWithoutUnpromotablesSendsNothing`,
+`testWaitUntilCompletesWhenShardClosesWhilePending` (a shard closed under a pending `wait_for` completes it with
+`false`) and `testWaitUntilWithNullLocationAndUnpromotablesSendsNothing`; the non-searchable-primary test
+(`testPrimaryWithUnpromotables`) is unchanged.
 
 ## 14. New public API at a glance
 
