@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** one change is implemented (section 4); the others are planned, in the stages of
+**Status:** two changes are implemented (sections 4 and 5); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
 builds them.
 
@@ -23,9 +23,10 @@ builds them.
 2. [Principles every change follows](#2-principles-every-change-follows)
 3. [Map of the changeset](#3-map-of-the-changeset)
 4. [MockNode without ESTestCase](#4-mocknode-without-estestcase)
-5. [New public API at a glance](#5-new-public-api-at-a-glance)
-6. [Compatibility](#6-compatibility)
-7. [Reviewing tips](#7-reviewing-tips)
+5. [The translog provider](#5-the-translog-provider)
+6. [New public API at a glance](#6-new-public-api-at-a-glance)
+7. [Compatibility](#7-compatibility)
+8. [Reviewing tips](#8-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -72,7 +73,7 @@ extension points.
 | Area | Status | Main classes |
 |---|---|---|
 | [MockNode without ESTestCase](#4-mocknode-without-estestcase) | implemented (`Let MockNode start without ESTestCase`) | `MockNode` (test framework) |
-| Translog provider | planned, stage 1 | `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
+| [Translog provider](#5-the-translog-provider) | implemented (five commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
 | Generalised stateless-only checks | planned, stages 2 and 3 | `IndexMetadataUpdater`, `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
@@ -110,16 +111,111 @@ so `MockNode` could not be constructed outside `ESTestCase` at all.
 test port range. That `ESTestCase` stays unloaded can only be seen from outside `ESTestCase`: this project's
 `TestCluster`, which starts its nodes this way, is that check.
 
-## 5. New public API at a glance
+## 5. The translog provider
 
-None yet. Each stage adds its rows here.
+**Commits**, in order:
 
-## 6. Compatibility
+1. `Extract EngineTranslog from Translog` (`69448ea09409`)
+2. `Add TranslogProvider to EnginePlugin` (`579d9a1f9e9d`)
+3. `Route shard translog calls through provider` (`c744a25cc6d9`)
+4. `Refuse plugin translog where undefined` (`3c164485a7f3`)
+5. `Mark the translog provider API as new` (`069c7638d79d`)
 
-For clusters that do not use these extension points, nothing changes. The one change so far is in the test framework
-and keeps every existing test's settings identical.
+### The problem
 
-## 7. Reviewing tips
+A shard's translog is local files. `InternalEngine` holds the concrete `Translog` and builds it itself. Outside the
+engine, shard-level code reads and writes those files directly:
+- `IndexShard.readGlobalCheckpointForRecovery` reads the checkpoint file;
+- `StoreRecovery` and `RecoveryTarget` create an empty translog when a store is created or bootstrapped;
+- `ReadOnlyEngine` and `NoOpEngine` open a `Translog` to read its stats or trim it;
+- `Store.trimUnsafeCommits` reads the global checkpoint from a path.
+
+A plugin whose store must never need a local file to recover, and must not write every operation twice, has nowhere
+to put the translog. Stateless mode keeps local files and replicates them, which needs neither change.
+
+### The change
+
+- **`EngineTranslog`** is the interface of the roughly twenty methods `InternalEngine` uses of `Translog`. `Translog`
+  implements it unchanged. Its new method, `totalDiskSpace()`, replaces the engine reading the file store of
+  `location()`: the engine caps its flush threshold at a fraction of that space. `InternalEngine`'s field,
+  `getTranslog()` and the protected hooks `commitIndexWriter` and `newIndexDeletionPolicy` now take the interface. The
+  hooks' overrides change their parameter type, including stateless's `IndexEngine`, which only passes the translog
+  on to `super`.
+- **`TranslogProvider`** has five operations: open the engine's translog, read its global checkpoint, create an empty
+  one, and read stats from or trim a translog no engine writes. `ShardTranslogContext` (shard id, index settings,
+  translog config, store) is what a provider gets when there is no engine. `LocalTranslogProvider.INSTANCE` holds the
+  code moved from the call sites.
+- **Resolution:** `EnginePlugin.getTranslogProvider(IndexSettings)` defaults to empty. `IndicesService` resolves it
+  per index next to the engine factory, and two plugins supplying one is an error. `IndexModule`, `IndexService` and
+  `IndexShard` carry it, and `EngineConfig.getTranslogProvider()` exposes it; the builder defaults it to the local
+  provider. Unlike the engine factory, a closed index keeps its provider, because its `NoOpEngine` still trims through
+  it.
+- **Call sites:** every place listed under the problem goes through the shard's provider. `Store.trimUnsafeCommits`
+  gains a form that takes a function from translog UUID to global checkpoint; the `Path` form is deprecated and
+  delegates to it. The `Translog.deleteAll` calls on the paths for shards without a translog are unchanged.
+- **Refusals:** a plugin provider is refused, with `IllegalArgumentException` at index creation, on a stateless node,
+  and for an index whose shards have no translog (a searchable snapshot, or an index below the minimum compatible
+  version). `TranslogConfig.hasTranslog(IndexSettings)` exposes the rule so it can be checked before a shard exists.
+
+### Why it is built this way
+
+- **The interface InternalEngine already uses.** OpenSearch put a `TranslogManager` between the engine and the
+  translog, which moved recovery and flush decisions out of the engine. Elasticsearch has no such layer. Adding one
+  would rewrite a large part of `InternalEngine`. Naming the methods it already calls changes no engine logic, and
+  `Translog` needs no new behaviour apart from `totalDiskSpace()`.
+- **Opaque locations.** The engine compares `Translog.Location`s (the sync processor keeps the greatest) and reads
+  their generation for flush decisions; it never interprets their offset. A plugin can therefore keep any ordered
+  position in `translogLocation`.
+- **Resolved like the engine factory.** That is how a plugin already picks per-index engine behaviour, and how the
+  engine factory is carried to the shard. Putting the provider on `EngineConfig` lets an engine factory, the engine
+  and the read-only engines all reach it the same way.
+- **A function for `trimUnsafeCommits`.** The store needs the checkpoint, not the path. Passing the provider's reader
+  keeps `Store` free of the translog abstraction.
+- **Refuse, do not guess.** In stateless mode the translog is already in the object store, and a shard without a
+  translog never writes one. A plugin's translog has no defined meaning there.
+
+### Tests
+
+- `TranslogTests.testTotalDiskSpaceIsTheTranslogFileStore`.
+- `IndicesServiceTests`: `testGetTranslogProvider` (the local provider without a plugin, a plugin's when it supplies
+  one), `testConflictingTranslogProviders`, `testTranslogProviderRefusedOnStatelessNode`,
+  `testTranslogProviderRefusedWithoutTranslog`.
+- `InternalEngineTests.testOpensTranslogThroughProvider`: the engine reads the checkpoint and opens the translog only
+  through the provider on its config.
+- `StoreTests.testTrimUnsafeCommitsTakesCheckpointFunction`.
+- `IndexShardTests.testStoreRecoveryCreatesTranslogThroughProvider` and
+  `testPeerRecoveryBootstrapsTranslogThroughProvider`, `ReadOnlyEngineTests.testTranslogStatsThroughProvider`,
+  `NoOpEngineTests.testTrimUnreferencedTranslogThroughProvider`.
+- These tests use `RecordingTranslogProvider` (test framework), which wraps the local provider and records each call
+  with its translog UUID. `IndexShardTestCase` has a `translogProvider` field for the shards a test creates.
+- Every existing server, test framework and stateless test runs unchanged on the local provider.
+
+## 6. New public API at a glance
+
+| API | Purpose |
+|---|---|
+| `EngineTranslog` | The translog as the engine uses it |
+| `Translog#totalDiskSpace()` | The space the translog lives on, for the flush threshold cap |
+| `TranslogProvider`, `ShardTranslogContext`, `LocalTranslogProvider` | Where a shard's translog lives |
+| `EnginePlugin#getTranslogProvider(IndexSettings)` | A plugin's per-index provider |
+| `EngineConfig#getTranslogProvider()`, `EngineConfig.Builder#translogProvider` | The provider carried to the engine |
+| `IndexService#getTranslogProvider()`, `IndexShard#getTranslogProvider()`, `IndexShard#translogContext()` | The provider of an index and a shard |
+| `IndexModule` constructor taking a `TranslogProvider` | The old constructor stays, with the local provider |
+| `Store#trimUnsafeCommits(CheckedFunction<String, Long, IOException>)` | The `Path` form is deprecated |
+| `TranslogConfig.hasTranslog(IndexSettings)` | The rule `hasTranslog()` applies, before a shard exists |
+
+## 7. Compatibility
+
+For clusters that do not use these extension points, nothing changes:
+- **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
+- **The translog provider:** every index without a plugin provider gets `LocalTranslogProvider`, which runs the code
+  that was at the call sites before. The protected hooks `commitIndexWriter` and `newIndexDeletionPolicy` change
+  their parameter type from `Translog` to `EngineTranslog`. That is source-incompatible for subclasses of
+  `InternalEngine` that override them; in this repository there are stateless's `IndexEngine` and a few tests. Code
+  that called `InternalEngine.getTranslog()` (package-private) and needs the concrete class goes through
+  `EngineTestCase.getTranslog(Engine)`.
+
+## 8. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
