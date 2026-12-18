@@ -138,6 +138,46 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
         aspenOf(dir).lockToken shouldBe 0
       finally dir.close()
 
+  atest("a replica's directory refuses every write, so an IndexWriter over it fails and leaves the index unchanged"):
+    import org.apache.lucene.document.{Document, Field, StringField}
+    import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig}
+    val n = aspenNode
+    def doc(id: String): Document =
+      val d = new Document()
+      d.add(new StringField("id", id, Field.Store.NO))
+      d
+    blockingly:
+      val settings = indexSettings(term = 3)
+      val primary = open(factory(n), settings)
+      try
+        val w = new IndexWriter(primary, new IndexWriterConfig())
+        try
+          w.addDocument(doc("a"))
+          w.commit()
+        finally w.close()
+        val before = primary.listAll().toSeq
+        val dir = open(factory(n), settings, primary = false)
+        try
+          dir.listAll().toSeq shouldBe before
+          val writing = intercept[IOException]:
+            val w = new IndexWriter(dir, new IndexWriterConfig().setOpenMode(IndexWriterConfig.OpenMode.APPEND))
+            try
+              w.addDocument(doc("b"))
+              w.commit()
+            finally Try(w.rollback())
+          writing.getMessage should include("search replica")
+          intercept[IOException](dir.createOutput("x", IOContext.DEFAULT)).getMessage should include("search replica")
+          intercept[IOException](dir.createTempOutput("x", "tmp", IOContext.DEFAULT))
+          intercept[IOException](dir.rename(before.head, "renamed"))
+          intercept[IOException](dir.deleteFile(before.head))
+          aspenOf(dir).lockToken shouldBe 0
+        finally dir.close()
+        primary.listAll().toSeq shouldBe before
+        val reader = DirectoryReader.open(primary)
+        try reader.numDocs shouldBe 1
+        finally reader.close()
+      finally primary.close()
+
   atest("a node without aspen.client.config fails the shard, naming the setting"):
     blockingly:
       val f = AspenDirectoryFactory(_ => None, () => false, 5.seconds)

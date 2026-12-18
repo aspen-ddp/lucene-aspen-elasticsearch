@@ -174,9 +174,10 @@ explains each in full.
   unpromotable refresh to every search replica and replies once they show it. Realtime get and multi-get need nothing:
   Elasticsearch already reads them through the primary for a search replica.
 - **Replica moves (implemented, stage 3).** A search replica moves like any shard (a reroute `move`, an exclusion
-  filter, the balancer, a node replacement): its relocation target recovers through `TransportAspenReplicaRecoveryAction`
-  as a first replica does, opening the index in place and copying nothing (`_recovery` shows 0 bytes), and the source
-  closes its engine once the target has started. `AspenMoveDecider` refuses only primaries.
+  filter, the balancer, a node replacement): its relocation target recovers through
+  `TransportAspenReplicaRecoveryAction` as a first replica does, opening the index in place and copying nothing
+  (`_recovery` shows 0 bytes), and the source closes its engine once the target has started. `AspenMoveDecider`
+  refuses only primaries.
 - **Primary relocation (planned, the next spec).** A started primary stays where it is until copy-free primary
   relocation hands `write.lock` over (`AspenMoveDecider`).
 - **Allocation (implemented, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the
@@ -188,14 +189,20 @@ explains each in full.
   it (`UNPROMOTABLE_REPLICA`); the `aspen` allocator places the primary on another node at once, at a higher term, it
   takes `write.lock` and replays the translog with no acknowledged document lost, and the replicas are reallocated and
   reopened once it has started. Searches on that shard fail meanwhile (the gap `Backlog.txt` item 1 would close).
-  Aspen unreachable from a replica's node: its search engine keeps showing what it showed and searches go on; each
-  poll fails with a warning until Aspen answers, then it catches up (no shard fails). A replica's open that fails
+  Aspen unreachable from a replica's node: its search engine keeps the reader it showed and no shard fails; each poll
+  fails with a warning until Aspen answers, then it catches up. A search needing a block the node does not hold
+  locally can fail until Aspen answers. A replica's open that fails
   (Aspen unreachable when it is allocated) fails its recovery, and Elasticsearch retries the allocation.
 - **Closed indices with replicas (implemented, stage 3).** A closed index's copies run Elasticsearch's `NoOpEngine`
   (a `ReadOnlyEngine`), whatever the engine plugin says, and it asks the store for `write.lock` on every copy. A
   replica's `AspenShardDirectory` answers that with a lock guarding nothing (Lucene's `NoLockFactory`), never reaching
   Aspen: through Aspen, at no token, it would be refused while the primary holds the index at a higher term, failing
-  the replica. A closed index with replicas goes green; reopened, its replicas search again.
+  the replica. A closed index with replicas goes green; reopened, its replicas search again. The local lock is safe
+  because a replica's directory refuses every write (`createOutput`, `createTempOutput`, `rename`, `deleteFile`) with
+  an `IOException` naming the search replica: lucene-aspen fences writes only through a held `write.lock`, so an
+  `IndexWriter` or a store operation on a replica (`bootstrapNewHistory`, `markStoreCorrupted`, ...) would otherwise
+  change the primary's live index. Before the local lock, Aspen refused such a writer at `write.lock`; now the
+  directory refuses it at its first write (tested in `AspenDirectoryFactorySuite`).
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
 
 ## The translog (implemented, stage 1)
@@ -257,7 +264,8 @@ section differ, this section is current.
 ## The store (implemented, stage 2)
 
 Stage 2 makes an Aspen index usable on its own, with no moves until stage 3 brings copy-free relocation; stage 3's
-copy-free search replicas lifted its replica refusal, and its replicas move copy-free. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
+copy-free search replicas lifted its replica refusal, and its replicas move copy-free. Spec:
+`docs/superpowers/specs/2026-12-18-store-design.md`.
 
 - **Settings and defaults.** `index.aspen.enabled` (boolean, index scope, final, and `UnmodifiableOnRestore`, a fork
   property: a restore can neither flip nor remove it). For an index that enables it, the plugin's
