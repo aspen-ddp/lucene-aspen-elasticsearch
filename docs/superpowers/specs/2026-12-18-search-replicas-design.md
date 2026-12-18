@@ -1,6 +1,6 @@
 # Stage 3, second part: copy-free search replicas
 
-Date: 2026-12-18. Status: draft. Project-sized. Follows `2026-12-17-lucene-aspen-elasticsearch-design.md` (the master
+Date: 2026-12-18. Status: accepted (2026-12-18). Project-sized. Follows `2026-12-17-lucene-aspen-elasticsearch-design.md` (the master
 spec: fork changes 2 and part of 4, the plugin's search engine, replica recovery) and `Todo.txt` item 3. Copy-free
 primary relocation, the rest of stage 3, gets the third and last spec of the stage.
 
