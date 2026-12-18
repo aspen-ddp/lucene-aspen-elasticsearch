@@ -179,7 +179,9 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   fails startup), `aspen.index.metadata_allocator` and `aspen.index.content_allocator` (`pool:<uuid>` or
   `group:<uuid>`, required with a client), `aspen.index.chunk_size` (8 MB). `createComponents` validates them and
   connects in the background (retries from 5 s): an unreachable Aspen system fails only Aspen shards, until it is
-  reachable. A node without `aspen.client.config` fails its Aspen shards with a message naming the setting; its other
+  reachable, and then until Elasticsearch retries their allocation: after `index.allocation.max_retries` (5) failures
+  a shard stays unassigned until `_cluster/reroute?retry_failed` or a node joining or leaving the cluster, which
+  reset the count. A node without `aspen.client.config` fails its Aspen shards with a message naming the setting; its other
   shards are unaffected. Leases name the node id; `lockWait` is `leaseExpiry + leaseRenewInterval`.
 - **Shard to Aspen index.** `AspenDirectoryFactory` (store type `aspen`) opens, or creates, the Aspen index
   `elasticsearch/<index UUID>/<shard number>`; an index UUID is never reused, so names do not collide across an
@@ -192,14 +194,19 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   refused (none exist until stage 3).
 - **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting 0
   bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's full size
-  as its data-set size; store stats show both. No `index/` or `translog/` folder is made under a shard path (tested,
+  as its data-set size. Store stats show both (`size_in_bytes` 0, `total_data_set_size_in_bytes` the index's size);
+  `ClusterInfo`'s shard sizes, and so the disk threshold decider's expected shard sizes, are the 0, so an Aspen shard
+  never counts against a node's disk; `ClusterInfo`'s data-set sizes are the index's size. No `index/` or `translog/` folder is made under a shard path (tested,
   and checked against a real Aspen system).
 - **Allocation.** `AspenShardsAllocator` (`aspen`) declines every shard (`NOT_TAKEN`, no shard-listing fetches), so
   the balancer places it on any eligible node at once, under every decider. Every placement of a primary from
   unassigned raises its term, so the new holder takes `write.lock` at once by lucene-aspen's token rule, without
   waiting for an earlier holder's lease: a restarted node's shards, a crashed node's primaries (placed on the other
   nodes at once, with `node_left.delayed_timeout` 0), a forced empty primary, a restore and a reopened closed index.
-  The fork's in-sync check accepts these primaries' fresh allocation ids. A restore's primary is placed at once too:
+  The fork's in-sync check accepts these primaries' fresh allocation ids. A lost primary is never force-allocated:
+  while every node's deciders refuse it, it stays unassigned. Reroute's `allocate_stale_primary` opens the shard's Aspen
+  index as it is, with every acknowledged document; `allocate_empty_primary` empties it (the new primary's empty
+  commit, at its higher term, replaces the index's contents), so it discards the data, as its name says. A restore's primary is placed at once too:
   with the disk threshold decider on, the restore allocated without a size gate (tested).
 - **No moves until stage 3.** `AspenMoveDecider` refuses rebalancing a started Aspen shard and allocating one anywhere
   else (exclusion filters, reroute `move`, a node replacement's forced move), with the message "shards of
@@ -231,6 +238,8 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
     fencing any straggler. Other failures, an unreachable Aspen system included, are retried with backoff. When every
     shard is done it logs `deleted the Aspen indexes of index [<uuid>]` at info and removes the entry. A new master
     processes every entry already pending, with its own clock for the force deadline.
+  - Projects: the custom and the cleaner work per project, but the tests run only the default project; other projects'
+    paths are untested.
 - **Snapshots and restores.** Elasticsearch's own snapshot code reads the primaries' commits from Aspen; a restore under
   a new name writes new Aspen indexes through the store's `AspenDirectory`, and one over the closed original writes
   into its Aspen indexes (same UUID), leaving the documents of the snapshot only. A restore that changes or removes
@@ -248,7 +257,17 @@ listed by prefix):
   node creating a shard from a state older than the deletion, after the cleaner deleted that Aspen index, leaves a
   fresh empty one. Only a node lagging the deletion by more than `cluster.publish.timeout` (30 s), which is removed
   after `cluster.follower_lag.timeout` (90 s), can do so.
-- **A restore changing `index.store.type`** of an Aspen snapshot gives a red index rather than a refusal (above).
+- **A restore changing `index.store.type`, `index.number_of_replicas` or `index.auto_expand_replicas`** of an Aspen
+  snapshot (through `index_settings`) gives a red index rather than a refusal: a restore runs no plugin hook, so the
+  settings check first runs when each shard is created and fails it. The remedy is a fork hook letting plugins validate
+  restored index metadata; stage 3 removes the replica part by lifting the replica refusal.
+- **Blocking on the cluster applier thread.** The factory's bounds (2 s for the connection, 10 s for the open) are per
+  shard, and Elasticsearch creates a cluster state's shards one after another on the applier thread. A node given many
+  Aspen shards at once while Aspen is slow or unreachable can therefore block its applier past
+  `cluster.follower_lag.timeout` (90 s) and be removed from the cluster, its other indices with it. Failing fast after a
+  first timeout is not a fix: each failure counts toward `index.allocation.max_retries`. The remedy is opening the Aspen
+  directory on first use, from the shard's recovery on the generic pool, as lucene-aspen-opensearch does, so
+  `newDirectory` does no Aspen I/O (`Todo.txt`).
 
 ## Constraints
 
