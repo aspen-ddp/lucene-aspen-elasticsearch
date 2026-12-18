@@ -24,7 +24,8 @@ object AspenNode:
   /** lucene-aspen's default directory options, with leases naming the node, and `write.lock` waited for until a crashed
     * holder's lease could have expired (`leaseExpiry` plus one renewal interval). Only takeovers at an equal primary
     * term wait (the lock token is the primary term, and a higher term takes the lock at once): none occurs while Aspen
-    * shards are never moved; with copy-free relocation (stage 3), an aborted hand-off whose target died holding the lock
+    * shards are never moved; with copy-free relocation (stage 3), an aborted hand-off whose target died holding the
+    * lock
     */
   def directoryOptions(nodeId: String): DirectoryOptions =
     val defaults = DirectoryOptions()

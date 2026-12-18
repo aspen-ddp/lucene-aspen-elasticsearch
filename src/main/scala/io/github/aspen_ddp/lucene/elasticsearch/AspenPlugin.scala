@@ -92,8 +92,8 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
 
   /** `AspenDeletions` in the gateway metadata and the cluster state API */
   override def getNamedXContent: java.util.List[NamedXContentRegistry.Entry] =
-    java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.ProjectCustom], new ParseField(AspenDeletions.TYPE),
-      (p: XContentParser) => AspenDeletions.fromXContent(p)))
+    java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.ProjectCustom],
+      new ParseField(AspenDeletions.TYPE), (p: XContentParser) => AspenDeletions.fromXContent(p)))
 
   /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
     * and, when `aspen.client.config` is set, starts connecting to Aspen in the background: an unreachable Aspen system

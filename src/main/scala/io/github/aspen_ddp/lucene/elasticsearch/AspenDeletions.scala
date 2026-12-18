@@ -63,12 +63,15 @@ object AspenDeletions:
   /** `project`'s pending deletions; none when the custom is absent */
   def get(project: ProjectMetadata): AspenDeletions = project.custom[AspenDeletions](TYPE, Empty)
 
-  /** `state` with project `projectId`'s pending deletions replaced by `deletions`; `state` itself when they are
-    * unchanged
+  /** `state` with project `projectId`'s pending deletions replaced by `deletions`, the custom removed when they are
+    * none; `state` itself when they are unchanged
     */
   def put(state: ClusterState, projectId: ProjectId, deletions: AspenDeletions): ClusterState =
-    if get(state.metadata.getProject(projectId)) eq deletions then
+    val current = get(state.metadata.getProject(projectId))
+    if (current eq deletions) || (current.pending.isEmpty && deletions.pending.isEmpty) then
       state
+    else if deletions.pending.isEmpty then
+      state.copyAndUpdateProject(projectId, _.removeCustom(TYPE))
     else
       state.copyAndUpdateProject(projectId, _.putCustom(TYPE, deletions))
 

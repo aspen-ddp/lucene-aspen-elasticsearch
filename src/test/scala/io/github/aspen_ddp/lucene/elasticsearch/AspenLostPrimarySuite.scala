@@ -1,6 +1,8 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
+import org.elasticsearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand
 
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -42,3 +44,30 @@ class AspenLostPrimarySuite extends AspenElasticsearchSuite:
       count(cluster, "rejoin") shouldBe 100
       indexDocs(cluster, "rejoin", 100 until 101)
       count(cluster, "rejoin") shouldBe 101
+
+  atest("an empty primary placed while the crashed holder's lease lives takes the index at once, emptied, and writable"):
+    // Leases far longer than the test's bound: the crashed holder's is live throughout
+    val lease = 20.seconds
+    withAspenCluster(3, options = clusterOptions(leaseExpiry = lease)): cluster =>
+      val holder = cluster.running.find(_ != cluster.master).get
+      val target = cluster.running.find(n => n != holder && n != cluster.master).get
+      create(cluster, "empty", aspenIndex(1, "index.routing.allocation.require._name" -> cluster.nodeName(holder)))
+      indexDocs(cluster, "empty", 0 until 20)
+      cluster.crashNode(holder)
+      val crashed = System.nanoTime()
+      // The pin keeps the lost primary unassigned; allocate_empty_primary ignores the deciders
+      val deadline = 10.seconds.fromNow
+      while shardsOf(cluster, "empty").exists(_.assignedToNode) && deadline.hasTimeLeft() do
+        Thread.sleep(50)
+      val timeout = TestCluster.timeValue(TestCluster.Timeout)
+      val request = new ClusterRerouteRequest(timeout, timeout)
+        .add(new AllocateEmptyPrimaryAllocationCommand("empty", 0, cluster.nodeName(target), true))
+      cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
+      cluster.waitForGreen("empty", 30.seconds)
+      // Its higher primary term took write.lock without waiting for the live lease
+      (System.nanoTime() - crashed).nanos should be < lease / 2
+      TestAspenSystems.writeLockWaits(cluster.systemId.get, cluster.nodeName(target)).filter(_ >= 1.second) shouldBe empty
+      cluster.nodeOf("empty", 0) shouldBe target
+      count(cluster, "empty") shouldBe 0
+      indexDocs(cluster, "empty", 0 until 3)
+      count(cluster, "empty") shouldBe 3

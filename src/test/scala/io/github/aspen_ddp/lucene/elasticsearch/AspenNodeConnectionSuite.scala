@@ -90,6 +90,15 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
       e.getMessage should include(AspenNodeSettings.ClientConfig.getKey)
       e.getMessage should include("config directory")
 
+  atest("a connection closed before its first attempt never attempts one"):
+    val attempts = AtomicInteger()
+    blockingly:
+      val connection = AspenNodeConnection(() => { attempts.incrementAndGet(); throw new IOException("unused") },
+        retryFloor = 0.millis)(using executionContext)
+      connection.close()
+      intercept[IOException](connection.node(100.millis)).getMessage should include("closed")
+      attempts.get shouldBe 0
+
   atest("a failed attempt is not retried before the retry floor"):
     val failing = AtomicBoolean(true)
     val attempts = AtomicInteger()

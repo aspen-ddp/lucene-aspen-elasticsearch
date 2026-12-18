@@ -47,8 +47,8 @@ import scala.util.{Failure, Success, Try}
   * '''Oversized records.''' The engine adds an operation to the translog only after indexing it into Lucene, so
   * refusing one would leave a gap in the sequence numbers that holds the checkpoints back. A record over the log's
   * `maxRecordBytes` is split into `ChunkRecord`s instead, enqueued under `state` so that they are contiguous, one
-  * `enqueue` call each. The chunks may commit in separate batches, and a writer that breaks between them leaves a set cut
-  * short, which `ChunkAssembler` drops on reading. The record is at its first chunk's position, as large as all its
+  * `enqueue` call each. The chunks may commit in separate batches, and a writer that breaks between them leaves a set
+  * cut short, which `ChunkAssembler` drops on reading. The record is at its first chunk's position, as large as all its
   * chunks, and processed as durable at its last. Trimming never cuts inside it (`OpIndex.outsideOps`).
   *
   * '''Snapshots and trim markers.''' A snapshot takes its winning operations from the `OpIndex` under `state`, then

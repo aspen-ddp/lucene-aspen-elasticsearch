@@ -60,6 +60,15 @@ class AspenDeletionsSuite extends AnyFunSuite:
     assert(AspenDeletions.put(withIt, ProjectId.DEFAULT, AspenDeletions.get(withIt.metadata.getProject(ProjectId.DEFAULT)))
       eq withIt)
 
+  test("removing the last entry removes the custom from the project, rather than leaving an empty one"):
+    val empty = ClusterState.builder(ClusterName.DEFAULT)
+      .metadata(Metadata.builder().put(ProjectMetadata.builder(ProjectId.DEFAULT))).build()
+    val one = AspenDeletions.put(empty, ProjectId.DEFAULT, AspenDeletions(Map("uuid-a" -> 1)))
+    val none = AspenDeletions.put(one, ProjectId.DEFAULT, AspenDeletions.get(one.metadata.getProject(ProjectId.DEFAULT))
+      .removing("uuid-a"))
+    assert(none.metadata.getProject(ProjectId.DEFAULT).custom[AspenDeletions](AspenDeletions.TYPE) == null)
+    assert(AspenDeletions.put(empty, ProjectId.DEFAULT, AspenDeletions.Empty) eq empty)
+
   test("adding and removing are idempotent"):
     assert(two.adding(Map("uuid-a" -> 3)) eq two)
     assert(two.removing("uuid-z") eq two)

@@ -7,6 +7,8 @@ import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationComman
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
 
+import scala.concurrent.duration.*
+
 /** Started shards of Aspen indices are never moved until copy-free relocation (stage 3): the `aspen` move decider
   * refuses allocating a started shard elsewhere and rebalancing it, so an exclusion filter, a reroute `move` and the
   * balancer leave it where it is, and the balancer is not stuck on it
@@ -17,6 +19,13 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
   private def placement(cluster: TestCluster, index: String, shards: Int): Seq[Int] =
     (0 until shards).map(cluster.nodeOf(index, _))
 
+  /** Waits until the master has processed every task queued before this call (the reroute a settings change makes
+    * included), then `settle` more for a relocation the balancer would start asynchronously to begin
+    */
+  private def quiesce(cluster: TestCluster, settle: FiniteDuration): Unit =
+    cluster.client(cluster.master).admin().cluster().prepareHealth(timeout).setWaitForEvents(Priority.LANGUID).get()
+    Thread.sleep(settle.toMillis)
+
   atest("excluding the holder's name and a reroute move leave an Aspen shard where it is, with the decider's reason"):
     withAspenCluster(3): cluster =>
       create(cluster, "stay", aspenIndex(1))
@@ -24,7 +33,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       val target = cluster.running.find(_ != holder).get
       cluster.client(cluster.master).admin().indices().prepareUpdateSettings("stay")
         .setSettings(Settings.builder().put("index.routing.allocation.exclude._name", cluster.nodeName(holder))).get()
-      Thread.sleep(3000)
+      quiesce(cluster, 1.second)
       cluster.nodeOf("stay", 0) shouldBe holder
       shardsOf(cluster, "stay").foreach(s => assert(s.started && !s.relocating, s"$s"))
       val request = new ClusterRerouteRequest(timeout, timeout)
@@ -45,7 +54,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
         .setSettings(Settings.builder().putNull("index.routing.allocation.require._name")).get()
       val before = placement(cluster, "crowded", 6)
       before.distinct shouldBe Seq(cluster.running.head)
-      Thread.sleep(10000)
+      quiesce(cluster, 2.seconds)
       placement(cluster, "crowded", 6) shouldBe before
       shardsOf(cluster, "crowded").foreach(s => assert(s.started && !s.relocating, s"$s"))
       val health = cluster.client(cluster.master).admin().cluster().prepareHealth(timeout, "crowded")

@@ -59,8 +59,10 @@ final class AspenNodeConnection(connect: () => AspenNode, retryFloor: FiniteDura
 
   private def attempt(): Future[AspenNode] =
     val a = current.get
-    val retry = a == null || (!closed && a.failedAt.exists(t => System.nanoTime - t >= retryFloor.toNanos))
-    if !retry then
+    val retry = !closed && (a == null || a.failedAt.exists(t => System.nanoTime - t >= retryFloor.toNanos))
+    if closed && a == null then
+      Future.failed(new IOException("the connection to the Aspen system is closed (the node is stopping)"))
+    else if !retry then
       a.result
     else
       val p = Promise[AspenNode]()

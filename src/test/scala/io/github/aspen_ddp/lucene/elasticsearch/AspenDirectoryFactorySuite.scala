@@ -120,6 +120,19 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
     .flatMap(_ => closed.future)
     .map(_ => succeed)
 
+  atest("a directory opened but refused (no AspenDirectory inside) is closed, not leaked with its lease"):
+    val n = aspenNode
+    val closed = AtomicReference(false)
+    blockingly:
+      val factory = AspenDirectoryFactory(_ => Some(n), openDirectory = (_, _, _) =>
+        Future.successful(new FilterDirectory(new org.apache.lucene.store.ByteBuffersDirectory()):
+          override def close(): Unit =
+            closed.set(true)
+            super.close()))
+      val e = intercept[IOException](open(factory, indexSettings()))
+      e.getCause.getMessage should include("Expected an AspenDirectory")
+      closed.get shouldBe true
+
   atest("a create that loses a race to another node's opens the winner's index"):
     val n = aspenNode
     blockingly:

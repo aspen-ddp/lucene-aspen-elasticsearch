@@ -207,7 +207,8 @@ object OpIndex:
 
   /** The rows of `batch` that hold an operation (indexed or no-op): preflight errors have no sequence number */
   def batchRows(batch: IndexOperationBatch.TranslogRecord): IndexedSeq[Int] =
-    (0 until batch.rowStatuses.length).filter(i => batch.rowStatus(i) != IndexOperationBatch.TranslogRecord.ROW_PREFLIGHT_ERROR)
+    (0 until batch.rowStatuses.length)
+      .filter(i => batch.rowStatus(i) != IndexOperationBatch.TranslogRecord.ROW_PREFLIGHT_ERROR)
 
   /** What loading found besides the operations and trim markers: the newest global-checkpoint record (its position and
     * value), the highest generation the global-checkpoint records carry (0 if none) and the last record's position

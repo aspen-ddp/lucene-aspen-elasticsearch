@@ -28,9 +28,9 @@ import scala.util.{Failure, Success, Try}
   *     `AspenDeletions`, and its Aspen indexes kept;
   *   - for each other pending entry not already being deleted on this node, on the `generic` pool, it deletes
   *     `elasticsearch/<uuid>/<n>` for every shard number (`NoSuchIndex` counts as done): unforced, retried every second
-  *     while `IndexInUse`, until `leaseExpiry + ForceMargin` after this node first saw the entry, then forced; any other
-  *     failure is retried with backoff (1 s doubling to 30 s), logged at warn. When every shard is done it logs so at
-  *     info and submits a task removing the entry.
+  *     while `IndexInUse`, until `leaseExpiry + ForceMargin` after this node first saw the entry, then forced; any
+  *     other failure is retried with backoff (1 s doubling to 30 s), logged at warn. When every shard is done it logs
+  *     so at info and submits a task removing the entry.
   *
   * A newly elected master processes every entry already pending, with its own clock for the force deadline (leases may
   * still be live). On a node without `aspen.client.config` it warns once per entry and tries again on the next cluster
@@ -94,8 +94,9 @@ final class AspenIndexCleaner(appliedState: () => ClusterState,
       val uuids = pending.map(_._2).toSet.asJava
       firstSeen.keySet.retainAll(uuids)
       warnedNoClient.retainAll(uuids)
+      val live = pending.map(_._1).distinct.map(p => p -> liveIndexUUIDs(event.state, p)).toMap
       pending.foreach: (project, uuid, shards) =>
-        if liveIndexUUIDs(event.state, project).contains(uuid) then
+        if live(project).contains(uuid) then
           // A deletion already running stops at its next step
           inFlight.remove(uuid)
           firstSeen.remove(uuid)

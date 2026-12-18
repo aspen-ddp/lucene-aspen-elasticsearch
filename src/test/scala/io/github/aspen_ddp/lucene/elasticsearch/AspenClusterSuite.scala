@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.AspenIndex
 import org.elasticsearch.action.admin.indices.shrink.{ResizeRequest, ResizeType, TransportResizeAction}
 import org.elasticsearch.action.support.WriteRequest
-import org.elasticsearch.cluster.metadata.ProjectId
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction
+import org.elasticsearch.cluster.metadata.{ComposableIndexTemplate, ProjectId, Template}
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.index.query.QueryBuilders
 
@@ -71,6 +72,24 @@ class AspenClusterSuite extends AspenElasticsearchSuite:
         val name = AspenDirectoryFactory.indexName(uuid, shard)
         openAspenIndex(name).get.name shouldBe name
       succeed
+
+  atest("a template enabling Aspen alone makes a matching index an Aspen index, with every Aspen setting"):
+    withAspenCluster(2): cluster =>
+      val template = ComposableIndexTemplate.builder().indexPatterns(java.util.List.of("aspen-logs-*"))
+        .template(Template.builder().settings(Settings.builder().put(AspenStoreSettings.Enabled.getKey, true))).build()
+      cluster.client().execute(TransportPutComposableIndexTemplateAction.TYPE,
+        TransportPutComposableIndexTemplateAction.Request("aspen-logs").indexTemplate(template)).get()
+      create(cluster, "aspen-logs-1", Settings.builder().put("index.number_of_shards", 2).build())
+      val s = settingsOf(cluster, "aspen-logs-1")
+      s.get(AspenStoreSettings.Enabled.getKey) shouldBe "true"
+      s.get("index.store.type") shouldBe "aspen"
+      s.get("index.allocation.existing_shards_allocator") shouldBe "aspen"
+      s.get("index.number_of_replicas") shouldBe "0"
+      index(cluster, "aspen-logs-1", 0 until 10)
+      cluster.client().admin().indices().prepareRefresh("aspen-logs-1").get()
+      count(cluster, "aspen-logs-1") shouldBe 10
+      val uuid = cluster.indexUUID("aspen-logs-1")
+      openAspenIndex(AspenDirectoryFactory.indexName(uuid, 1)).isSuccess shouldBe true
 
   atest("documents are found by search and get; the shards keep no local index or translog folder"):
     withAspenCluster(2): cluster =>

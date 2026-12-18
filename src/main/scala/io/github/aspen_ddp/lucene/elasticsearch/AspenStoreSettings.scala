@@ -63,8 +63,8 @@ object AspenStoreSettings:
   /** Adds, to a new index whose request and template settings enable Aspen: `index.store.type: aspen`, the `aspen`
     * existing-shards allocator, no node-left delay (stage 3's replicas reopen in place; nothing to wait for), and no
     * replicas when the request and templates name none (Elasticsearch's default of one is refused until stage 3). It
-    * does not overrule the request or templates: an explicit value wins, and `check` and `Enabled`'s validator judge
-    * the result
+    * does not overrule the request or templates: an explicit value wins, and `check` (from `onIndexModule`) and the
+    * replica settings' update validators judge the result; `Enabled` has no validator of its own
     */
   val provider: IndexSettingProvider = new IndexSettingProvider:
     override def affectedSettings(): java.util.Set[String] =
@@ -84,10 +84,11 @@ object AspenStoreSettings:
         if !input.keySet.contains(ReplicasKey) then
           additionalSettings.put(ReplicasKey, 0)
 
-  /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses replicas on an Aspen index. For a new index those are its final settings,
-    * with the provider's values; an index template's validation may build a temporary index without the provider's
-    * values, so an unset store type and allocator are accepted (the provider fills them in when an index is created
-    * from the template), while an explicitly empty store type is refused, as it would override the provider's
+  /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses replicas on an Aspen index. For a
+    * new index those are its final settings, with the provider's values; an index template's validation may build a
+    * temporary index without the provider's values, so an unset store type and allocator are accepted (the provider
+    * fills them in when an index is created from the template), while an explicitly empty store type is refused, as it
+    * would override the provider's
     */
   def check(settings: Settings): Unit =
     val enabled = Enabled.get(settings)

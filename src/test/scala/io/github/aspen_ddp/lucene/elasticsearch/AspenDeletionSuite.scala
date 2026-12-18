@@ -34,6 +34,19 @@ class AspenDeletionSuite extends AspenElasticsearchSuite:
   private def settle(cluster: TestCluster, via: Int): Unit =
     cluster.client(via).admin().cluster().prepareHealth(timeout).setWaitForEvents(Priority.LANGUID).get()
 
+  /** Runs `body` while a directory on shard 0's Aspen index of `uuid` renews its lease, as a node that has not noticed
+    * a deletion would: the index's entry stays pending until `body` returns, or until the cleaner forces the delete
+    * (leaseExpiry + ForceMargin after the master first saw it); then it stops renewing and closes
+    */
+  private def withStraggler[T](uuid: String)(body: => T): T =
+    val index = Await.result(AspenIndex.open(client, AspenDirectoryFactory.indexName(uuid, 0))(
+      using executionContext), 30.seconds)
+    val straggler = AspenDirectory.open(index, clusterOptions().copy(holder = "straggler"))(using executionContext)
+    try body
+    finally
+      straggler.stopLeaseRenewal()
+      Try(straggler.close())
+
   private def pending(cluster: TestCluster): Map[String, Int] =
     AspenDeletions.get(cluster.state().metadata.getProject(ProjectId.DEFAULT)).pending
 
@@ -103,13 +116,13 @@ class AspenDeletionSuite extends AspenElasticsearchSuite:
       create(cluster, "failover", pinnedTo(cluster, holder))
       indexDocs(cluster, "failover", 0 until 20)
       val uuid = cluster.indexUUID("failover")
-      // The crashed node's leases keep its shards' Aspen indexes in use for up to leaseExpiry, so the deletion is slow
       cluster.crashNode(holder)
       val master = cluster.master
-      delete(cluster, Seq("failover"), avoid = Some(master))
-      pending(cluster) shouldBe Map(uuid -> Shards)
-      cluster.stopNode(master)
-      cluster.master should not be master
+      withStraggler(uuid):
+        delete(cluster, Seq("failover"), avoid = Some(master))
+        pending(cluster) shouldBe Map(uuid -> Shards)
+        cluster.stopNode(master)
+        cluster.master should not be master
       awaitDeleted(cluster, uuid)
       succeed
 
@@ -139,13 +152,11 @@ class AspenDeletionSuite extends AspenElasticsearchSuite:
     withAspenCluster(3): cluster =>
       create(cluster, "plain", Settings.builder().put("index.number_of_shards", 1)
         .put("index.number_of_replicas", 0).build())
-      // Its entry stays a while (a crashed node's leases keep its shards' Aspen indexes in use), so the entries the
-      // deletion added can be seen
-      val holder = nonMaster(cluster)
-      create(cluster, "slow", pinnedTo(cluster, holder))
+      create(cluster, "slow", aspenIndex(Shards))
       val slow = cluster.indexUUID("slow")
-      cluster.crashNode(holder)
-      delete(cluster, Seq("plain", "slow"))
-      pending(cluster) shouldBe Map(slow -> Shards)
+      // Its entry stays while a straggler holds a lease, so the entries the deletion added can be seen
+      withStraggler(slow):
+        delete(cluster, Seq("plain", "slow"))
+        pending(cluster) shouldBe Map(slow -> Shards)
       awaitDeleted(cluster, slow)
       succeed

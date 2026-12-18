@@ -47,8 +47,8 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
 
   /** Elasticsearch creates every shard's directory with its routing; without one there is no shard to open */
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath): Directory =
-    throw new UnsupportedOperationException(
-      s"index.store.type ${AspenPlugin.StoreType} opens a shard's directory only with its routing (${shardPath.getShardId})")
+    throw new UnsupportedOperationException(s"index.store.type ${AspenPlugin.StoreType} opens a shard's directory " +
+      s"only with its routing (${shardPath.getShardId})")
 
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath, shardRouting: ShardRouting): Directory =
     if !shardRouting.primary then
@@ -60,7 +60,12 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val opened = openDirectory(n, name, n.options)
     try
       val directory = Await.result(opened, openTimeout)
-      setLockToken(directory, indexSettings.getIndexMetadata.primaryTerm(shard))
+      try setLockToken(directory, indexSettings.getIndexMetadata.primaryTerm(shard))
+      catch
+        case e: Throwable =>
+          // Not returned, so nothing else would close it: its lease would be renewed for as long as the node runs
+          Try(directory.close())
+          throw e
       AspenShardDirectory(directory)
     catch
       case _: TimeoutException =>
@@ -105,8 +110,8 @@ object AspenDirectoryFactory:
             case _: IndexNameInUse => AspenIndex.open(n.client, name, options)
       .flatMap(index => Future(blocking(AspenDirectory.open(index, options)))(using openers))
 
-  val NoNodeMessage: String = "index.aspen.enabled shards need the node setting aspen.client.config: this node has no " +
-    "Aspen client, so it cannot host them"
+  val NoNodeMessage: String = "index.aspen.enabled shards need the node setting aspen.client.config: this node has " +
+    "no Aspen client, so it cannot host them"
 
   /** The name of a shard's Aspen index, in lucene-aspen's registry namespace. An Elasticsearch index's UUID is never
     * reused by another index, so names never collide across clusters sharing an Aspen system; a restore over a closed

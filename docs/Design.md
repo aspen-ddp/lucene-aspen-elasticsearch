@@ -222,7 +222,7 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   `ClusterStateListener`, in `createComponents`), which acts only while its node is master:
   - Index tombstones carry no shard count, so each project keeps a `Metadata.ProjectCustom`, `AspenDeletions` (type
     `aspen_deletions`): its deleted Aspen indices awaiting deletion, as index UUID to shard count, with x-content
-    `{"pending": {"<uuid>": <shards>}}`. Context `API_AND_GATEWAY` (persisted across full cluster restarts, shown by
+    `{"pending": {"<uuid>": <shards>}}`, removed from the project when its last entry goes. Context `API_AND_GATEWAY` (persisted across full cluster restarts, shown by
     the cluster state API, not in snapshots); registered through `getNamedWriteables` and `getNamedXContent`. Its
     minimal transport version is `TransportVersion.minimumCompatible()`: a plugin cannot generate one of its own, so
     a change of its wire format needs a new custom type. Every node of a cluster carrying it must run the plugin.
@@ -357,7 +357,9 @@ The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenC
 `aspen.test.system`) and whose directories are wrapped to simulate a crashed process (leases no longer renewed, writes
 failing, nothing released). They cover the settings and refusals, creation, indexing and search, restarts (clean and
 crashed: no failed allocation and no `write.lock` wait), lost primaries, refused moves, closed indices, deletion
-(unassigned shards, closed indices, master failover, a straggler's lease), and snapshots and restores.
+(unassigned shards, closed indices, master failover, a straggler's lease; and, in unit suites over the in-memory
+system, the cleaner's deletion steps: unforced retries, the forced delete, backoff, stopping on losing mastership),
+an empty primary forced while the crashed holder's lease lives, and snapshots and restores.
 
 ## Key trade-offs
 
