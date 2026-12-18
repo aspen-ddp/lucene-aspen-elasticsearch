@@ -259,6 +259,17 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         p.replicaAspen.lockToken shouldBe 0
       finally primary.close()
 
+  atest("each last write location is above every one before, so only a refresh begun after it covers it"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val search = p.replica.newSearchEngine()
+        try
+          val locations = (0 until 3).map(_ => search.getTranslogLastWriteLocation)
+          locations.sliding(2).forall(pair => pair(0).compareTo(pair(1)) < 0) shouldBe true
+        finally search.close()
+      finally primary.close()
+
   atest("writes and flushes are refused"):
     onPair: p =>
       val primary = p.primary.openEngine()

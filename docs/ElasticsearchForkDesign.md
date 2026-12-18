@@ -439,8 +439,9 @@ decision through the same method.
 
 The request to the primary is an `EnsureDocsSearchableAction`, whose handler Elasticsearch registers only in stateless
 mode (x-pack's stateless plugin). Outside it, a plugin that gives an index unpromotable copies must register a handler
-for that action: the Aspen plugin does, with its search replicas (planned, stage 3). Until then a realtime request on
-such a copy fails for want of a handler.
+for that action: the Aspen plugin does, with its search replicas (`TransportAspenEnsureDocsSearchableAction`, which
+runs Elasticsearch's shard refresh for the request's shard, so the primary publishes and every search copy shows it).
+Without one, a realtime request on such a copy fails for want of a handler.
 
 ### Why it is built this way
 
@@ -454,8 +455,8 @@ client.
 
 Indices whose copies are all promotable, which is every index without `SEARCH_ONLY` roles, behave as before on a
 non-stateless node, and stateless mode is untouched. A non-stateless cluster that has unpromotable copies must have a
-plugin handler for `EnsureDocsSearchableAction` (the Aspen plugin registers one, planned, stage 3); without one,
-realtime term vectors on those copies fail. No wire format change.
+plugin handler for `EnsureDocsSearchableAction` (the Aspen plugin registers one); without one, realtime term vectors
+on those copies fail. No wire format change.
 
 ### Tests
 

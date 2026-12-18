@@ -6,13 +6,15 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stages 0 to 2 of 5 are implemented. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
+**Status:** stages 0 to 2 of 5 are implemented, and stage 3's copy-free search replicas
+(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`); its replica moves, primary relocation and failover
+work are still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
 a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
 cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
 over an `AspenLog`, and the engine factory, tested at the engine level. Stage 2
 (`docs/superpowers/specs/2026-12-18-store-design.md`): the `aspen` store, its settings and interim refusals, the
-allocator and move decider, deletion, snapshots and restores, tested in process and against a real Aspen system; Aspen
-indices have primaries only until stage 3. Every part below marked planned is still to come, in the stages of
+allocator and move decider, deletion, snapshots and restores, tested in process and against a real Aspen system. Every
+part below marked planned is still to come, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`.
 
 ## What it is
@@ -44,8 +46,8 @@ How Elasticsearch's model maps onto the OpenSearch plugin's:
 | Need | lucene-aspen-opensearch (on its fork) | Here |
 |---|---|---|
 | replicas receive no writes | the `SHARED_STORE` replication type | shard roles: a `DEFAULT` (searchable) primary and `SEARCH_ONLY` replicas, which Elasticsearch already leaves out of the write path, checkpoints and leases (fork: roles chosen per index) |
-| replicas see refreshes | polling at the refresh interval | the primary's refresh notifies search replicas (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
-| realtime get | routed to the primary | already routed to the primary for search replicas |
+| replicas see refreshes | polling at the refresh interval | the same polling, at each replica's scheduled refresh; an explicit refresh, `refresh=true` and `refresh=wait_for` notify search replicas at once (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
+| realtime get | routed to the primary | already routed to the primary for search replicas; realtime term vectors first refresh through the primary (`EnsureDocsSearchableAction`, a plugin handler) |
 | copy-free replica recovery | a shared-store recovery source | a handler for `StatelessUnpromotableRelocationAction` |
 | copy-free primary relocation | `IndexShard.relocated` changes | a handler for `StatelessPrimaryRelocationAction` (fork: for a searchable primary too) |
 | lost primary on any node | `index.shared_store.allocate_lost_primary` | an `ExistingShardsAllocator` named `aspen`, chosen per index |
@@ -88,7 +90,7 @@ explains each in full.
 - **Realtime term vectors keyed on shard role (implemented, stage 3).** A realtime term-vectors request on a copy that
   is not promotable to primary goes through the primary first, as in stateless mode, instead of reading locally.
   Realtime multi term vectors does the same. Outside stateless mode the plugin must register a handler for
-  `EnsureDocsSearchableAction` (planned, stage 3 replicas).
+  `EnsureDocsSearchableAction`: it registers `TransportAspenEnsureDocsSearchableAction`.
 - **Segment reporting for engine subclasses (implemented, stage 3).** `Engine.getSegmentInfo` is `protected final`.
 - **wait_for refresh reaching search copies (implemented, stage 3).** `refresh=wait_for` on a searchable primary with
   unpromotable (search-only) copies now sends them the refresh request after the primary's refresh.
@@ -100,9 +102,10 @@ explains each in full.
 `AspenPlugin` (package `io.github.aspen_ddp.lucene.elasticsearch`) is the plugin class. Its parts:
 
 - **Opting in (implemented, stage 2).** `index.aspen.enabled`; an `IndexSettingProvider` sets the store type, the
-  `aspen` allocator, a zero node-left delay and no replicas for those indices: see [The store](#the-store-implemented-stage-2).
+  `aspen` allocator, a zero node-left delay and, unless the request or a template names a count, no replicas for those
+  indices: see [The store](#the-store-implemented-stage-2).
 - **Store (implemented, stage 2).** The `aspen` store type: one Aspen client per node, an `AspenDirectory` per shard,
-  restarts that reopen the shard's Aspen index, index deletion, snapshots and restores. Primaries only until stage 3.
+  restarts that reopen the shard's Aspen index, index deletion, snapshots and restores.
 - **Translog (implemented, stage 1).** A translog over an `AspenLog`, through the fork's translog provider, with no
   local files: see [The translog](#the-translog-implemented-stage-1).
 - **Primary engine (implemented, stage 1; publishing implemented, stage 3).** `AspenEngineFactory` opens an
@@ -119,7 +122,10 @@ explains each in full.
   term too (`getCommitExtraUserData`), so whichever of the two a replica shows has its term. A `WriterFenced` publish
   (another writer took `write.lock`) fails the engine and the refresh; any other publish failure is logged and the next
   refresh publishes again; failures once the engine is closing are logged at debug. Close, `flushAndClose` and
-  `failEngine` close the publisher, but nothing depends on it: its holds are in the writer and vanish with it.
+  `failEngine` close the publisher, but nothing depends on it: its holds are in the writer and vanish with it. The
+  primary never skips a scheduled refresh for search idleness (`allowSearchIdleOptimization` is false, as for the
+  stateless indexing engine): its idleness counts only searches on the primary, while its replicas show only what it
+  publishes, so an idle primary would leave them behind for good.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -141,8 +147,33 @@ explains each in full.
   the one asked; the generation asked is not compared, ordering making it unnecessary (spec: "Search engine"). Adding
   a listener starts a refresh on the refresh pool; while listeners wait, a failed refresh is retried after a second,
   so a search-idle shard completes them too; those still waiting when the engine closes fail with
-  `AlreadyClosedException`.
-- **Replica recovery and relocation (planned, stage 3).** Copy-free replica recovery and primary relocation.
+  `AlreadyClosedException`. `getTranslogLastWriteLocation` hands out a new, higher location at each call, so a
+  location is covered only by a refresh begun after it was handed out: a search-idle replica's next search waits for
+  the poll it starts (with one fixed location, the last refresh before the shard went idle would already cover it).
+- **Shard roles (implemented, stage 3).** `AspenRoleStrategy`, the plugin's `ShardRoutingRoleStrategy`, through the
+  fork's per-index overloads: an `index.aspen.enabled` index's primary is a `DEFAULT` copy and each of its replicas a
+  `SEARCH_ONLY` copy (unpromotable, searchable), which Elasticsearch leaves out of the write path, checkpoints and
+  retention leases; every other index's copies are `DEFAULT`, as are the answers of the overloads without the index.
+  Elasticsearch refuses to start with two plugins' strategies.
+- **Replica recovery (implemented, stage 3).** Elasticsearch's peer recovery of an unpromotable copy, a first
+  recovery or a relocation, runs `StatelessUnpromotableRelocationAction` on the target node; the plugin registers
+  `TransportAspenReplicaRecoveryAction` for it. On the generic pool, holding the recovery, it checks the request is for
+  the shard's current allocation, runs the shard's pre-recovery listeners (`preRecovery`), then
+  `prepareForIndexRecovery`, moves the recovery state to its translog stage, opens the engine
+  (`openEngineAndSkipTranslogRecovery`: an `AspenSearchEngine` on the newest point), and
+  `notifyEngineOpenedForUnpromotableRecovery`, checking between steps that the recovery was not cancelled; peer
+  recovery then marks it done. It copies nothing (`_recovery` shows 0 files and 0 bytes), never contacts the source
+  node, and never reaches `RecoveryTarget`'s file-based bootstrap, whose `createEmptyTranslog` would set a lock token
+  and take `write.lock`: a replica's directory never does either (`AspenReplicaSuite` pins it). A failed open fails the
+  recovery, and Elasticsearch retries the allocation.
+- **Realtime term vectors on replicas (implemented, stage 3).** A realtime term-vectors or multi-term-vectors request
+  that lands on a search replica runs `EnsureDocsSearchableAction` on the replica's node first (fork change), which
+  Elasticsearch handles only in stateless mode. The plugin registers `TransportAspenEnsureDocsSearchableAction`: it runs
+  where it is called, with the shard number the caller set (not carried over the wire), and executes Elasticsearch's
+  shard refresh (`TransportShardRefreshAction`) for that shard, so the primary refreshes and publishes, then sends the
+  unpromotable refresh to every search replica and replies once they show it. Realtime get and multi-get need nothing:
+  Elasticsearch already reads them through the primary for a search replica.
+- **Relocation (planned, stage 3).** Copy-free replica moves and primary relocation.
 - **Allocation (implemented, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the
   balancer places it on any eligible node at once, and a decider refusing to move started Aspen shards until stage 3.
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
@@ -205,23 +236,22 @@ section differ, this section is current.
 
 ## The store (implemented, stage 2)
 
-Stage 2 makes an Aspen index usable on its own: primaries only, with no replicas and no moves until stage 3 brings
-copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
+Stage 2 makes an Aspen index usable on its own, with no moves until stage 3 brings copy-free relocation; stage 3's
+copy-free search replicas lifted its replica refusal. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
 
 - **Settings and defaults.** `index.aspen.enabled` (boolean, index scope, final, and `UnmodifiableOnRestore`, a fork
   property: a restore can neither flip nor remove it). For an index that enables it, the plugin's
   `IndexSettingProvider` adds `index.store.type: aspen` (when unset), `index.allocation.existing_shards_allocator:
   aspen`, `index.unassigned.node_left.delayed_timeout: 0` and `index.number_of_replicas: 0` (when unset). A template
   may enable Aspen alone. Indices without it, system indices included, get nothing.
-- **Refusals (interim, lifted with stage 3 where marked).** Refused at creation, and where they apply on settings
-  updates and on closed indices: `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled,
-  `aspen` without it; an existing-shards allocator other than `aspen`; replicas above 0 and `auto_expand_replicas`
-  (stage 3 lifts both); a shrink, split or clone whose source or target is an Aspen index. Elasticsearch validates a
-  create request's raw settings before providers run, so the replica check cannot be a dependent validator on
-  `index.aspen.enabled` (every request without an explicit 0 would fail); it runs in `onIndexModule` (creation,
-  closed-index updates) and as update-consumer validators on the replica settings (open-index updates, including a
-  reset to `null`, which Elasticsearch refills with 1). The resize refusal runs first, so a resize target that
-  inherits Aspen settings is refused as a resize.
+- **Refusals.** Refused at creation, and where they apply on settings updates and on closed indices:
+  `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled, `aspen` without it; an
+  existing-shards allocator other than `aspen`; `auto_expand_replicas` (a non-goal: set `index.number_of_replicas`);
+  a shrink, split or clone whose source or target is an Aspen index. Replicas are accepted, at creation and on
+  updates, since stage 3's copy-free search replicas. Elasticsearch validates a create request's raw settings before
+  providers run, so the auto-expand check cannot be a dependent validator on `index.aspen.enabled`; it runs in
+  `onIndexModule` (creation, closed-index updates) and as an update-consumer validator on the setting (open-index
+  updates). The resize refusal runs first, so a resize target that inherits Aspen settings is refused as a resize.
 - **One Aspen client per node.** Node settings `aspen.client.config` (a path under the config directory; one outside
   fails startup), `aspen.index.metadata_allocator` and `aspen.index.content_allocator` (`pool:<uuid>` or
   `group:<uuid>`, required with a client), `aspen.index.chunk_size` (8 MB). `createComponents` validates them and
@@ -330,9 +360,9 @@ listed by prefix):
   after `cluster.follower_lag.timeout` (90 s), can do so. Since the open runs off the applier thread, there is one more
   case: an open that found no Aspen index and began creating it just before the node applied the deletion (the
   abandon comes too late for a create in flight), when the cleaner probes before that create registers.
-- **A restore changing `index.number_of_replicas` or `index.auto_expand_replicas`** of an Aspen snapshot (through
-  `index_settings`) gives a red index rather than a refusal: the settings check first runs when each shard is created
-  and fails it. Lifting the replica refusals, later in stage 3, removes it.
+- **A restore setting `index.auto_expand_replicas`** on an Aspen snapshot's index (through `index_settings`) gives a
+  red index rather than a refusal: the settings check first runs when each shard is created and fails it. A restore
+  changing `index.number_of_replicas` is accepted.
 - **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
   open (up to the 30 s connection wait, then the open's outer bound) instead of failing within 10 s as before.
   Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
@@ -426,6 +456,11 @@ by row, generation rolls and trims at flush, and no file under the shard's trans
 runs a primary engine and a search engine over two directories of one Aspen index: what the replica shows and when,
 the term-and-generation listener's ordering (a refresh held in flight by the warmer cannot complete a listener added
 after it began), Aspen failing a refresh, and that the replica never locks, sets a token or writes.
+`AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the routing table, recoveries that copy
+nothing, no `write.lock` or token on a replica's directory, searches on each replica after `_refresh`, `refresh=true`
+and `refresh=wait_for` and within three intervals without one, realtime get, multi-get, term vectors and multi term
+vectors on a replica, a search-idle replica's next search, replica count changes, a plain index's `DEFAULT` replicas
+recovered by copying files, and `auto_expand_replicas` still refused.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting
@@ -441,8 +476,14 @@ cluster applier thread (`AspenApplierSuite`, through a recorder on every directo
 
 - **Search replicas are never promoted.** A lost primary is allocated afresh on any node; with nothing to copy and
   takeovers ordered by primary term, that is as fast as promotion would be.
-- **Primaries only, for now.** Until stage 3 an Aspen shard has no replica: a lost node's shards are unavailable from
-  the node's loss until they start on another node, which they do at once, without copying.
+- **Replicas for search only.** A replica adds search capacity, not availability: when a primary is lost,
+  Elasticsearch unassigns its search replicas too, and they reopen once the new primary starts, which it does at
+  once on another node, without copying. Until then, with replicas or without (an Aspen index's default), the shard
+  is unavailable.
+- **Replicas lag by up to a refresh interval.** A replica polls Aspen at its own scheduled refresh; only explicit
+  refreshes, `refresh=true` and `refresh=wait_for` reach it at once. Its primary refreshes on schedule even when
+  search-idle, as the replicas depend on it: an Aspen index written to but never searched keeps refreshing (and
+  publishing) every interval.
 - **A fork.** The plugin runs only on the fork's branch until its changes are accepted upstream; the fork is kept
   small by building on the hooks Elasticsearch already has.
 

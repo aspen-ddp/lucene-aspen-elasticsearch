@@ -69,6 +69,12 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         data.maxSeqNo shouldBe 2
       finally engine.close()
 
+  atest("the primary never skips a scheduled refresh for search idleness, so its replicas keep up"):
+    onShard(): (_, _, fixture) =>
+      val engine = fixture.openEngine()
+      try engine.allowSearchIdleOptimization() shouldBe false
+      finally engine.close()
+
   atest("nothing is published before translog recovery completes"):
     onShard(): (index, _, fixture) =>
       val first = fixture.openEngine()

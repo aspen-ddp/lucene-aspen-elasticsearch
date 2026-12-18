@@ -141,3 +141,10 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
   override def failEngine(reason: String, failure: Exception): Unit =
     closePublisher()
     super.failEngine(reason, failure)
+
+  /** Never skips a scheduled refresh for search idleness: the primary's idleness counts only searches on the primary,
+    * while its search replicas show only what it publishes, which it does at refresh. An idle primary would leave
+    * every replica behind for good, however much they are searched. A primary with nothing new to show still skips
+    * the refresh (`refreshNeeded`)
+    */
+  override def allowSearchIdleOptimization(): Boolean = false

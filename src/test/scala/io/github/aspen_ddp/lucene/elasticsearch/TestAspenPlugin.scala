@@ -168,6 +168,10 @@ object TestAspenSystems:
       crashed.foreach(_.crash())
       crashed
 
+  /** The directories node `nodeName` of system `systemId` has open (not closed, not crashed) */
+  def openDirectories(systemId: String, nodeName: String): Seq[CrashableDirectory] =
+    Option(directories.get((systemId, nodeName))).map(_.asScala.toSeq).getOrElse(Seq.empty)
+
   /** How long each `write.lock` node `nodeName` of `systemId` obtained took, oldest first */
   def writeLockWaits(systemId: String, nodeName: String): Seq[FiniteDuration] =
     Option(lockWaits.get((systemId, nodeName))).map(_.asScala.toSeq).getOrElse(Seq.empty)
@@ -205,6 +209,12 @@ object TestAspenSystems:
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
     @volatile private var crashed = false
 
+    /** Whether `write.lock` was ever asked for through this directory (obtained or not) */
+    @volatile var obtainedWriteLock = false
+
+    /** The `AspenDirectory` it wraps, for its index name and lock token */
+    def aspenDirectory: AspenDirectory = aspen
+
     private def note(what: String): Unit = noteApplier(key._1, s"$what on ${aspen.index.name}")
 
     override def listAll(): Array[String] =
@@ -232,6 +242,8 @@ object TestAspenSystems:
       val gate = if name == AspenDirectory.WriteLock then Option(gates.remove(key)) else None
       gate.filterNot(_.afterObtain).foreach(_.hold())
       val start = java.lang.System.nanoTime()
+      if name == AspenDirectory.WriteLock then
+        obtainedWriteLock = true
       val lock = in.obtainLock(name)
       if name == AspenDirectory.WriteLock then
         val waited = (java.lang.System.nanoTime() - start).nanos

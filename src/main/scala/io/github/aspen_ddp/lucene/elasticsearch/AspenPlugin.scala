@@ -17,7 +17,11 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
-import org.elasticsearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
+import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
+import org.elasticsearch.plugins.ActionPlugin.ActionHandler
+import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
+import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy
+import org.elasticsearch.indices.recovery.StatelessUnpromotableRelocationAction
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,10 +34,11 @@ import scala.util.Try
 /** The plugin that stores shards of Aspen indices in Aspen through lucene-aspen. Its parts (the translog, the store,
   * replicas, allocation, caches and tiers) are added stage by stage: see docs/Design.md. For an index whose
   * `index.store.type` is `aspen` it supplies the engine factory and the translog provider; for any other index,
-  * nothing, so Elasticsearch's own apply. Each node has one connection to Aspen (`AspenNodeConnection`), started in
-  * the background of node startup when `aspen.client.config` is set
+  * nothing, so Elasticsearch's own apply. Its shard role strategy makes an Aspen index's replicas search replicas,
+  * which its actions recover copy-free and keep searchable. Each node has one connection to Aspen
+  * (`AspenNodeConnection`), started in the background of node startup when `aspen.client.config` is set
   */
-class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin:
+class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin with ActionPlugin:
   LinkageCheck.run()
 
   private lazy val engineFactory = AspenEngineFactory()
@@ -64,8 +69,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     */
   override def onIndexModule(indexModule: IndexModule): Unit =
     val settings = indexModule.getSettings
-    // A resize target inherits its source's settings, replicas defaulting to 1: refused as a resize first, so the
-    // message says what was refused
+    // A resize target inherits its source's settings: refused as a resize first, so the message says what was refused
     val aspen = AspenStoreSettings.Enabled.get(settings) ||
       IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType
     if aspen && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
@@ -80,10 +84,9 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
             FilterDirectory.unwrap(s.store().directory()) match
               case pending: AspenPendingDirectory => pending.abandon()
               case _ => ())
-      // Settings updates: an open index's are applied to its settings through these validators before they are
-      // published, so adding replicas is refused (a closed index's are checked by `check`, on a new temporary index)
-      indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING, (_: Integer) => (),
-        (r: Integer) => AspenStoreSettings.checkReplicas(r))
+      // Settings updates: an open index's are applied to its settings through this validator before they are
+      // published, so auto-expanded replicas are refused (a closed index's are checked by `check`, on a new temporary
+      // index)
       indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING,
         (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
 
@@ -195,6 +198,20 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
       : java.util.Collection[AllocationDecider] =
     Collections.singletonList(AspenMoveDecider())
+
+  /** `SEARCH_ONLY` replicas for Aspen indices, `DEFAULT` copies for every other index (`AspenRoleStrategy`).
+    * Elasticsearch refuses to start with two plugins' strategies
+    */
+  override def getShardRoutingRoleStrategy: ShardRoutingRoleStrategy = AspenRoleStrategy
+
+  /** The recovery of a search replica, an open (`TransportAspenReplicaRecoveryAction`), and making documents
+    * searchable on replicas for realtime term vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch
+    * sends both actions but registers handlers for them only in stateless mode
+    */
+  override def getActions: java.util.List[ActionHandler] =
+    java.util.List.of(
+      new ActionHandler(StatelessUnpromotableRelocationAction.TYPE, classOf[TransportAspenReplicaRecoveryAction]),
+      new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]))
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =

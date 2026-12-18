@@ -15,7 +15,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /** Aspen indices in a cluster of in-process nodes over an in-memory Aspen system: creation, indexing and search end to
-  * end, settings updates and resizes refused, and a node without an Aspen client
+  * end, replica updates (auto-expanded replicas refused), resizes refused, and a node without an Aspen client
   */
 class AspenClusterSuite extends AspenElasticsearchSuite:
   private def aspenIndex(shards: Int = 3): Settings = Settings.builder()
@@ -116,17 +116,24 @@ class AspenClusterSuite extends AspenElasticsearchSuite:
       store.sizeInBytes shouldBe 0
       store.totalDataSetSizeInBytes should be > 0L
 
-  atest("Review Focus 2: adding replicas to an Aspen index is refused, including a reset to the default"):
+  atest("Review Focus 2: replicas of an Aspen index can be changed, including a reset to the default, " +
+    "auto-expanded replicas refused"):
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", aspenIndex(1))
-      def update(s: Settings.Builder): String =
-        refusal(cluster.client().admin().indices().prepareUpdateSettings("aspen").setSettings(s).get())
-      update(Settings.builder().put("index.number_of_replicas", 1)) should include("index.number_of_replicas")
-      update(Settings.builder().putNull("index.number_of_replicas")) should include("index.number_of_replicas")
-      update(Settings.builder().put("index.auto_expand_replicas", "0-1")) should include("index.auto_expand_replicas")
+      def update(s: Settings.Builder): Unit =
+        cluster.client().admin().indices().prepareUpdateSettings("aspen").setSettings(s).get()
+      update(Settings.builder().put("index.number_of_replicas", 1))
+      cluster.waitForGreen("aspen")
+      update(Settings.builder().put("index.number_of_replicas", 0))
+      update(Settings.builder().putNull("index.number_of_replicas"))
+      cluster.waitForGreen("aspen")
+      settingsOf(cluster, "aspen").get("index.number_of_replicas") shouldBe "1"
+      refusal(update(Settings.builder().put("index.auto_expand_replicas", "0-1"))) should
+        include("index.auto_expand_replicas")
       cluster.client().admin().indices().prepareClose("aspen").get()
-      update(Settings.builder().put("index.number_of_replicas", 2)) should include("index.number_of_replicas")
-      settingsOf(cluster, "aspen").get("index.number_of_replicas") shouldBe "0"
+      refusal(update(Settings.builder().put("index.auto_expand_replicas", "0-1"))) should
+        include("index.auto_expand_replicas")
+      settingsOf(cluster, "aspen").get("index.auto_expand_replicas") shouldBe null
 
   atest("shrink, split and clone involving an Aspen index are refused"):
     // One node: a shrink's source must have all its shards on one node, which Elasticsearch checks first

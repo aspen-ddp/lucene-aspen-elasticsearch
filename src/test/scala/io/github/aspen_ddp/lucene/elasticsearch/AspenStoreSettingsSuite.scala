@@ -46,12 +46,11 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
     val m = refused(settings(enabled, noReplicas, store -> "aspen", allocator -> "gateway_allocator"))
     assert(m.contains(allocator) && m.contains("gateway_allocator"))
 
-  test("check refuses replicas and auto-expanded replicas on an Aspen index"):
-    val replicas = refused(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 1))
-    assert(replicas.contains("index.number_of_replicas") && replicas.endsWith("until copy-free replicas (stage 3)"))
+  test("check accepts replicas and refuses auto-expanded replicas on an Aspen index"):
+    AspenStoreSettings.check(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 2))
     val auto = refused(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 0,
       "index.auto_expand_replicas" -> "0-1"))
-    assert(auto.contains("index.auto_expand_replicas") && auto.endsWith("until copy-free replicas (stage 3)"))
+    assert(auto.contains("index.auto_expand_replicas") && auto.contains("0-1"))
 
   test("check accepts index.aspen.enabled with an unset store type and allocator (template validation)"):
     AspenStoreSettings.check(settings(enabled, "index.number_of_replicas" -> 0))

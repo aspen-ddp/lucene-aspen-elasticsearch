@@ -58,13 +58,22 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    First, from stage 2's review (docs/superpowers/specs/2026-12-18-applier-and-restore-design.md): the Aspen directory
    opened off the cluster applier thread, and a restore changing an Aspen snapshot's index.store.type refused before
    the index is made (a fork hook for plugins to validate restored index metadata) -- DONE.
-   Lift stage 2's interim refusals: replicas (index.number_of_replicas above 0, auto_expand_replicas) and moves
-   (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement); revisit the replica default
-   the IndexSettingProvider sets (0) once replicas are copy-free.
+   Copy-free search replicas (docs/superpowers/specs/2026-12-18-search-replicas-design.md, plan
+   docs/superpowers/plans/2026-12-18-search-replicas.md) -- DONE for the replicas themselves: the fork's per-index
+   shard roles, realtime term vectors keyed on role, Engine.getSegmentInfo protected and wait_for reaching search
+   copies; the plugin's AspenRoleStrategy (SEARCH_ONLY replicas), the primary engine publishing each refresh, the
+   search engine, the replica recovery handler (an open, copying nothing) and the EnsureDocsSearchableAction handler.
+   number_of_replicas above 0 is accepted; auto_expand_replicas stays refused (a non-goal), and the provider's
+   replica default stays 0 (replicas are optional: the primary searches too). Left: replica moves (lifting
+   AspenMoveDecider for SEARCH_ONLY copies) and replica failure cases, then copy-free primary relocation and failover.
+   Lift stage 2's move refusal (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement).
    Check, from stage 1's review: a replica's RecoveryTarget bootstrap calls the provider's createEmptyTranslog, which
-   sets the lock token and takes write.lock: a search replica must never reach it, or it fences the primary; and an
-   engine reset (IndexShard.resetEngine) hands sync locations from the old translog to the new one, so a location
-   from a translog broken by a fenced writer must not map to a position the new writer reuses.
+   sets the lock token and takes write.lock: a search replica must never reach it, or it fences the primary --
+   ANSWERED for replicas: an unpromotable copy recovers through StatelessUnpromotableRelocationAction, whose handler
+   opens the engine and never reaches the bootstrap; AspenReplicaSuite pins that no replica's directory takes
+   write.lock or sets a token. Still open: an engine reset (IndexShard.resetEngine) hands sync locations from the old
+   translog to the new one, so a location from a translog broken by a fenced writer must not map to a position the new
+   writer reuses.
    Needs from lucene-aspen: nothing new expected.
 
 4. Caches and warming (stage 4)

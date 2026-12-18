@@ -68,6 +68,9 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   /** How many times the shown point changed: a refresh reports whether it did */
   private val changes = new AtomicLong()
 
+  /** The last location `getTranslogLastWriteLocation` handed out */
+  private val lastWriteLocations = new AtomicLong()
+
   // Set once by the constructor; volatile so other threads see them, as final fields would be seen
   @volatile private var readerManager: SearchReaderManager = uninitialized
   @volatile private var completionStatsCache: CompletionStatsCache = uninitialized
@@ -289,7 +292,14 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   override def getTranslogStats: TranslogStats = new TranslogStats()
 
-  override def getTranslogLastWriteLocation: Translog.Location = new Translog.Location(0, 0, 0)
+  /** Hands out a new location, above every one before, at each call: a replica learns of no writes, so "the last write"
+    * is whatever was written before now. A refresh's listeners (Elasticsearch's `RefreshListeners`, and the shard's
+    * pending-refresh tracking) take it as the refresh begins, so a location is covered only by a refresh begun after it
+    * was handed out. That is what a search-idle shard waits for on its next search: with one fixed location, the last
+    * refresh before the shard went idle would already cover it, and the search would run before the replica polled
+    */
+  override def getTranslogLastWriteLocation: Translog.Location =
+    new Translog.Location(0, lastWriteLocations.incrementAndGet(), 0)
 
   override def getMaxSeqNo: Long = shown.maxSeqNo
 

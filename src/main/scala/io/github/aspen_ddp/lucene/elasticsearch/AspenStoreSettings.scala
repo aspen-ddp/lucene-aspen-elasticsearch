@@ -10,9 +10,9 @@ import org.elasticsearch.index.{IndexMode, IndexModule, IndexSettingProvider, In
 import java.time.Instant
 
 /** Opting an index into Aspen: `index.aspen.enabled` selects the `aspen` store type and the `aspen` existing-shards
-  * allocator, and they must agree. Until copy-free replicas (stage 3), an Aspen index has no replicas: Elasticsearch
-  * would build a replica by peer recovery, copying files into what is, for an Aspen index, the same Aspen index. See
-  * "Opting in and index settings" in docs/superpowers/specs/2026-12-18-store-design.md
+  * allocator, and they must agree. An Aspen index may have replicas, each a copy-free search replica
+  * (`AspenRoleStrategy`), but not auto-expanded ones. See "Opting in and index settings" in
+  * docs/superpowers/specs/2026-12-18-store-design.md, and docs/superpowers/specs/2026-12-18-search-replicas-design.md
   */
 object AspenStoreSettings:
   /** The name of the `aspen` existing-shards allocator (`AspenShardsAllocator`) */
@@ -30,26 +30,19 @@ object AspenStoreSettings:
   val StoreWithoutEnabledMessage: String = "index.store.type = aspen requires index.aspen.enabled = true"
   val EnabledWithOtherAllocatorMessage: String =
     s"index.aspen.enabled requires $AllocatorKey = $AllocatorName (or unset), not %s"
-  val ReplicasMessage: String = s"index.aspen.enabled indices cannot have replicas ($ReplicasKey is %d): " +
-    "not until copy-free replicas (stage 3)"
   val AutoExpandMessage: String = s"index.aspen.enabled indices cannot have $AutoExpandKey (%s): " +
-    "not until copy-free replicas (stage 3)"
+    s"set $ReplicasKey instead"
 
   /** Whether an index keeps its Lucene index and translog in Aspen; fixed at index creation. It has no validator
-    * depending on the replica count: Elasticsearch validates a create request's own settings, with dependencies,
-    * before setting providers add theirs, so such a validator would see the default of one replica that the provider
-    * replaces. Replicas are refused by `check` and the plugin's update validators instead
+    * depending on the replica settings: Elasticsearch validates a create request's own settings, with dependencies,
+    * before setting providers add theirs. Auto-expanded replicas are refused by `check` and the plugin's update
+    * validator instead
     */
   val Enabled: Setting[java.lang.Boolean] =
     // UnmodifiableOnRestore (a fork change): a restore can neither flip it through index_settings nor remove it, so a
     // restored index is Aspen exactly when its snapshot's was
     Setting.boolSetting("index.aspen.enabled", false, Setting.Property.IndexScope, Setting.Property.Final,
       Setting.Property.UnmodifiableOnRestore)
-
-  /** Refuses a replica count above 0 for an Aspen index */
-  def checkReplicas(replicas: Int): Unit =
-    if replicas > 0 then
-      throw new IllegalArgumentException(ReplicasMessage.format(replicas))
 
   /** Refuses auto-expanded replicas for an Aspen index */
   def checkAutoExpand(autoExpand: AutoExpandReplicas): Unit =
@@ -61,10 +54,10 @@ object AspenStoreSettings:
     settings.keySet.contains(key) && Option(settings.get(key)).forall(_.isEmpty)
 
   /** Adds, to a new index whose request and template settings enable Aspen: `index.store.type: aspen`, the `aspen`
-    * existing-shards allocator, no node-left delay (stage 3's replicas reopen in place; nothing to wait for), and no
-    * replicas when the request and templates name none (Elasticsearch's default of one is refused until stage 3). It
-    * does not overrule the request or templates: an explicit value wins, and `check` (from `onIndexModule`) and the
-    * replica settings' update validators judge the result; `Enabled` has no validator of its own
+    * existing-shards allocator, no node-left delay (replicas reopen in place; nothing to wait for), and no replicas
+    * when the request and templates name none (replicas are optional: the primary searches too, and a one-node cluster
+    * stays green). It does not overrule the request or templates: an explicit value wins, and `check` (from
+    * `onIndexModule`) and the auto-expand update validator judge the result; `Enabled` has no validator of its own
     */
   val provider: IndexSettingProvider = new IndexSettingProvider:
     override def affectedSettings(): java.util.Set[String] =
@@ -109,11 +102,11 @@ object AspenStoreSettings:
   val RestoreWithOtherStoreMessage: String = s"$StoreTypeKey [%s] is not [${AspenPlugin.StoreType}]: an " +
     s"${Enabled.getKey} index keeps $StoreTypeKey [${AspenPlugin.StoreType}] on restore"
 
-  /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses replicas on an Aspen index. For a
-    * new index those are its final settings, with the provider's values; an index template's validation may build a
-    * temporary index without the provider's values, so an unset store type and allocator are accepted (the provider
-    * fills them in when an index is created from the template), while an explicitly empty store type is refused, as it
-    * would override the provider's
+  /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses auto-expanded replicas on an
+    * Aspen index. For a new index those are its final settings, with the provider's values; an index template's
+    * validation may build a temporary index without the provider's values, so an unset store type and allocator are
+    * accepted (the provider fills them in when an index is created from the template), while an explicitly empty store
+    * type is refused, as it would override the provider's
     */
   def check(settings: Settings): Unit =
     val enabled = Enabled.get(settings)
@@ -129,4 +122,3 @@ object AspenStoreSettings:
       allocator.filter(_ != AllocatorName).foreach: a =>
         throw new IllegalArgumentException(EnabledWithOtherAllocatorMessage.format(a))
       checkAutoExpand(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.get(settings))
-      checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(settings))
