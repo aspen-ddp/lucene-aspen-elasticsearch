@@ -1,0 +1,88 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import org.elasticsearch.cluster.metadata.IndexMetadata
+import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.{IndexModule, IndexVersion}
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.time.Instant
+import scala.jdk.CollectionConverters.*
+
+class AspenStoreSettingsSuite extends AnyFunSuite:
+  EsLogging.ensure()
+
+  private def settings(kv: (String, Any)*): Settings =
+    val b = Settings.builder()
+    kv.foreach((k, v) => b.put(k, v.toString))
+    b.build()
+
+  private val enabled = "index.aspen.enabled" -> true
+  private val noReplicas = "index.number_of_replicas" -> 0
+  private val store = "index.store.type"
+  private val allocator = "index.allocation.existing_shards_allocator"
+
+  /** What the provider adds for `input`, as a create request or template's settings */
+  private def provided(input: Settings, indexName: String = "idx"): Settings =
+    val b = Settings.builder()
+    AspenStoreSettings.provider.provideAdditionalSettings(indexName, null, null, false, null, Instant.now(), input,
+      java.util.List.of(), IndexVersion.current(), b)
+    b.build()
+
+  private def refused(s: Settings): String =
+    intercept[IllegalArgumentException](AspenStoreSettings.check(s)).getMessage
+
+  test("check refuses index.aspen.enabled with another store type, naming both settings"):
+    val m = refused(settings(enabled, noReplicas, store -> "fs"))
+    assert(m.contains("index.aspen.enabled") && m.contains("index.store.type") && m.contains("fs"))
+
+  test("check refuses index.aspen.enabled with an explicitly empty store type"):
+    assert(refused(settings(enabled, noReplicas, store -> "")).contains("index.store.type"))
+
+  test("check refuses store type aspen without index.aspen.enabled"):
+    assert(refused(settings(store -> "aspen")).contains("index.aspen.enabled"))
+
+  test("check refuses index.aspen.enabled with an existing-shards allocator other than aspen"):
+    val m = refused(settings(enabled, noReplicas, store -> "aspen", allocator -> "gateway_allocator"))
+    assert(m.contains(allocator) && m.contains("gateway_allocator"))
+
+  test("check refuses replicas and auto-expanded replicas on an Aspen index"):
+    val replicas = refused(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 1))
+    assert(replicas.contains("index.number_of_replicas") && replicas.endsWith("until copy-free replicas (stage 3)"))
+    val auto = refused(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 0,
+      "index.auto_expand_replicas" -> "0-1"))
+    assert(auto.contains("index.auto_expand_replicas") && auto.endsWith("until copy-free replicas (stage 3)"))
+
+  test("check accepts index.aspen.enabled with an unset store type and allocator (template validation)"):
+    AspenStoreSettings.check(settings(enabled, "index.number_of_replicas" -> 0))
+
+  test("check accepts a complete Aspen index and a plain index"):
+    AspenStoreSettings.check(settings(enabled, store -> "aspen", allocator -> "aspen", "index.number_of_replicas" -> 0))
+    AspenStoreSettings.check(settings("index.number_of_replicas" -> 2))
+
+  test("index.aspen.enabled alone, with Elasticsearch's default of one replica, passes request validation"):
+    assert(AspenStoreSettings.Enabled.get(settings(enabled)))
+
+  test("the provider adds the store type, allocator, node-left delay and no replicas to an Aspen index"):
+    val p = provided(settings(enabled))
+    assert(p.get(store) == "aspen")
+    assert(p.get(allocator) == "aspen")
+    assert(p.get("index.unassigned.node_left.delayed_timeout") == "0")
+    assert(p.get("index.number_of_replicas") == "0")
+
+  test("the provider leaves explicit store type and replicas to the request, which check then judges"):
+    val p = provided(settings(enabled, store -> "aspen", "index.number_of_replicas" -> 1))
+    assert(p.get(store) == null)
+    assert(p.get("index.number_of_replicas") == null)
+
+  test("the provider adds nothing to a plain index"):
+    assert(provided(settings("index.number_of_replicas" -> 1)).isEmpty)
+    assert(provided(Settings.EMPTY).isEmpty)
+
+  test("the provider declares every setting it adds"):
+    val added = provided(settings(enabled)).keySet.asScala
+    assert(added.subsetOf(AspenStoreSettings.provider.affectedSettings.asScala))
+
+  test("the plugin registers index.aspen.enabled and the provider"):
+    val plugin = AspenPlugin()
+    assert(plugin.getSettings.contains(AspenStoreSettings.Enabled))
+    assert(AspenStoreSettings.Enabled.hasIndexScope && AspenStoreSettings.Enabled.isFinal)

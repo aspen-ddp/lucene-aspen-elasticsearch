@@ -170,7 +170,7 @@ object TestCluster:
   private val Plugins: Seq[Class[? <: Plugin]] =
     Seq(classOf[AspenPlugin], classOf[Netty4Plugin], classOf[MockHttpTransport.TestPlugin])
 
-  private def timeValue(d: FiniteDuration): TimeValue = TimeValue.timeValueMillis(d.toMillis)
+  def timeValue(d: FiniteDuration): TimeValue = TimeValue.timeValueMillis(d.toMillis)
 
   /** Ports free now, all distinct: the sockets stay open until all are chosen */
   private def freePorts(n: Int): IndexedSeq[Int] =

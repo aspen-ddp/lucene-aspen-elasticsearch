@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.env.{Environment, NodeEnvironment}
-import org.elasticsearch.index.{IndexModule, IndexSettings}
+import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata}
+import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings}
 import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
 import org.elasticsearch.logging.LogManager
@@ -39,7 +40,33 @@ class AspenPlugin extends Plugin with EnginePlugin:
   private lazy val aspenContext: ExecutionContext =
     ExecutionContext.fromExecutorService(aspenPool, AspenPlugin.reportFailure)
 
-  override def getSettings: java.util.List[Setting[?]] = AspenNodeSettings.all.asJava
+  override def getSettings: java.util.List[Setting[?]] = (AspenStoreSettings.Enabled +: AspenNodeSettings.all).asJava
+
+  /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings` */
+  override def getAdditionalIndexSettingProviders(parameters: IndexSettingProvider.Parameters)
+      : java.util.Collection[IndexSettingProvider] =
+    Collections.singletonList(AspenStoreSettings.provider)
+
+  /** Checks an index's settings (`AspenStoreSettings.check`), and refuses shrink, split and clone involving an Aspen
+    * index: `MetadataCreateIndexService` builds a temporary `IndexService` from a new index's final settings, through
+    * `IndicesService`, which calls this, before it publishes the index. A resize target carries
+    * `index.resize.source.uuid` and the source's settings, so an Aspen source shows there as `index.aspen.enabled` or,
+    * if that is overridden, as the `aspen` store type
+    */
+  override def onIndexModule(indexModule: IndexModule): Unit =
+    val settings = indexModule.getSettings
+    AspenStoreSettings.check(settings)
+    val aspen = AspenStoreSettings.Enabled.get(settings) ||
+      IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType
+    if aspen && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
+      throw new IllegalArgumentException(AspenPlugin.ResizeMessage)
+    if AspenStoreSettings.Enabled.get(settings) then
+      // Settings updates: an open index's are applied to its settings through these validators before they are
+      // published, so adding replicas is refused (a closed index's are checked by `check`, on a new temporary index)
+      indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING, (_: Integer) => (),
+        (r: Integer) => AspenStoreSettings.checkReplicas(r))
+      indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING,
+        (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
     startAspen(services.environment(), services.nodeEnvironment())
@@ -125,6 +152,8 @@ class AspenPlugin extends Plugin with EnginePlugin:
 object AspenPlugin:
   /** The `index.store.type` of indices whose shards are in Aspen */
   val StoreType = "aspen"
+
+  val ResizeMessage: String = "index.aspen.enabled indices cannot be shrunk, split or cloned, nor be the target of one"
 
   private val log = LogManager.getLogger(classOf[AspenPlugin])
 
