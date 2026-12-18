@@ -1,9 +1,11 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions}
+import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.action.ActionListener
+import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
@@ -198,9 +200,82 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           // The primary's term rises (as a new primary's would); its next point carries it
           p.primary.primaryTerm.set(2L)
           indexAndRefresh(p.primary, primary, docs(1, 2))
-          higher.isDone shouldBe false
           search.refresh("test")
           higher.get(30, TimeUnit.SECONDS)
+          count(search) shouldBe 2
+        finally search.close()
+      finally primary.close()
+
+  atest("a listener for a term not yet shown is retried and completes once the term appears, with no new listener"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        try
+          val begun = new AtomicInteger()
+          search.asInstanceOf[AspenSearchEngine].beforeAspenRefresh = () => begun.incrementAndGet(): Unit
+          val higher = listen(search, 2L)
+          // The listener's own refresh succeeds but shows term 1
+          waitUntil(30.seconds)(begun.get >= 1)
+          Thread.sleep(100)
+          higher.isDone shouldBe false
+          // The new primary publishes at term 2; nothing refreshes the replica but its waiting listener's retries
+          p.primary.primaryTerm.set(2L)
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          higher.get(30, TimeUnit.SECONDS)
+          count(search) shouldBe 2
+        finally search.close()
+      finally primary.close()
+
+  atest("listeners added while a refresh is held queue at most one more refresh, and all complete"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val gate = new Semaphore(0)
+        @volatile var gating = true
+        try
+          val begun = new AtomicInteger()
+          search.asInstanceOf[AspenSearchEngine].beforeAspenRefresh = () =>
+            begun.incrementAndGet()
+            if gating then gate.acquire()
+          val held = Future(blocking(search.refresh("held")))(using ExecutionContext.global)
+          waitUntil(30.seconds)(gate.hasQueuedThreads)
+          val n = 16
+          val listeners = (0 until n).map(_ => listen(search, 1L))
+          Thread.sleep(200)
+          listeners.exists(_.isDone) shouldBe false
+          gating = false
+          gate.release()
+          Await.result(held, 30.seconds)
+          listeners.foreach(_.get(30, TimeUnit.SECONDS))
+          Thread.sleep(200)
+          // The held refresh, then the one listener-driven refresh that covers all n
+          begun.get shouldBe 2
+        finally
+          gating = false
+          gate.release(100)
+          search.close()
+      finally primary.close()
+
+  atest("a shown point whose state cannot be read still runs the refresh's later listeners"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val told = new AtomicInteger()
+        val external = new ReferenceManager.RefreshListener:
+          override def beforeRefresh(): Unit = ()
+          override def afterRefresh(didRefresh: Boolean): Unit = if didRefresh then told.incrementAndGet(): Unit
+        val search = p.replica.newSearchEngine(refreshListeners = Seq(external))
+        try
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          // As malformed user data would: reading the new point's state fails
+          search.asInstanceOf[AspenSearchEngine].beforeShownRead = () => throw new IllegalArgumentException("malformed")
+          search.refresh("test").refreshed shouldBe true
+          told.get shouldBe 1
           count(search) shouldBe 2
         finally search.close()
       finally primary.close()
@@ -294,6 +369,26 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         try
           search.segments().asScala should not be empty
           search.segments(false, false).asScala.map(_.getNumDocs).sum shouldBe 3
+        finally search.close()
+      finally primary.close()
+
+  atest("a force merge on a search replica is a no-op: it shows the merged segments at its next refresh"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        (0 until 3).foreach(i => indexAndRefresh(p.primary, primary, docs(i, i + 1)))
+        val search = p.replica.newSearchEngine()
+        try
+          def leaves = Using.resource(search.acquireSearcher("leaves"))(_.getIndexReader.leaves.size)
+          leaves shouldBe 3
+          search.forceMerge(true, 1, false, "merge")
+          leaves shouldBe 3
+          search.forceMerge(true, ForceMergeRequest.Defaults.MAX_NUM_SEGMENTS, true, "expunge")
+          p.primary.globalCheckpoint.set(primary.getPersistedLocalCheckpoint)
+          primary.forceMerge(true, 1, false, "merge")
+          search.refresh("test")
+          leaves shouldBe 1
+          count(search) shouldBe 3
         finally search.close()
       finally primary.close()
 

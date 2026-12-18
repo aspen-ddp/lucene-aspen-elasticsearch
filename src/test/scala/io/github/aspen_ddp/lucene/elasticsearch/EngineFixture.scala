@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer
 import org.apache.lucene.index.TieredMergePolicy
-import org.apache.lucene.search.IndexSearcher
+import org.apache.lucene.search.{IndexSearcher, ReferenceManager}
 import org.apache.lucene.search.similarities.BM25Similarity
 import org.apache.lucene.store.Directory
 import org.elasticsearch.TransportVersion
@@ -77,14 +77,17 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     val uuid = provider.createEmptyTranslog(shard.context, SequenceNumbers.NO_OPS_PERFORMED, primaryTerm.get, null)
     shard.store.associateIndexWithNewTranslog(uuid)
 
-  def config: EngineConfig = configured(promotable = true, warmer = null)
+  def config: EngineConfig = configured(promotable = true, warmer = null, java.util.List.of())
 
   /** The config of a search replica's engine on the shard (not promotable to primary), warming each new reader with
-    * `warmer` (none if null)
+    * `warmer` (none if null), with `refreshListeners` as its external refresh listeners
     */
-  def searchConfig(warmer: Engine.Warmer = null): EngineConfig = configured(promotable = false, warmer)
+  def searchConfig(warmer: Engine.Warmer = null,
+                   refreshListeners: Seq[ReferenceManager.RefreshListener] = Nil): EngineConfig =
+    configured(promotable = false, warmer, java.util.List.copyOf(refreshListeners.asJava))
 
-  private def configured(promotable: Boolean, warmer: Engine.Warmer): EngineConfig =
+  private def configured(promotable: Boolean, warmer: Engine.Warmer,
+                         externalRefreshListeners: java.util.List[ReferenceManager.RefreshListener]): EngineConfig =
     EngineConfig.builder()
       .shardId(shard.shardId)
       .threadPool(threadPool)
@@ -101,7 +104,7 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
       .queryCachingPolicy(IndexSearcher.getDefaultQueryCachingPolicy)
       .translogConfig(shard.translogConfig)
       .flushMergesAfter(TimeValue.timeValueMinutes(5))
-      .externalRefreshListener(java.util.List.of())
+      .externalRefreshListener(externalRefreshListeners)
       .internalRefreshListener(java.util.List.of())
       .indexSort(null)
       .circuitBreakerService(new NoneCircuitBreakerService())
@@ -120,8 +123,9 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
       .build()
 
   /** Opens a search replica's engine on the shard through `AspenEngineFactory` */
-  def newSearchEngine(warmer: Engine.Warmer = null): Engine =
-    AspenEngineFactory().newReadWriteEngine(searchConfig(warmer))
+  def newSearchEngine(warmer: Engine.Warmer = null,
+                      refreshListeners: Seq[ReferenceManager.RefreshListener] = Nil): Engine =
+    AspenEngineFactory().newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending */
   def newEngine(): Engine = AspenEngineFactory().newReadWriteEngine(config)

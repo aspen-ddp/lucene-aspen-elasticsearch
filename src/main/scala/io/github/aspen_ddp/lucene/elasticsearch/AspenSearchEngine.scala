@@ -5,7 +5,6 @@ import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, SegmentI
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.AlreadyClosedException
 import org.elasticsearch.action.ActionListener
-import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest
 import org.elasticsearch.cluster.routing.SplitShardCountSummary
 import org.elasticsearch.common.lucene.Lucene
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
@@ -30,7 +29,8 @@ import scala.util.control.NonFatal
   * in place through an `AspenNrtReaderManager` on the shard's own `AspenDirectory`, showing the newer of the primary's
   * latest published NRT point and its newest commit. It never writes to the index, takes `write.lock` or sets a lock
   * token, and receives no operations: it has no translog. Ported from lucene-aspen-opensearch's `AspenReplicaEngine`
-  * onto Elasticsearch's `Engine`, answering each operation it cannot perform as `ReadOnlyEngine` does.
+  * onto Elasticsearch's `Engine`, answering each operation it cannot perform as `ReadOnlyEngine` does, but for force
+  * merges, which are no-ops: the primary merges, and the replica shows the merged segments at its next refresh.
   *
   * Readers are wrapped as `ReadOnlyEngine` wraps them (soft deletes applied, then `ElasticsearchDirectoryReader`), by a
   * `ReferenceManager` over the Aspen manager that both searcher scopes use, warmed with the config's warmer before they
@@ -45,10 +45,14 @@ import scala.util.control.NonFatal
   * (a point with no term counts as `UNKNOWN_PRIMARY_TERM`). The generation asked is not compared: every request that
   * waits on a replica is sent after the primary's refresh or flush returned, which published first, so any refresh
   * begun afterwards shows that point or a newer one (see "Search engine" in
-  * docs/superpowers/specs/2026-12-18-search-replicas-design.md). Adding a listener starts a blocking refresh on the
-  * refresh pool; while listeners wait, a failed refresh is retried after `RetryDelay`, so a search-idle shard that is
-  * not polled still completes them once Aspen answers. Listeners still waiting when the engine closes fail with
-  * `AlreadyClosedException`.
+  * docs/superpowers/specs/2026-12-18-search-replicas-design.md). Adding a listener queues a blocking refresh on the
+  * refresh pool unless one is queued and not yet begun, which covers it: at most one per shard waits there. While
+  * listeners wait, a failed refresh, or a successful one that does not show the term they wait for, is retried after
+  * `RetryDelay`, so a search-idle shard that is not polled still completes them once Aspen answers and the term is
+  * published. Listeners still waiting when the engine closes fail with `AlreadyClosedException`.
+  *
+  * A shown point whose state cannot be read (malformed user data) keeps the previous state, logged at warn; the
+  * refresh's other listeners still run.
   *
   * Closing closes the reader manager. Nothing depends on it: the readers' open files are registered under the
   * directory's lease, which expires on its own
@@ -58,6 +62,11 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   /** Tests: runs as each refresh begins to read Aspen; an exception fails that refresh */
   @volatile private[elasticsearch] var beforeAspenRefresh: () => Unit = () => ()
+
+  /** Tests: runs as the state of a newly shown point is read; an exception fails that read, as malformed user data
+    * would
+    */
+  @volatile private[elasticsearch] var beforeShownRead: () => Unit = () => ()
 
   /** What the shown point holds */
   @volatile private var shown: Shown = uninitialized
@@ -90,6 +99,11 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   /** Whether a retry of a failed refresh is scheduled for waiting listeners */
   private val retryScheduled = new AtomicBoolean()
 
+  /** Whether a listeners' refresh is queued on the refresh pool and has not yet begun: set when one is submitted,
+    * cleared as any refresh begins (before it counts in `begun`), which covers every listener added before
+    */
+  private val listenersRefreshQueued = new AtomicBoolean()
+
   // The refresh in progress: written under the reader manager's refresh lock only
   private var ticket = 0L
   private var succeeded = false
@@ -105,6 +119,7 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     readerManager.addListener(new ReferenceManager.RefreshListener:
       override def beforeRefresh(): Unit =
         listenersLock.synchronized:
+          listenersRefreshQueued.set(false)
           begun += 1
           ticket = begun
         succeeded = false
@@ -138,23 +153,35 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       case NonFatal(e) =>
         if !isClosed.get then logger.warn(s"Warming a new reader of $shardId failed", e)
 
-  /** The shown point changed: reads its state, and the newest commit again (kept if the read fails) */
+  /** The shown point changed: reads its state, and the newest commit again (each kept if its read fails, so the
+    * refresh's later listeners still run)
+    */
   private def shownChanged(): Unit =
     changes.incrementAndGet()
-    shown = withReader(Shown.of)
+    try
+      beforeShownRead()
+      shown = withReader(Shown.of)
+    catch
+      case NonFatal(e) =>
+        if !isClosed.get then
+          logger.warn(s"Reading the state of the point $shardId shows failed; keeping the previous state", e)
     try lastCommitted = store.readLastCommittedSegmentsInfo()
     catch
       case NonFatal(e) =>
         if !isClosed.get then logger.warn(s"Reading the newest commit of $shardId failed; keeping the previous", e)
 
-  /** Completes the listeners waiting since before refresh `ticket`, which succeeded, if the shown term suffices */
+  /** Completes the listeners waiting since before refresh `ticket`, which succeeded, if the shown term suffices. If
+    * listeners still wait (for a term not yet shown), a retry is scheduled: nothing else may refresh a search-idle
+    * shard
+    */
   private def completeListeners(ticket: Long): Unit =
     val s = shown
     val term = s.primaryTerm.getOrElse(Engine.UNKNOWN_PRIMARY_TERM)
-    val ready = listenersLock.synchronized:
+    val (ready, more) = listenersLock.synchronized:
       val (done, rest) = waiting.partition(w => w.after < ticket && term >= w.minPrimaryTerm)
       waiting = rest
-      done
+      (done, rest.nonEmpty)
+    if more then retryLater()
     ready.reverse.foreach: w =>
       try w.listener.onResponse(java.lang.Long.valueOf(s.generation))
       catch case NonFatal(e) => logger.warn(s"A primary term and generation listener of $shardId failed", e)
@@ -176,18 +203,23 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
         retryLater()
     finally ref.close()
 
-  /** A blocking refresh for waiting listeners, on the refresh pool */
+  /** A blocking refresh for waiting listeners, on the refresh pool, unless one is queued and has not yet begun: that
+    * one begins after every listener added so far, so it covers them. At most one is queued per shard, so listeners
+    * (one per realtime get on the replica) cannot fill the node's refresh pool with refreshes of one shard
+    */
   private def refreshForListeners(): Unit =
-    try
-      config.getThreadPool.executor(ThreadPool.Names.REFRESH).execute(() =>
-        try refreshing("primary_term_and_generation", blocking = true)
-        catch
-          case e: AlreadyClosedException => logger.debug(s"$shardId closed before its listeners' refresh", e)
-          case NonFatal(e) => logger.warn(s"The listeners' refresh of $shardId failed", e))
-    catch
-      case NonFatal(e) =>
-        logger.warn(s"Starting a refresh of $shardId for its listeners failed; retrying", e)
-        retryLater()
+    if listenersRefreshQueued.compareAndSet(false, true) then
+      try
+        config.getThreadPool.executor(ThreadPool.Names.REFRESH).execute(() =>
+          try refreshing("primary_term_and_generation", blocking = true)
+          catch
+            case e: AlreadyClosedException => logger.debug(s"$shardId closed before its listeners' refresh", e)
+            case NonFatal(e) => logger.warn(s"The listeners' refresh of $shardId failed", e))
+      catch
+        case NonFatal(e) =>
+          listenersRefreshQueued.set(false)
+          logger.warn(s"Starting a refresh of $shardId for its listeners failed; retrying", e)
+          retryLater()
 
   /** Schedules a listeners' refresh after `RetryDelay`, if listeners wait and none is scheduled */
   private def retryLater(): Unit =
@@ -337,14 +369,12 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   override def rollTranslogGeneration(): Unit = ()
 
-  /** As `ReadOnlyEngine`: refused if it would merge the shown point's segments, a no-op otherwise */
+  /** A no-op: the primary merges the index this replica reads in place, which shows the merged segments at its next
+    * refresh. A force merge runs on every copy of a shard (`TransportForceMergeAction`), so refusing it here would fail
+    * every force merge of an index with replicas
+    */
   override def forceMerge(flush: Boolean, maxNumSegments: Int, onlyExpungeDeletes: Boolean,
-                          forceMergeUUID: String): Unit =
-    if maxNumSegments != ForceMergeRequest.Defaults.MAX_NUM_SEGMENTS then
-      val segments = withReader(r => AspenNrtReaderManager.segmentInfos(r).size)
-      if maxNumSegments < segments then
-        throw new UnsupportedOperationException(s"force merge is not supported on a search replica, target max " +
-          s"number of segments[$maxNumSegments], current number of segments[$segments]")
+                          forceMergeUUID: String): Unit = ()
 
   /** The newest commit, read now; nothing keeps its files but the primary's deletion policy */
   override def acquireLastIndexCommit(flushFirst: Boolean): Engine.IndexCommitRef =

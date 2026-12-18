@@ -23,9 +23,10 @@ import scala.compiletime.uninitialized
   * published; as checkpoints are ordered by writer epoch, replicas would show it in place of that point.
   *
   * A `WriterFenced` publish (another writer took `write.lock`) fails the engine and is rethrown, failing the refresh;
-  * any other publish failure is logged and leaves the refresh successful, the next refresh publishing again. The
-  * publisher is closed first on close and on failure; a publish failing once the engine is stopping is logged at
-  * debug. Nothing depends on the close: the publisher's holds are in the writer, and vanish with it.
+  * any other publish failure is logged and leaves the refresh successful, the next refresh publishing again. Until it
+  * has, `refreshNeeded` is true, so a quiet primary's scheduled refresh still runs and retries. The publisher is
+  * closed first on close and on failure; a publish failing once the engine is stopping is logged at debug. Nothing
+  * depends on the close: the publisher's holds are in the writer, and vanish with it.
   *
   * `createWriter` and `createInternalReaderManager` run inside `InternalEngine`'s constructor, before this class's own
   * initialisers: the fields they set are `uninitialized` (no initialiser resets them), and the publishing state lives
@@ -76,6 +77,9 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
 
     /** Whether the last publish failed, so the next refresh publishes even if the engine's reader is unchanged */
     @volatile private var retry = false
+
+    /** Whether a failed publish waits for the next refresh to publish again */
+    def retryPending: Boolean = retry && !stopping
 
     /** Built at the first refresh once translog recovery is done; null until then. Guarded by `this` */
     private var publisher: AspenNrtPublisher = null
@@ -141,6 +145,12 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
   override def failEngine(reason: String, failure: Exception): Unit =
     closePublisher()
     super.failEngine(reason, failure)
+
+  /** `InternalEngine`'s, or a failed publish waits to be retried: a primary with nothing new to show would otherwise
+    * skip its scheduled refreshes, and its replicas would lag until the next write
+    */
+  override def refreshNeeded(): Boolean =
+    super.refreshNeeded() || (publishing != null && publishing.retryPending)
 
   /** Never skips a scheduled refresh for search idleness: the primary's idleness counts only searches on the primary,
     * while its search replicas show only what it publishes, which it does at refresh. An idle primary would leave

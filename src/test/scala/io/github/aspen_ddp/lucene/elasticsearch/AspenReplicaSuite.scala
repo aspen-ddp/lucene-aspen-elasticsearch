@@ -18,7 +18,7 @@ import java.io.IOException
 import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.{Failure, Try}
+import scala.util.{Failure, Try, Using}
 
 /** Copy-free search replicas of Aspen indices on a cluster of in-process nodes: their roles, their recovery (an open,
   * copying nothing), what they show and when, replica count changes, moves and failures (a replica's node, the
@@ -59,9 +59,9 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       .setSettings(Settings.builder().put("index.number_of_replicas", replicas)).get()
     cluster.waitForGreen(index)
 
-  /** Each copy's recovery state of `index`, by whether it is the primary */
+  /** Each copy's recovery state of `index`, by whether it is the primary (asked of a running node: node 0 may be down) */
   private def recoveries(cluster: TestCluster, index: String): Seq[RecoveryState] =
-    cluster.client().admin().indices().prepareRecoveries(index).get().shardRecoveryInfos().get(index).asScala.toSeq
+    cluster.client(cluster.running.head).admin().indices().prepareRecoveries(index).get().shardRecoveryInfos().get(index).asScala.toSeq
       .map(_.recoveryState)
 
   /** The message of the `IllegalArgumentException` `request` fails with, under any wrapping */
@@ -232,6 +232,28 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       // Past the primary's scheduled refresh (the default interval, 1 s); the replica, idle, has not polled since
       Thread.sleep(2500)
       foundOn(cluster, node, "aspen", "a") shouldBe 1
+
+  atest("_forcemerge to 1 segment on an Aspen index with replicas fails no shard; the replicas show 1 segment"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(2, "index.refresh_interval" -> "-1"))
+      for i <- 0 until 3 do
+        put(cluster, "aspen", s"d$i")
+        cluster.client().admin().indices().prepareRefresh("aspen").get()
+      val replicas = replicaNodes(cluster, "aspen")
+      for node <- replicas do
+        withClue(s"${cluster.nodeName(node)}: "):
+          Using.resource(searchEngineOn(cluster, node, "aspen").acquireSearcher("leaves"))(
+            _.getIndexReader.leaves.size) shouldBe 3
+      val merged = cluster.client().admin().indices().prepareForceMerge("aspen").setMaxNumSegments(1).get(timeout)
+      withClue(s"${merged.getShardFailures.asScala.map(_.reason)}: "):
+        merged.getFailedShards shouldBe 0
+      cluster.client().admin().indices().prepareRefresh("aspen").get()
+      for node <- replicas do
+        withClue(s"${cluster.nodeName(node)}: "):
+          Using.resource(searchEngineOn(cluster, node, "aspen").acquireSearcher("leaves"))(
+            _.getIndexReader.leaves.size) shouldBe 1
+          countOn(cluster, node, "aspen") shouldBe 3
+      succeed
 
   atest("replicas can be added to and removed from an Aspen index"):
     withAspenCluster(3): cluster =>

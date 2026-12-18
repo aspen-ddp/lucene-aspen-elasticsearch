@@ -2,10 +2,12 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions, WriterFenced}
 import org.apache.lucene.store.AlreadyClosedException
-import org.elasticsearch.index.engine.TranslogHandler
+import org.elasticsearch.action.support.PlainActionFuture
+import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import scala.concurrent.Future
 import scala.concurrent.duration.*
@@ -107,6 +109,33 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         val data = CheckpointUserData.decode(fixture.shard.store.readLastCommittedSegmentsInfo().getUserData)
         data.primaryTerm shouldBe Some(3)
         data.localCheckpoint shouldBe 0
+      finally engine.close()
+
+  atest("a failed publish is retried by the next scheduled refresh without a new write"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine()
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        published(index)._1 shouldBe 1
+        fixture.index(engine, "doc-1")
+        @volatile var failed = false
+        engine.asInstanceOf[AspenPrimaryEngine].beforePublish = () =>
+          if !failed then
+            failed = true
+            throw new IOException("Aspen unreachable")
+        // The publish fails transiently; the refresh itself succeeds and the engine's reader shows doc-1
+        engine.refresh("failing")
+        assert(failed, "the publish never ran")
+        published(index)._1 shouldBe 1
+        fixture.failures shouldBe empty
+        // No new write: a scheduled refresh runs only if the engine says one is needed (IndexShard.scheduledRefresh)
+        engine.refreshNeeded() shouldBe true
+        val f = new PlainActionFuture[Engine.RefreshResult]()
+        engine.maybeRefresh("scheduled", f)
+        f.actionGet(30, TimeUnit.SECONDS)
+        published(index)._1 shouldBe 2
+        engine.refreshNeeded() shouldBe false
       finally engine.close()
 
   atest("a fenced publish fails the engine and the refresh"):

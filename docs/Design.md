@@ -123,7 +123,8 @@ explains each in full.
   before the refresh (also given as the max sequence number) and the primary term; every commit carries the primary
   term too (`getCommitExtraUserData`), so whichever of the two a replica shows has its term. A `WriterFenced` publish
   (another writer took `write.lock`) fails the engine and the refresh; any other publish failure is logged and the next
-  refresh publishes again; failures once the engine is closing are logged at debug. Close, `flushAndClose` and
+  refresh publishes again, `refreshNeeded` staying true until it has, so a quiet primary's scheduled refresh still
+  runs and retries; failures once the engine is closing are logged at debug. Close, `flushAndClose` and
   `failEngine` close the publisher, but nothing depends on it: its holds are in the writer and vanish with it. The
   primary never skips a scheduled refresh for search idleness (`allowSearchIdleOptimization` is false, as for the
   stateless indexing engine): its idleness counts only searches on the primary, while its replicas show only what it
@@ -138,20 +139,25 @@ explains each in full.
   `ReadOnlyEngine` wraps them (soft deletes, `ElasticsearchDirectoryReader`), warmed with the config's warmer before
   they are shown, with the config's internal and external refresh listeners wired. `refreshNeeded` is always true, so
   the scheduled refresh polls Aspen; `maybeRefresh` does not block, `refresh` does. Sequence-number stats come from the
-  shown point's user data (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint (the data
-  is durable in Aspen). There is no translog (empty stats); writes and `getForUpdate` are refused, and flushes, merges
-  and history operations answered as `ReadOnlyEngine` answers them. A get is answered from the shown point, as
-  `ReadOnlyEngine` answers it: realtime term vectors and gets that end on a replica do so after the primary made the
+  shown point's user data (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint (the data is
+  durable in Aspen). There is no translog (empty stats); writes and `getForUpdate` are refused, and flushes and history
+  operations answered as `ReadOnlyEngine` answers them. A force merge is a no-op, as in the stateless search engine and
+  lucene-aspen-opensearch's `AspenReplicaEngine`: `_forcemerge` runs on every copy, the primary merges the index the
+  replica reads, and the replica shows the merged segments at its next refresh. A get is answered from the shown point,
+  as `ReadOnlyEngine` answers it: realtime term vectors and gets that end on a replica do so after the primary made the
   document searchable. `segments` goes through `Engine.getSegmentInfo` (fork change 3). A failed refresh (Aspen
-  unreachable) is logged and keeps the shown reader; it never fails the engine.
+  unreachable) is logged and keeps the shown reader; it never fails the engine. A shown point whose state cannot be read
+  (malformed user data) keeps the previous state, logged, and the refresh's other listeners still run.
   `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first successful
-  refresh begun after the listener was added whose shown point (a commit's included) carries a primary term at least
-  the one asked; the generation asked is not compared, ordering making it unnecessary (spec: "Search engine"). Adding
-  a listener starts a refresh on the refresh pool; while listeners wait, a failed refresh is retried after a second,
-  so a search-idle shard completes them too; those still waiting when the engine closes fail with
-  `AlreadyClosedException`. `getTranslogLastWriteLocation` hands out a new, higher location at each call, so a
-  location is covered only by a refresh begun after it was handed out: a search-idle replica's next search waits for
-  the poll it starts (with one fixed location, the last refresh before the shard went idle would already cover it).
+  refresh begun after the listener was added whose shown point (a commit's included) carries a primary term at least the
+  one asked; the generation asked is not compared, ordering making it unnecessary (spec: "Search engine"). Adding a
+  listener queues a refresh on the refresh pool unless one is queued and not yet begun (it begins after the listener was
+  added, so it covers it): at most one per shard waits there, however many realtime gets reach the replica. While
+  listeners wait, a failed refresh, or one that shows a term older than one they wait for, is retried after a second, so
+  a search-idle shard completes them too; those still waiting when the engine closes fail with `AlreadyClosedException`.
+  `getTranslogLastWriteLocation` hands out a new, higher location at each call, so a location is covered only by a
+  refresh begun after it was handed out: a search-idle replica's next search waits for the poll it starts (with one
+  fixed location, the last refresh before the shard went idle would already cover it).
 - **Shard roles (implemented, stage 3).** `AspenRoleStrategy`, the plugin's `ShardRoutingRoleStrategy`, through the
   fork's per-index overloads: an `index.aspen.enabled` index's primary is a `DEFAULT` copy and each of its replicas a
   `SEARCH_ONLY` copy (unpromotable, searchable), which Elasticsearch leaves out of the write path, checkpoints and
@@ -487,7 +493,9 @@ an engine waiting for a live writer's lease), acknowledgements waiting for durab
 by row, generation rolls and trims at flush, and no file under the shard's translog path. `AspenSearchEngineSuite`
 runs a primary engine and a search engine over two directories of one Aspen index: what the replica shows and when,
 the term-and-generation listener's ordering (a refresh held in flight by the warmer cannot complete a listener added
-after it began), Aspen failing a refresh, and that the replica never locks, sets a token or writes.
+after it began), a listener for a term not yet shown completing once it is published, listeners added during a
+refresh queueing at most one more, Aspen failing a refresh, a shown point's state failing to read, force merges as
+no-ops, and that the replica never locks, sets a token or writes.
 `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the routing table, recoveries that copy
 nothing, no `write.lock` or token on a replica's directory, searches on each replica after `_refresh`, `refresh=true`
 and `refresh=wait_for` and within three intervals without one, realtime get, multi-get, term vectors and multi term
@@ -496,8 +504,8 @@ recovered by copying files, `auto_expand_replicas` still refused, replica moves 
 (copying nothing), a replica's node lost, the primary's node lost (a higher term, no document lost, an explicit
 refresh reaching the reallocated replica), Aspen unreachable from a replica's node (through the search engine's
 refresh hook: the replica keeps serving and catches up) and at a replica's open on one node (the test plugin's
-per-node `failOpensOn`: the allocation is retried), closing and reopening, deleting, and restoring a snapshot with a
-replica.
+per-node `failOpensOn`: the allocation is retried), closing and reopening, deleting, restoring a snapshot with a
+replica, and `_forcemerge` to one segment failing no copy, the replicas then showing one segment.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting
