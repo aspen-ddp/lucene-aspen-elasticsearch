@@ -223,6 +223,62 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
     .map: t =>
       t.failed.get shouldBe a[NoSuchIndex]
 
+  atest("a thread interrupted while waiting for the open gets an IOException and keeps its interrupt"):
+    val n = aspenNode
+    val late = Promise[Directory]()
+    blockingly:
+      val dir = open(factory(n, (_, _, _, _) => late.future), indexSettings())
+      val thrown = AtomicReference[Throwable]()
+      val interrupted = AtomicReference[Boolean](false)
+      val t = new Thread(() =>
+        try dir.listAll()
+        catch case e: Throwable => thrown.set(e)
+        interrupted.set(Thread.currentThread.isInterrupted))
+      t.start()
+      Thread.sleep(200)
+      t.interrupt()
+      t.join(5000)
+      dir.close()
+      thrown.get shouldBe an[IOException]
+      thrown.get.getCause shouldBe an[InterruptedException]
+      interrupted.get shouldBe true
+
+  atest("shards opened together share one wait for the node's connection"):
+    val n = aspenNode
+    val connected = new CountDownLatch(1)
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    blockingly:
+      val f = AspenDirectoryFactory(_ =>
+        calls.incrementAndGet()
+        connected.await()
+        Some(n), () => true, 5.seconds)
+      val dirs = Seq.fill(5)(open(f, indexSettings()))
+      try
+        Thread.sleep(300)
+        calls.get shouldBe 1
+        connected.countDown()
+        all(dirs.map(_.listAll().toSeq)) shouldBe empty
+      finally dirs.foreach(_.close())
+
+  atest("an open past its outer bound fails the first use, and the directory opened late is closed"):
+    val n = aspenNode
+    val late = Promise[Directory]()
+    val closed = Promise[Unit]()
+    blockingly:
+      val f = AspenDirectoryFactory(_ => Some(n), () => true, 5.seconds, (_, _, _, _) => late.future,
+        openTimeout = _ => 300.millis)
+      val dir = open(f, indexSettings())
+      val e = intercept[IOException](dir.listAll())
+      (e.getMessage + Option(e.getCause).map(_.getMessage).getOrElse("")) should include("did not finish within")
+      late.success(closeObserved(closed))
+      dir.close()
+    .flatMap(_ => closed.future)
+    .map(_ => succeed)
+
+  test("the default outer bound on an open is four Aspen I/O timeouts and a lease"):
+    val o = AspenNode.directoryOptions("node-a")
+    AspenDirectoryFactory.openTimeout(o) shouldBe o.ioTimeout * 4 + o.leaseExpiry
+
   atest("the data-set size is 0 while the open is pending"):
     val n = aspenNode
     val late = Promise[Directory]()

@@ -35,3 +35,21 @@ an item moves there when it is decided.
      ("debatable"), so the change may need a design discussion there first.
    Alternative: promotable Aspen replicas (the OpenSearch fork's model), which avoid the outage by promotion, were
    ruled out by the master spec as far larger (docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md).
+
+2. Free recovery slots held by opens waiting on an unreachable Aspen system
+   Today: an Aspen shard's recovery waits for its directory's open, which runs off the cluster applier thread (up to
+   the node's 30 s connection wait, then the open's outer bound of four Aspen I/O timeouts and a lease). Recoveries in
+   progress count toward cluster.routing.allocation.node_initial_primaries_recoveries (4 by default) and
+   node_concurrent_recoveries, so while Aspen is slow or unreachable, new primaries of every index on that node, Aspen
+   or not, are throttled behind them. A shard closed meanwhile already frees its slot at once (its open is abandoned).
+   docs/Design.md lists this as a known gap.
+   Possible behaviour, one of:
+   - Fail an open at once while the node's connection to Aspen is known to be down (the connection's last attempt
+     failed within its retry interval), instead of waiting for it: the slot is freed in milliseconds.
+   - A shorter outer bound on the open while other recoveries are throttled behind it.
+   Advantages: an Aspen outage stops affecting a node's other indices; Aspen shards are retried by Elasticsearch's
+   allocation retries, as any failing store is.
+   Drawbacks: each failure counts toward index.allocation.max_retries (5), after which the shard stays unassigned
+   until _cluster/reroute?retry_failed or a node joining or leaving: a short outage could leave Aspen shards
+   unassigned that waiting would have opened. The first option needs the connection state exposed to the factory
+   (AspenNodeConnection knows it), and a choice of how stale a failed attempt may be before it counts.

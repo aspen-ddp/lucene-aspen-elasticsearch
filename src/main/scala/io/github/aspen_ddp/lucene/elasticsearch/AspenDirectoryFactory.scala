@@ -8,9 +8,9 @@ import org.elasticsearch.index.shard.ShardPath
 import org.elasticsearch.plugins.IndexStorePlugin
 
 import java.io.IOException
-import java.util.concurrent.Executors
+import java.util.concurrent.{Executors, TimeUnit}
 import scala.concurrent.duration.*
-import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Try
 
 /** The `aspen` store type's directory factory: each shard's directory is an `AspenDirectory` on the Aspen index named
@@ -39,12 +39,26 @@ import scala.util.Try
   * @param connectWait   how long a shard's open waits for the node's connection to Aspen
   * @param openDirectory opens or creates a shard's Aspen index by name, then its directory with the given options,
   *                      creating the index only while the last argument says the shard still wants it (tests wrap it)
+  * @param openTimeout   the outer bound on `openDirectory`, from the node's directory options: a safety net well above
+  *                      the sum of its steps' own bounds, so that an open that never completes fails the shard's
+  *                      recovery instead of holding a generic thread for good (a directory it opens late is closed)
   */
 final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
                                   configured: () => Boolean,
                                   connectWait: FiniteDuration,
-                                  openDirectory: AspenDirectoryFactory.Opener = AspenDirectoryFactory.openOrCreate)
+                                  openDirectory: AspenDirectoryFactory.Opener = AspenDirectoryFactory.openOrCreate,
+                                  openTimeout: DirectoryOptions => FiniteDuration = AspenDirectoryFactory.openTimeout)
     extends IndexStorePlugin.DirectoryFactory:
+
+  /** The wait for the node's connection in progress, shared by every shard opened meanwhile: a node given many shards
+    * while Aspen is unreachable holds one opener thread for it, not one per shard
+    */
+  private var connecting: Future[Option[AspenNode]] = Future.successful(None)
+
+  private def connection(): Future[Option[AspenNode]] = synchronized:
+    if connecting.isCompleted then
+      connecting = Future(blocking(node(connectWait)))(using AspenDirectoryFactory.openers)
+    connecting
 
   /** Elasticsearch creates every shard's directory with its routing; without one there is no shard to open */
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath): Directory =
@@ -61,9 +75,10 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val term = indexSettings.getIndexMetadata.primaryTerm(shard)
     AspenShardDirectory(AspenPendingDirectory(name, wanted =>
       given ExecutionContext = AspenDirectoryFactory.openers
-      Future(blocking(node(connectWait)))
+      connection()
         .map(_.getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage)))
-        .flatMap(n => openDirectory(n, name, n.options, wanted))
+        .flatMap(n => AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options, wanted),
+          openTimeout(n.options)))
         .map: directory =>
           try
             setLockToken(directory, term)
@@ -80,6 +95,31 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
       case other => throw new IllegalStateException(s"Expected an AspenDirectory, got ${other.getClass.getName}")
 
 object AspenDirectoryFactory:
+  /** The default outer bound on a shard's open: its steps (open, create, open again, the directory's open and its
+    * lease) are each bounded by `ioTimeout`, so four of them and a lease's expiry is a bound none should reach
+    */
+  def openTimeout(options: DirectoryOptions): FiniteDuration = options.ioTimeout * 4 + options.leaseExpiry
+
+  /** Times out opens, on one daemon thread */
+  private val timer = Executors.newSingleThreadScheduledExecutor: r =>
+    val t = new Thread(r, "aspen-directory-open-timer")
+    t.setDaemon(true)
+    t
+
+  /** `open`, failed with an `IOException` if it has not completed within `timeout`; a directory it opens later is
+    * closed, releasing its lease
+    */
+  private def bounded(name: String, open: Future[Directory], timeout: FiniteDuration): Future[Directory] =
+    val result = Promise[Directory]()
+    val timing = timer.schedule((() =>
+      if result.tryFailure(new IOException(s"Opening the Aspen directory of $name did not finish within $timeout"))
+      then open.foreach(d => Try(d.close()))(using ExecutionContext.parasitic)): Runnable,
+      timeout.toMillis, TimeUnit.MILLISECONDS)
+    open.onComplete(t =>
+      timing.cancel(false)
+      result.tryComplete(t))(using ExecutionContext.parasitic)
+    result.future
+
   /** Opens or creates a shard's Aspen index by name, then its directory with the given options, creating the index
     * only while the last argument answers true
     */

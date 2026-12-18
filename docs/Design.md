@@ -198,14 +198,17 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   after `cluster.follower_lag.timeout` (90 s) is removed from the cluster, its other indices with it. So it only makes
   its checks (a replica, a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
   `AspenPendingDirectory`, whose open runs on the factory's own daemon threads: up to 30 s waiting for the node's
-  connection (`aspenConnectWait`), then opening or creating the index and its directory, each Aspen step bounded by
-  `ioTimeout`. The shard's first use waits for it: its recovery, on the generic pool. A failed open fails that
-  recovery with an `IOException` naming the index, so Elasticsearch's allocation retries try again, as for any failing
-  store. The open sets the directory's lock token to the shard's primary term from the index metadata before anything
-  can use it, so every write the shard makes is fenced at that term: an empty store's first commit and a restore's
-  files, before the engine starts, as well as the engine's own. A shard's recovery holds its store open while it
-  waits, so Elasticsearch closes the store of a shard removed meanwhile (its index deleted, say) only once the open
-  completes: an `IndexEventListener` therefore abandons the pending open as the shard is closed
+  connection (`aspenConnectWait`; one wait shared by every shard opened meanwhile, so a node given many shards while
+  Aspen is unreachable holds one thread for it), then opening or creating the index and its directory, each Aspen step
+  bounded by `ioTimeout` and the whole open by four of them and a lease's expiry (an open past that fails, and a
+  directory it opens late is closed), so a recovery never waits for good; an interrupted wait fails with an
+  `IOException`, the thread's interrupt kept. The shard's first use waits for it: its recovery, on the generic pool. A
+  failed open fails that recovery with an `IOException` naming the index, so Elasticsearch's allocation retries try
+  again, as for any failing store. The open sets the directory's lock token to the shard's primary term from the index
+  metadata before anything can use it, so every write the shard makes is fenced at that term: an empty store's first
+  commit and a restore's files, before the engine starts, as well as the engine's own. A shard's recovery holds its
+  store open while it waits, so Elasticsearch closes the store of a shard removed meanwhile (its index deleted, say)
+  only once the open completes: an `IndexEventListener` therefore abandons the pending open as the shard is closed
   (`beforeIndexShardClosed`). An abandoned open never creates the shard's Aspen index, so a shard deleted meanwhile
   leaves none behind, and the calls waiting for it fail at once, so the recovery ends and frees its recovery slot; an
   open that completes anyway is closed with the store, releasing its lease. Size estimates never wait: the data-set
@@ -289,10 +292,11 @@ listed by prefix):
   `index_settings`) gives a red index rather than a refusal: the settings check first runs when each shard is created
   and fails it. Lifting the replica refusals, later in stage 3, removes it.
 - **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
-  open (up to the 30 s connection wait, then Aspen's `ioTimeout` per step) instead of failing within 10 s as before.
+  open (up to the 30 s connection wait, then the open's outer bound) instead of failing within 10 s as before.
   Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
   and `node_concurrent_recoveries`, so on that node new primaries of other indices, Aspen or not, wait behind them
-  (throttled, not failed) until the opens complete or fail.
+  (throttled, not failed) until the opens complete or fail. A shard closed meanwhile frees its slot at once (its open
+  is abandoned). Possible remedies, and what they cost in allocation retries, are `Backlog.txt` item 2.
 
 ## Constraints
 

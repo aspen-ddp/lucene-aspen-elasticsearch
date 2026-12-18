@@ -10,8 +10,8 @@ import scala.util.{Failure, Success, Try}
 
 /** A shard's directory while its Aspen open runs in the background: `AspenDirectoryFactory.newDirectory` returns at
   * once, on the cluster applier thread, and the first call that needs the directory (the shard's recovery, on the
-  * generic pool) waits for the open. The wait has no bound of its own: each step of the open is bounded (the node's
-  * connection wait, Aspen's `ioTimeout`).
+  * generic pool) waits for the open. The wait has no bound of its own: the open is bounded (the node's connection
+  * wait, then the factory's outer bound on the open).
   *
   * A failed open fails every call with an `IOException` naming the index, as a failing directory would, so the shard's
   * recovery fails and Elasticsearch's allocation retries try again. Closing before the open completes closes the
@@ -48,12 +48,17 @@ final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future
   def directory: Directory =
     val first = if opened.isCompleted then opened else Future.firstCompletedOf(Seq(opened, abandoned.future))(
       using ExecutionContext.parasitic)
-    Try(Await.result(first, Duration.Inf)) match
+    // The open is bounded (the connection wait, then `AspenDirectoryFactory`'s outer bound on the open itself)
+    val result =
+      try Try(Await.result(first, Duration.Inf))
+      catch
+        case e: InterruptedException =>
+          // Try does not catch it (not NonFatal): a Directory method may throw only IOException
+          Thread.currentThread.interrupt()
+          throw new IOException(s"Interrupted waiting for the Aspen directory of $name", e)
+    result match
       case Success(d) => d
       case Failure(e: IOException) => throw e
-      case Failure(e: InterruptedException) =>
-        Thread.currentThread.interrupt()
-        throw new IOException(s"Interrupted waiting for the Aspen directory of $name", e)
       case Failure(e) => throw new IOException(s"Opening the Aspen directory of $name", e)
 
   override def listAll(): Array[String] = directory.listAll()

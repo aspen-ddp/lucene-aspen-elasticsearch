@@ -55,6 +55,12 @@ class AspenApplierSuite extends AspenElasticsearchSuite:
         cluster.state(cluster.master).nodes.size shouldBe 2
         val (_, statsTook) = timed(cluster.client(cluster.master).admin().indices().prepareStats("many").get())
         statsTook should be < 2.seconds
+        // What _cat/shards reads: the cluster state, and every shard's stats with all their metrics
+        val (_, catTook) = timed:
+          cluster.client(cluster.master).admin().cluster().prepareState(TestCluster.timeValue(TestCluster.Timeout))
+            .get()
+          cluster.client(cluster.master).admin().indices().prepareStats("many").all().get()
+        catTook should be < 2.seconds
       finally gate.release()
       many.get()
       cluster.waitForGreen("many", 60.seconds)
