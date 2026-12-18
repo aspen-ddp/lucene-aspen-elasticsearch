@@ -36,6 +36,10 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    whether the entitlement policy is enough at runtime, and how Elasticsearch's JVM-wide Netty settings
    (io.netty.noUnsafe, noKeySetOptimization, recycler.maxCapacityPerThread=0; docs/Design.md, "Packaging") affect the
    Aspen client there.
+   Check, from stage 1's review: a closed index's NoOpEngine trims through the provider without AspenEngineFactory's
+   fencing by primary term; StoreRecovery's empty store commits (store.createEmpty) before createEmptyTranslog sets
+   the term as the lock token; and the flush threshold is capped by the local shard path's disk size
+   (totalDiskSpace), which says nothing of Aspen's space.
    Needs from lucene-aspen: nothing new expected.
 
 3. Copy-free replicas, relocation and failover (stage 3)
@@ -45,6 +49,10 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    replicas kept serving while a lost primary is reallocated, and a non-blocking engine reset. In the plugin, the
    search engine over AspenNrtReaderManager, handlers for StatelessUnpromotableRelocationAction and
    StatelessPrimaryRelocationAction, writer failover by primary term, and their tests.
+   Check, from stage 1's review: a replica's RecoveryTarget bootstrap calls the provider's createEmptyTranslog, which
+   sets the lock token and takes write.lock: a search replica must never reach it, or it fences the primary; and an
+   engine reset (IndexShard.resetEngine) hands sync locations from the old translog to the new one, so a location
+   from a translog broken by a fenced writer must not map to a position the new writer reuses.
    Needs from lucene-aspen: nothing new expected.
 
 4. Caches and warming (stage 4)

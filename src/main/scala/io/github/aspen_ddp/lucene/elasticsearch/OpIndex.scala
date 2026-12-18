@@ -25,6 +25,11 @@ final class OpIndex:
     * a flush
     */
   private val above = mutable.LinkedHashMap.empty[Long, Totals]
+  /** Per generation, the bytes and highest sequence number of its retained operations, so the generation queries,
+    * asked after every write request, cost the number of generations rather than of operations. Kept as ops are added,
+    * rebuilt on a trim or a reassignment (each once per flush or open)
+    */
+  private val generations = new java.util.TreeMap[java.lang.Long, GenerationTotals]()
 
   /** Records the operation at `p` (to `last`, its last chunk's position, if it is split), row `row` of its record (-1
     * for a single operation), added `size` bytes long at `addedAt` (epoch milliseconds) in `generation`
@@ -34,6 +39,7 @@ final class OpIndex:
     ops.put(OpKey(p, row), Entry(seqNo, term, size, addedAt, if last == null then p else last, generation))
     totalBytes += size
     max = math.max(max, seqNo)
+    count(generation, seqNo, size)
     above.foreach: (from, totals) =>
       if seqNo > from then
         totals.count += 1
@@ -66,20 +72,33 @@ final class OpIndex:
     */
   def assignGeneration(generation: Long): Unit =
     ops.replaceAll((_, e) => e.copy(generation = generation))
+    recount()
 
   /** The generation of the oldest retained operation with a sequence number at or above `seqNo`, `current` if none */
   def minGenerationForSeqNo(seqNo: Long, current: Long): Long =
-    var min = current
-    ops.values.forEach: e =>
-      if e.seqNo >= seqNo && e.generation < min then min = e.generation
-    min
+    val it = generations.entrySet.iterator
+    var found = current
+    while found == current && it.hasNext do
+      val entry = it.next()
+      if entry.getValue.maxSeqNo >= seqNo then found = math.min(entry.getKey, current)
+    found
 
   /** The bytes of the retained operations in generations from `generation` on */
   def bytesFromGeneration(generation: Long): Long =
     var total = 0L
-    ops.values.forEach: e =>
-      if e.generation >= generation then total += e.size
+    generations.tailMap(generation, true).values.forEach(t => total += t.bytes)
     total
+
+  /** Under the caller's lock: adds an operation to its generation's totals */
+  private def count(generation: Long, seqNo: Long, size: Int): Unit =
+    val totals = generations.computeIfAbsent(generation, _ => GenerationTotals(0L, SequenceNumbers.NO_OPS_PERFORMED))
+    totals.bytes += size
+    totals.maxSeqNo = math.max(totals.maxSeqNo, seqNo)
+
+  /** Rebuilds the per-generation totals from the retained operations */
+  private def recount(): Unit =
+    generations.clear()
+    ops.values.forEach(e => count(e.generation, e.seqNo, e.size))
 
   /** The number and bytes of the operations with a sequence number above `seqNo` */
   def opsAbove(seqNo: Long): (Int, Long) =
@@ -121,6 +140,7 @@ final class OpIndex:
     max = SequenceNumbers.NO_OPS_PERFORMED
     ops.values.forEach(e => max = math.max(max, e.seqNo))
     above.clear()
+    recount()
 
   /** The translog's stats: every retained operation, and as uncommitted those above `safeCommit`, the safe commit's
     * local checkpoint. The earliest age is that of the oldest operation, from when it was added or loaded
@@ -249,5 +269,7 @@ object OpIndex:
       next != null && e.seqNo > next.getValue
 
   private final case class Totals(var count: Int, var bytes: Long)
+
+  private final case class GenerationTotals(var bytes: Long, var maxSeqNo: Long)
 
   private val CachedQueries = 4

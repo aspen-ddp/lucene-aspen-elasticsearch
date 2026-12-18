@@ -110,3 +110,47 @@ class OpIndexSuite extends AnyFunSuite with Matchers:
     index.assignGeneration(loaded.maxGeneration + 1)
     index.minGenerationForSeqNo(0, 7) shouldBe 6L
     index.bytesFromGeneration(6) shouldBe index.bytes
+
+  test("the generation queries match a direct reading through adds, trims and reassignment"):
+    val random = new Random(7)
+    (0 until 50).foreach: _ =>
+      val index = new OpIndex
+      // (position offset, seqNo, size, generation) of every retained operation
+      var ops = Vector.empty[(Int, Long, Int, Long)]
+      var generation = 1L
+      var offset = 0
+      def check(): Unit =
+        (0L to 60L).foreach: seqNo =>
+          val expected = ops.filter(_._2 >= seqNo).map(_._4).minOption.fold(generation)(math.min(_, generation))
+          index.minGenerationForSeqNo(seqNo, generation) shouldBe expected
+        (0L to generation + 1).foreach: from =>
+          index.bytesFromGeneration(from) shouldBe ops.filter(_._4 >= from).map(_._3.toLong).sum
+      (0 until 40).foreach: _ =>
+        random.nextInt(10) match
+          case 0 => generation += 1
+          case 1 if ops.nonEmpty =>
+            val at = ops(random.nextInt(ops.size))._1
+            index.trimmedBefore(LogPosition(1, at))
+            ops = ops.filter(_._1 >= at)
+          case 2 =>
+            generation += 1
+            index.assignGeneration(generation)
+            ops = ops.map(o => o.copy(_4 = generation))
+          case _ =>
+            val op = (offset, random.nextLong(50), 1 + random.nextInt(100), generation)
+            index.add(LogPosition(1, op._1), op._2, 1, op._3, generation = op._4)
+            ops = ops :+ op
+            offset += 200
+        check()
+
+  test("the generation queries cost does not grow with the number of operations"):
+    // `IndexShard.afterWriteOperation` asks them several times after every write request, under the translog's lock
+    val index = new OpIndex
+    (0 until 500000).foreach: i =>
+      index.add(LogPosition(1 + i / 100000, (i % 100000) * 100), i, 1, 100, generation = 1 + i / 100000)
+    val started = System.nanoTime()
+    (0 until 2000).foreach: i =>
+      index.minGenerationForSeqNo(i * 200L, 6)
+      index.bytesFromGeneration(1 + i % 6)
+    val took = (System.nanoTime() - started) / 1000000
+    assert(took < 2000, s"4000 generation queries over 500000 operations took $took ms")
