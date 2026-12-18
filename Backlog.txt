@@ -1,0 +1,37 @@
+lucene-aspen-elasticsearch: ideas not yet scheduled
+
+Items here are possible changes, with their reasoning, that no stage has taken on. Todo.txt lists the scheduled work;
+an item moves there when it is decided.
+
+1. Keep search replicas serving while a lost primary is reallocated
+   Today (stage 3 accepts this): Aspen replicas are SEARCH_ONLY copies, which cannot be promoted. When a primary fails
+   and the shard has no promotable replica, RoutingNodes.unassignPrimaryAndPromoteActiveReplicaIfExists unassigns the
+   primary and every unpromotable copy with it (reason UNPROMOTABLE_REPLICA). Searches on that shard fail until the
+   new primary starts and the replicas are reallocated and reopened: seconds with copy-free replicas, since a new
+   primary takes write.lock at once at its raised term and a replica's recovery only opens the Aspen index.
+   Documented in docs/Design.md as a limitation.
+   Possible behaviour: for indices whose role strategy says so (an Aspen index's SEARCH_ONLY copies), leave the
+   unpromotable copies STARTED when the primary fails. They keep serving searches from the last point the primary
+   published; once the new primary starts, its refreshes reach them as before. A fork change, general and opt-in per
+   index through ShardRoutingRoleStrategy (or the shard's store declaring its copies shared), behaving as today for
+   every other index, stateless mode included.
+   Advantages:
+   - No search outage on a shard when its primary's node is lost: only writes pause, for the failover.
+   - No reallocation and reopen of every replica of the shard, so less allocation churn and fewer Aspen opens at the
+     moment a node is lost, when the cluster is busiest.
+   - The replicas' caches stay warm (once stage 4 adds caches).
+   Drawbacks:
+   - It breaks an invariant Elasticsearch relies on: an assigned replica without an active primary. Routing code,
+     allocation deciders, ReplicationGroup, health (a shard reporting searchable while red or yellow), the refresh
+     and recovery paths and the stateless mode's own code would each need checking, and some may assume a replica
+     always has a primary to recover or take checkpoints from.
+   - Searches during the gap see data as of the lost primary's last published refresh; operations acknowledged after
+     it but not yet refreshed appear only once the new primary replays the translog and refreshes. That matches what
+     a search sees between refreshes, but the gap is longer.
+   - A replica must follow the new primary's term and its first published point, including one that rolls back
+     history the old primary had published but not made durable (Aspen publishes only durable points, so this should
+     not arise; it needs proving).
+   - Harder to propose upstream than the other fork changes: Elastic left the delay as a TODO in that code
+     ("debatable"), so the change may need a design discussion there first.
+   Alternative: promotable Aspen replicas (the OpenSearch fork's model), which avoid the outage by promotion, were
+   ruled out by the master spec as far larger (docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md).
