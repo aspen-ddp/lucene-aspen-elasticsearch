@@ -86,6 +86,13 @@ final class AspenTranslogProvider(logOptions: LogOptions = LogOptions(), readWin
   override def trimUnreferencedTranslog(config: EngineConfig, translogUUID: String,
                                         deletionPolicy: TranslogDeletionPolicy): TranslogStats =
     val dir = aspenDirectoryOf(config.getStore)
+    // A closed shard's NoOpEngine holds write.lock at the directory's token, which the directory factory set to the
+    // shard's primary term; the trim's writes bind to that lock's fence. A token below the term would mean writing
+    // under a fence a writer at that lower term may still hold: refused, writing nothing
+    val term = config.getPrimaryTermSupplier.getAsLong
+    if dir.lockToken < term then
+      throw new IllegalStateException(s"Not trimming translog history $translogUUID of ${config.getShardId}: the " +
+        s"directory's lock token ${dir.lockToken} is below the shard's primary term $term")
     val src = source(config.getShardId)
     val newest = newestCheckpoint(dir, translogUUID, src)
     val log = new AspenLog(dir, LogName, translogUUID, logOptions)

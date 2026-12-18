@@ -105,7 +105,9 @@ section differ, this section is current.
   an `AspenTranslog`; reads the newest global-checkpoint record through a read-only walk back from the log's tail;
   creates an empty translog by setting the directory's lock token to the primary term, taking `write.lock`, writing a
   global-checkpoint record and trimming before it; reads stats; and trims a closed shard's log (for `NoOpEngine`) by
-  writing a new global-checkpoint record. It refuses a store whose directory is not an `AspenDirectory`.
+  writing a new global-checkpoint record, under the `write.lock` the `NoOpEngine` holds at the directory's token, which
+  the directory factory set to the shard's primary term; a trim whose term is above that token writes nothing and
+  fails. It refuses a store whose directory is not an `AspenDirectory`.
 - **Records.** Each operation (index, delete, no-op) is one log record; a record larger than the log's limit is split
   into chunks. Trim markers record `trimOperations`. Global-checkpoint records carry the global checkpoint, the
   primary term and the generation. An operation's `Translog.Location` carries the generation, the log position packed
@@ -131,6 +133,10 @@ section differ, this section is current.
   can outlive its translog: the engine merges queued syncs by the greatest location, and an engine reset (stage 3) can
   hand them to a new translog. Retention is by the deletion policy's safe-commit local checkpoint; generations only
   shape the flush decisions and stats.
+- **Flush threshold cap.** `totalDiskSpace` reports the local file store under the shard path, as `Translog` does,
+  though the translog keeps nothing there. `InternalEngine` uses it only through `IndexSettings.getFlushThresholdSize`,
+  which caps `index.translog.flush_threshold_size` at 1% of that disk with a 10 MB floor: a small local disk can only
+  lower the threshold, so an Aspen shard flushes more often there, never less. No fork change is needed.
 - **Durability.** An append joins the log's open batch; `ensureSynced` waits until a global-checkpoint record after
   the location is durable in Aspen, so under `index.translog.durability: request` a write is acknowledged only once
   its batch is. `close` syncs first, as `Translog.close` does.

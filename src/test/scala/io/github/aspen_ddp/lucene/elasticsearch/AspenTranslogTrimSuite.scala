@@ -102,6 +102,23 @@ class AspenTranslogTrimSuite extends AspenTranslogSuiteBase:
         reopened.stats().estimatedNumberOfOperations shouldBe 0
       finally reopened.close()
 
+  atest("a closed shard's trim at a primary term above the directory's lock token writes nothing"):
+    // The directory's token is the term its write.lock was taken at (the factory sets it to the shard's term); a trim
+    // for a higher term would write under a fence a writer at that lower term may still hold
+    onTranslog(): (fixture, translog) =>
+      (0 until 10).foreach(i => translog.add(op(s"doc-$i", i)))
+      fixture.globalCheckpoint.set(9)
+      translog.sync()
+      val uuid = translog.getTranslogUUID
+      translog.close()
+      val policy = new TranslogDeletionPolicy()
+      policy.setLocalCheckpointOfSafeCommit(9)
+      val before = records(fixture.dir)
+      fixture.primaryTerm.set(fixture.dir.lockToken + 1)
+      val e = intercept[IllegalStateException](fixture.provider.trimUnreferencedTranslog(fixture.config, uuid, policy))
+      e.getMessage should include("lock token")
+      records(fixture.dir) shouldBe before
+
   atest("readOperation of a trimmed location is null, for a realtime get to fall back to Lucene"):
     onTranslog(AspenTranslogProvider(readWindowBytes = 0)): (fixture, translog) =>
       val location = translog.add(op("doc-0", 0))
