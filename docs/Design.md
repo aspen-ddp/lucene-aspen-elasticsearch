@@ -79,7 +79,11 @@ explains each in full.
   a plugin checks each index a restore is about to create or replace, against its snapshot, after `index_settings` and
   `ignore_index_settings` apply and before the cluster state changes; a refusal fails the whole restore. The plugin
   refuses an Aspen index restored with another store type.
-- **Per-index shard roles (planned, stage 3).**
+- **Per-index shard roles (implemented, stage 3).** `ShardRoutingRoleStrategy` gains `newEmptyRole(int,
+  IndexMetadata)`, `newReplicaRole(IndexMetadata)` and `newRestoredRole(int, IndexMetadata)`, defaulting to the
+  methods without the index, and every copy created for a known index (new, recovered, restored, replicas added by a
+  replica count change) asks those, so one strategy can give an Aspen index `SEARCH_ONLY` replicas and every other
+  index `DEFAULT` copies.
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
 - **Generalised stateless-only checks (planned, stage 3):** realtime term vectors on search replicas,
   `Engine.getSegmentInfo`'s visibility.

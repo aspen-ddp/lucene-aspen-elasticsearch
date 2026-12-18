@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** four changes are implemented (sections 4 to 7); the others are planned, in the stages of
+**Status:** seven changes are implemented (sections 4 to 10); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
 builds them.
 
@@ -28,9 +28,10 @@ builds them.
 7. [Index settings a restore keeps](#7-index-settings-a-restore-keeps)
 8. [The size alone for shard placement](#8-the-size-alone-for-shard-placement)
 9. [Restored index metadata validators](#9-restored-index-metadata-validators)
-10. [New public API at a glance](#10-new-public-api-at-a-glance)
-11. [Compatibility](#11-compatibility)
-12. [Reviewing tips](#12-reviewing-tips)
+10. [Per-index shard roles](#10-per-index-shard-roles)
+11. [New public API at a glance](#11-new-public-api-at-a-glance)
+12. [Compatibility](#12-compatibility)
+13. [Reviewing tips](#13-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -83,7 +84,7 @@ extension points.
 | [The size alone for shard placement](#8-the-size-alone-for-shard-placement) | implemented (`Skip data set size in average shard size`, stage 3) | `Store`, `IndexService` |
 | [Restored index metadata validators](#9-restored-index-metadata-validators) | implemented (`Let plugins validate restored index metadata`, stage 3) | `RestoredIndexMetadataValidator`, `ClusterPlugin`, `RestoreService`, `NodeConstruction` |
 | Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
-| Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
+| [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
 | Non-blocking engine reset | planned, stage 3, probably unneeded | `IndexShard` |
@@ -359,7 +360,60 @@ passes the check, creating neither, then accepts that index alone with the same 
 the setting. The plugin's `AspenSnapshotSuite` refuses an Aspen index's restore
 with `index.store.type` changed or removed, and accepts a plain index's store type change.
 
-## 10. New public API at a glance
+## 10. Per-index shard roles
+
+### The problem
+
+A shard copy's role (`ShardRouting.Role`: `DEFAULT`, `INDEX_ONLY` or `SEARCH_ONLY`) is chosen by the node's
+`ShardRoutingRoleStrategy`, which a `ClusterPlugin` may supply, at most one per cluster. The strategy is asked only
+for a copy number (`newEmptyRole(int)`, `newRestoredRole(int)`) or nothing at all (`newReplicaRole()`), so it gives
+every index the same roles. That suits stateless Elasticsearch, where every index stores its data once and every
+replica is a search-only copy. It does not suit a plugin that stores only some indices once: an Aspen index's replicas
+must be `SEARCH_ONLY` copies reading the primary's data in place, while every other index in the same cluster keeps
+ordinary `DEFAULT` copies that hold their own data and can become primaries. The strategy cannot tell the two apart.
+
+### The change
+
+`ShardRoutingRoleStrategy` gains three default methods taking the index's `IndexMetadata`: `newEmptyRole(int,
+IndexMetadata)`, `newReplicaRole(IndexMetadata)` and `newRestoredRole(int, IndexMetadata)`, each delegating to the
+method without it. Every call site that creates a copy of a known index now calls the new form:
+`IndexRoutingTable.Builder` for new, recovered, reopened, dangling and restored indices (`initializeEmpty` and
+`initializeAsRestore`), and `RoutingTable.Builder.updateNumberOfReplicas` for replicas added by a replica count
+change. That method gains an overload taking `Function<String, IndexMetadata>` (an index's metadata by name); its two
+callers pass the project's `index` lookup: `MetadataUpdateSettingsService` (the update-settings API) and
+`AllocationService` (auto-expanded replicas and its own `updateNumberOfReplicas`). The overloads without the lookup
+stay, deprecated, and give new replicas `newReplicaRole()`, as before. `ClusterModule` still accepts at most one plugin
+strategy.
+
+### Why it is built this way
+
+The strategy is already the one place roles are chosen, and stateless's plugin already supplies it; giving it the
+index is the smallest generalisation, and leaves the decision (which indices are special) with the plugin. Default
+methods delegating to today's methods mean no existing strategy changes. The overloads' javadoc states the contract a
+strategy that overrides them must keep: for an index it does not single out, the two forms answer alike, since a
+caller that does not know the index (stateless's resharding, in x-pack, which this change leaves alone) still uses the
+plain form. The replica count update takes a lookup rather than the `ProjectMetadata` so that its callers, which hold
+the metadata in different forms, pass whatever they have; a lookup returning `null` falls back to the plain form.
+
+### Compatibility
+
+A strategy that does not override the new methods gets exactly the roles it gave before, from the same calls: the
+defaults call the old methods, once per copy as before. The deprecated `updateNumberOfReplicas` overloads behave as
+before. No wire format or cluster state changes.
+
+### Tests
+
+`IndexRoutingTableTests`: with a strategy giving the index `special` `SEARCH_ONLY` replicas and delegating otherwise,
+`testRolesComeFromIndexMetadataForNewIndex` (`initializeAsNew`: `special` gets a `DEFAULT` primary and two
+`SEARCH_ONLY` replicas, `plain` all `DEFAULT`) and `testRolesComeFromIndexMetadataForRestore` (the same through
+`initializeAsNewRestore`, both for a shard restored from the snapshot and one restored as new).
+`RoutingTableTests.testUpdateNumberOfReplicasUsesIndexMetadata`: raising `special` and `plain` from 0 to 2 replicas
+gives `special` `SEARCH_ONLY` replicas and `plain` `DEFAULT` ones. `PerIndexShardRoleIT`: a test plugin supplying that
+strategy, two nodes, `special` and `plain` created with one replica (replica allocation disabled, so only the roles
+are checked); the routing table shows the roles above, and again after the update-settings API raises both to two
+replicas. `ShardRoutingRoleIT` passes unchanged.
+
+## 11. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -375,8 +429,10 @@ with `index.store.type` changed or removed, and accepts a plain index's store ty
 | `Setting.Property.UnmodifiableOnRestore` | An index setting a restore can neither change nor remove |
 | `Store#estimateSizeInBytes()` | A store's size without its data-set size |
 | `RestoredIndexMetadataValidator`, `ClusterPlugin#getRestoredIndexMetadataValidators()` | A plugin's check of each restored index, before the restore changes anything |
+| `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
+| `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 
-## 11. Compatibility
+## 12. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -391,8 +447,10 @@ For clusters that do not use these extension points, nothing changes:
 - **The size alone for shard placement:** the same size is read; only an unused estimate is skipped.
 - **Restored index metadata validators:** none exist unless a plugin supplies one; `RestoreService`'s constructor gains
   a parameter.
+- **Per-index shard roles:** the new strategy methods default to the old ones, so a strategy that does not override
+  them gives the same roles; the deprecated `updateNumberOfReplicas` forms behave as before.
 
-## 12. Reviewing tips
+## 13. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
