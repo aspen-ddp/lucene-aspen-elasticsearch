@@ -41,6 +41,12 @@ lazy val root = (project in file(".")).
     Test / testForkedParallel := true,
     Test / javaOptions ++= "-ea" +: quietJvm,
     Test / javaOptions += s"-Djava.util.logging.config.file=${(Test / resourceDirectory).value / "logging.properties"}",
+    // Elasticsearch loads its native libraries (libvec, for every shard's codec; libzstd) from es.nativelibs.path, which
+    // its own test runs set. They are not in the published jars: they come from the fork's local distribution
+    Test / javaOptions += s"-Des.nativelibs.path=${nativeLibsPath.value}",
+    // Several nodes in one JVM: Netty's processor count may be set only once, so nodes leave it alone, as in
+    // Elasticsearch's own test runs
+    Test / javaOptions += "-Des.set.netty.runtime.available.processors=false",
 
     // One jar of this project and its runtime dependencies. Provided dependencies (Elasticsearch, so Lucene) are left
     // out
@@ -79,6 +85,30 @@ lazy val root = (project in file(".")).
   )
 
 lazy val pluginZip = taskKey[File]("Builds the Elasticsearch plugin zip")
+
+// The fork's checkout ("./gradlew localDistro" builds its distribution), as scripts/check-plugin-loads.sh is given it
+lazy val elasticsearchCheckout = settingKey[File]("The Elasticsearch fork's checkout")
+ThisBuild / elasticsearchCheckout := file(sys.env.getOrElse("ELASTICSEARCH_CHECKOUT", "../elasticsearch"))
+
+// This platform's native libraries in the fork's local distribution
+lazy val nativeLibsPath = taskKey[File]("Elasticsearch's native libraries for this platform")
+ThisBuild / nativeLibsPath := {
+  // build.sbt is Scala 2: braces around match cases
+  val os = sys.props("os.name").toLowerCase match {
+    case n if n.startsWith("linux") => "linux"
+    case n if n.startsWith("mac")   => "darwin"
+    case n                          => sys.error(s"no Elasticsearch native libraries for $n")
+  }
+  val arch = sys.props("os.arch") match {
+    case "amd64" | "x86_64" => "x64"
+    case "aarch64"          => "aarch64"
+    case a                  => sys.error(s"no Elasticsearch native libraries for $a")
+  }
+  val dist = (elasticsearchCheckout.value / "build" / "distribution" / "local" * "elasticsearch-*").get
+  val dir = dist.map(_ / "lib" / "platform" / s"$os-$arch").find(_.isDirectory).getOrElse(
+    sys.error(s"no local distribution in ${elasticsearchCheckout.value}: run ./gradlew localDistro there"))
+  dir
+}
 
 // Packages to shade, found by scripts/check-plugin-loads.sh: the one list of them (docs/Design.md points here). Each
 // clashes with the jar of Elasticsearch's lib/ named beside it
