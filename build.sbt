@@ -72,16 +72,26 @@ lazy val root = (project in file(".")).
     // zstd-jni is bundled unshaded: its JNI methods are bound by class name, and Elasticsearch's lib/ does not have it
     assembly / assemblyShadeRules := shadedPackages.map(p => ShadeRule.rename(s"$p.**" -> s"$shadePrefix.$p.@1").inAll),
 
+    // The descriptor, filled in from this build's values: generated as a resource, so the tests read the file the zip
+    // carries (AspenPluginSuite)
+    pluginDescriptor := {
+      val out = (Compile / resourceManaged).value / "plugin-descriptor.properties"
+      val text = IO.read(baseDirectory.value / "src" / "main" / "plugin" / "plugin-descriptor.properties")
+        .replace("@version@", version.value)
+        .replace("@elasticsearchVersion@", elasticsearchVersion.stripSuffix("-SNAPSHOT"))
+        .replace("@description@", "Stores Elasticsearch shard translogs and Lucene indexes in Aspen through lucene-aspen")
+      IO.write(out, text)
+      out
+    },
+    Compile / resourceGenerators += Def.task(Seq(pluginDescriptor.value)),
+
     pluginZip := {
       val jar = assembly.value
       val v = version.value
       val dir = target.value / "plugin"
       IO.delete(dir)
       val res = (Compile / resourceDirectory).value
-      val descriptor = IO.read(res / "plugin-descriptor.properties")
-        .replace("@version@", v)
-        .replace("@description@", "Stores Elasticsearch shard translogs and Lucene indexes in Aspen through lucene-aspen")
-      IO.write(dir / "plugin-descriptor.properties", descriptor)
+      IO.copyFile(pluginDescriptor.value, dir / "plugin-descriptor.properties")
       IO.copyFile(res / "entitlement-policy.yaml", dir / "entitlement-policy.yaml")
       IO.copyFile(jar, dir / jar.getName)
       val zip = target.value / s"${name.value}-$v.zip"
@@ -92,6 +102,7 @@ lazy val root = (project in file(".")).
   )
 
 lazy val pluginZip = taskKey[File]("Builds the Elasticsearch plugin zip")
+lazy val pluginDescriptor = taskKey[File]("The plugin descriptor, filled in from this build's values")
 
 // The fork's checkout ("./gradlew localDistro" builds its distribution), as scripts/check-plugin-loads.sh is given it
 lazy val elasticsearchCheckout = settingKey[File]("The Elasticsearch fork's checkout")
@@ -111,8 +122,10 @@ ThisBuild / nativeLibsPath := {
     case "aarch64"          => "aarch64"
     case a                  => sys.error(s"no Elasticsearch native libraries for $a")
   }
+  // The most recently built local distribution, as scripts/check-plugin-loads.sh picks it
   val dist = (elasticsearchCheckout.value / "build" / "distribution" / "local" * "elasticsearch-*").get
-  val dir = dist.map(_ / "lib" / "platform" / s"$os-$arch").find(_.isDirectory).getOrElse(
+    .sortBy(-_.lastModified)
+  val dir = dist.headOption.map(_ / "lib" / "platform" / s"$os-$arch").filter(_.isDirectory).getOrElse(
     sys.error(s"no local distribution in ${elasticsearchCheckout.value}: run ./gradlew localDistro there"))
   dir
 }

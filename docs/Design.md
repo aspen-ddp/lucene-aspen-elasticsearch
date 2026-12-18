@@ -90,17 +90,12 @@ explains each in full.
 
 - **Elasticsearch version.** The fork tracks Elasticsearch main, now 9.7.0-SNAPSHOT, built with JDK 21. Builds for
   released 9.x versions are not planned yet (`Todo.txt`).
-- **Lucene: not yet compatible.** Elasticsearch main is on Lucene 10.5.2; lucene-aspen builds against 10.6.1, and the
-  plugin runs it on Elasticsearch's Lucene. lucene-aspen uses two APIs that 10.5.2 lacks (found by compiling it
-  against 10.5.2, 2026-12-17):
-  - `IndexInput.isEfficientFor`, which two of its inputs override: harmless, as 10.5.2 never calls it;
-  - `CorruptSegmentInfoException`, which `AspenNrtReaderManager.isGone` matches on (10.6 wraps an unreadable `.si`
-    file's cause in it; 10.5.2 throws the cause itself). On 10.5.2 the match fails with `NoClassDefFoundError`.
-  Run with Lucene 10.5.2 (`lucene-core-10.5.2.jar` swapped into its test classpath), lucene-aspen's suites hang in the
-  NRT reader and mirror tests that reach that match (`NrtReaderManagerSuite`, `NrtMirrorSuite`,
-  `MirrorDirectorySuite`); the same suites pass on 10.6.1 (83 tests). Until this is resolved (`Todo.txt`, item 0),
-  NRT readers on Aspen indices, which stage 3's search replicas use, would fail on the fork. When Elasticsearch main
-  moves to Lucene 10.6 (its `lucene_snapshot` branch already has 10.6.0), the two agree again.
+- **Lucene.** Elasticsearch main is on Lucene 10.5.2; lucene-aspen builds against 10.6.1 and runs on 10.5 and later
+  10.x, so the plugin runs it on Elasticsearch's Lucene. Stage 0 found that it did not: its NRT reader matched on
+  `CorruptSegmentInfoException`, which only 10.6 has, and on 10.5.2 its NRT reader and mirror suites hung. lucene-aspen
+  now matches on the superclass both versions have, and runs its suite on 10.5.2 as well as 10.6.1 (`sbt
+  -Dlucene.test.version=10.5.2 test`; lucene-aspen's `docs/Design.md`, "Operational requirements"). When
+  Elasticsearch main moves to Lucene 10.6 (its `lucene_snapshot` branch already has 10.6.0), the two agree again.
 - **Licences.** The plugin is LGPL-2.1. The fork's changes are Elasticsearch server code under its licences (AGPL-3.0,
   SSPL-1.0 or the Elastic License 2.0). Nothing is copied from `x-pack/`, which is under the Elastic License 2.0 only.
 - **Crash-only.** No clean-shutdown step is relied on; anything released on close also expires on its own. A shard
@@ -110,8 +105,12 @@ explains each in full.
 
 - **The zip** (`sbt pluginZip`): `plugin-descriptor.properties`, `entitlement-policy.yaml` and one assembly jar of this
   project, lucene-aspen, Aspen and their dependencies, without Elasticsearch or Lucene (both `Provided`).
-- **The descriptor's version.** Elasticsearch compares `elasticsearch.version` with its release version, without the
-  `-SNAPSHOT` qualifier a local build carries: the descriptor says `9.7.0`.
+- **The descriptor.** `build.sbt` (`pluginDescriptor`) fills in `src/main/plugin/plugin-descriptor.properties` from
+  the build's values, as a generated resource, so the tests read the same file the zip carries. Elasticsearch compares
+  `elasticsearch.version` with its release version, without the `-SNAPSHOT` qualifier a local build carries, so the
+  descriptor gets the build's Elasticsearch version with that qualifier removed (`9.7.0`): the version is kept in one
+  place. `AspenPluginSuite` checks it equals the release of the Elasticsearch on the classpath, and that the descriptor's
+  class is a `Plugin` that constructs.
 - **Entitlements.** Elasticsearch 9 enforces entitlements instead of the security manager. The plugin loads in the
   unnamed module, so its policy grants scope `ALL-UNNAMED`, which covers every bundled jar:
   - `outbound_network`: Aspen's client connects to Aspen's hosts;
@@ -122,9 +121,15 @@ explains each in full.
   (4 and 5), not before: each grant needs an observed or documented need (`CLAUDE.md`), and `AspenPluginSuite` pins
   the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
   Whether each is enough at runtime is shown once the Aspen client runs (stage 2's `check-plugin-aspen.sh`).
-- **No shading.** Unlike OpenSearch's, Elasticsearch's `lib/` holds none of the bundled libraries (protobuf, reactor
-  and Netty clashed there), so nothing is shaded (`build.sbt`, `shadedPackages`). zstd-jni is bundled: Elasticsearch's
+- **No shading.** Elasticsearch's `lib/` holds none of the bundled libraries, where OpenSearch's held protobuf and
+  reactor, which the OpenSearch plugin shades (Netty clashed in neither: both keep it in a module), so nothing is shaded
+  (`build.sbt`, `shadedPackages`). zstd-jni is bundled: Elasticsearch's
   `lib/` does not have it, and its JNI binds by class name.
+- **Netty's JVM-wide settings.** Elasticsearch's launcher sets `io.netty.noUnsafe=true`,
+  `io.netty.noKeySetOptimization=true` and `io.netty.recycler.maxCapacityPerThread=0` as system properties
+  (`SystemJvmOptions`). They apply to every Netty in the node's JVM, the plugin's bundled Netty (Aspen's client) too,
+  but not in `sbt test`, whose JVM has none of them. Their effect on the Aspen client, and whether it needs any of them
+  overridden, is checked against a real Aspen system in stage 2 (`Todo.txt`).
 - **The load check.** `scripts/check-plugin-loads.sh ../elasticsearch` installs the zip into a copy of the fork's local
   distribution, starts a node (security off, a 1 GB heap: Elasticsearch otherwise sizes its heap from the machine's
   memory) and checks for the "loaded plugin" line, the plugin's linkage check line, and no jar hell or entitlement

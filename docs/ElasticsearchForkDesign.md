@@ -104,6 +104,12 @@ so `MockNode` could not be constructed outside `ESTestCase` at all.
 - **No behaviour change.** The resulting settings are the same in every case: a set port overrode the default before,
   and still does. `ESTestCase` subclasses, which always have it loaded, see no difference.
 
+### Tests
+
+`MockNodeTests` checks both cases: a node whose settings set `transport.port` keeps it, and a node with none gets the
+test port range. That `ESTestCase` stays unloaded can only be seen from outside `ESTestCase`: this project's
+`TestCluster`, which starts its nodes this way, is that check.
+
 ## 5. New public API at a glance
 
 None yet. Each stage adds its rows here.

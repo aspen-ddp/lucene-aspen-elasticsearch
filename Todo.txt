@@ -12,15 +12,6 @@ documents, and ends tested.
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
 
-0. lucene-aspen on Elasticsearch's Lucene (decide before stage 3)
-   Gap: lucene-aspen (Lucene 10.6.1) matches on CorruptSegmentInfoException, which Lucene 10.5.2 (the fork's) lacks:
-   on 10.5.2 that match throws NoClassDefFoundError, and lucene-aspen's NRT reader and mirror suites hang
-   (docs/Design.md, "Constraints").
-   Fix, one of: (a) in lucene-aspen, recognise a missing file as the cause of any CorruptIndexException rather than
-   naming the 10.6-only class, so it runs on 10.5 and 10.6 alike, then run its whole suite on both; (b) wait for
-   Elasticsearch main to move to Lucene 10.6; (c) move the fork to Lucene 10.6 (large, and not proposable upstream).
-   Needs from lucene-aspen: (a) is a lucene-aspen change.
-
 1. Translog (stage 1)
    Gap: Elasticsearch's InternalEngine writes the concrete, file-based Translog, and shard-level code reads and creates
    local translog files outside the engine (Store.trimUnsafeCommits, IndexShard.readGlobalCheckpointForRecovery,
@@ -39,7 +30,9 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    client per node, its directories ByteSizeDirectory; the aspen allocator declining every shard; the fork's
    generalised in-sync assertion in IndexMetadataUpdater; restarts; index deletion by the elected master; snapshots and
    restores; in-process cluster suites; scripts/check-plugin-aspen.sh against a real Aspen system, which also shows
-   whether the entitlement policy is enough at runtime.
+   whether the entitlement policy is enough at runtime, and how Elasticsearch's JVM-wide Netty settings
+   (io.netty.noUnsafe, noKeySetOptimization, recycler.maxCapacityPerThread=0; docs/Design.md, "Packaging") affect the
+   Aspen client there.
    Needs from lucene-aspen: nothing new expected.
 
 3. Copy-free replicas, relocation and failover (stage 3)

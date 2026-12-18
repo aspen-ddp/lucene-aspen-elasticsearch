@@ -25,8 +25,8 @@ yet built is marked as planned; mark it implemented when it lands.
   tokens, leases and their timing, the reader modes, NRT publishing and `AspenLog`'s rules (one instance per name, a
   broken log is reopened, the record size limit)
 - lucene-aspen builds against Lucene 10.6.1; the plugin runs it on the fork's Lucene (10.5.2 until Elasticsearch main
-  moves to 10.6), which it does not fully support yet: see `docs/Design.md`, "Constraints". The plugin zip never
-  carries Lucene
+  moves to 10.6), which lucene-aspen supports and tests (`sbt -Dlucene.test.version=10.5.2 test` there): see
+  `docs/Design.md`, "Constraints". The plugin zip never carries Lucene
 - Aspen (`../aspen`) is lucene-aspen's dependency; its rules apply to anything here that uses Aspen directly. Do not put
   code in a package under `io.github.aspen_ddp.aspen`
 
@@ -49,8 +49,8 @@ yet built is marked as planned; mark it implemented when it lands.
   `ShardRoutingRoleIT` for what to test
 - The plugin zip carries this project's jars, lucene-aspen, Aspen and their dependencies, never Elasticsearch's or
   Lucene's. Elasticsearch refuses a plugin that duplicates classes on its own classpath (jar hell): shade clashing
-  packages. Its `elasticsearch.version` must equal the running build's release version exactly (`9.7.0`, without
-  `-SNAPSHOT`)
+  packages. Its `elasticsearch.version` must equal the running build's release version (`9.7.0`, without
+  `-SNAPSHOT`): `build.sbt` derives it from `elasticsearchVersion`, so change the version there only
 - Entitlements: every entitlement in `src/main/resources/entitlement-policy.yaml` has its reason written beside it. Add
   one only for a need observed (a `NotEntitledException`) or a library's documented requirement, never speculatively
 
