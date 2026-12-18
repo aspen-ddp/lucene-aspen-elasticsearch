@@ -1,7 +1,9 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestLoggingConfig}
+import io.github.aspen_ddp.aspen.client.{ObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon}
+import io.github.aspen_ddp.lucene.{AspenIndex, IndexConfig}
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.IOUtils
 import org.elasticsearch.plugins.Plugin
@@ -17,6 +19,12 @@ abstract class AspenElasticsearchSuite extends IntegrationTestSuite:
   TestLoggingConfig
 
   override def testIda: IDA = RandomAccessReedSolomon(5, 3, 4, 64)
+
+  def poolAllocatorId: ObjectAllocatorId = PoolObjectAllocatorId(radicle.poolId)
+
+  /** A new lucene-aspen index in the test's Aspen system, its objects `chunkSize` bytes */
+  def newIndex(name: String = testName, chunkSize: Int = 4096): Future[AspenIndex] =
+    AspenIndex.create(client, name, IndexConfig(poolAllocatorId, poolAllocatorId, chunkSize))(using executionContext)
 
   /** Runs a blocking call off the test's own execution context. A `LinkageError` (a class Elasticsearch's test classes
     * could not load or initialise) fails the test, rather than leaving its future incomplete
