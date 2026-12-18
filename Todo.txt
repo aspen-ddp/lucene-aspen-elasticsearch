@@ -7,7 +7,8 @@ docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md: a plugin
 (branch lucene-on-aspen of ../elasticsearch). Stage 0 is built: the build, a plugin zip that loads in the fork's
 distribution with entitlements enforced, an in-process test cluster, and these documents (docs/Design.md,
 docs/ElasticsearchForkDesign.md). Stage 1 is built: the fork's translog provider, the translog over an AspenLog and the
-engine factory (docs/superpowers/specs/2026-12-18-translog-design.md). Each stage below gets its own spec and plan in docs/superpowers/, updates both
+engine factory (docs/superpowers/specs/2026-12-18-translog-design.md). Stage 2 is built: the aspen store,
+allocator and move refusal, deletion, snapshots and restores (docs/superpowers/specs/2026-12-18-store-design.md). Each stage below gets its own spec and plan in docs/superpowers/, updates both
 documents, and ends tested.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
@@ -24,7 +25,12 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    and engine-level tests (crash, takeover, acknowledgements waiting for durability).
    Needs from lucene-aspen: nothing new expected (AspenLog, lock tokens).
 
-2. Store (stage 2)
+2. Store (stage 2) -- DONE (docs/superpowers/plans/2026-12-18-store.md)
+   Outcome: the checks below found the closed-index trim already fenced by the directory factory's token (it now
+   refuses to write below the shard's term), the empty-store commit fenced the same way, no translog/ folder made, and
+   the flush cap harmless (it only lowers the threshold). The fork gained two changes: the in-sync check for any
+   non-gateway allocator, and Setting.Property.UnmodifiableOnRestore. Entitlements suffice at runtime and Netty's
+   JVM-wide settings do not break the Aspen client.
    Gap: no index is stored in Aspen yet.
    Fix: index.aspen.enabled and an IndexSettingProvider (store type aspen, existing-shards allocator aspen, zero
    node-left delay; auto-expanded replicas and resize targets refused); the aspen directory factory over one Aspen
@@ -49,6 +55,9 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    replicas kept serving while a lost primary is reallocated, and a non-blocking engine reset. In the plugin, the
    search engine over AspenNrtReaderManager, handlers for StatelessUnpromotableRelocationAction and
    StatelessPrimaryRelocationAction, writer failover by primary term, and their tests.
+   Lift stage 2's interim refusals: replicas (index.number_of_replicas above 0, auto_expand_replicas) and moves
+   (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement); revisit the replica default
+   the IndexSettingProvider sets (0) once replicas are copy-free.
    Check, from stage 1's review: a replica's RecoveryTarget bootstrap calls the provider's createEmptyTranslog, which
    sets the lock token and takes write.lock: a search replica must never reach it, or it fences the primary; and an
    engine reset (IndexShard.resetEngine) hands sync locations from the old translog to the new one, so a location

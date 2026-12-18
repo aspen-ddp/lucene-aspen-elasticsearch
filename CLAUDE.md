@@ -62,6 +62,10 @@ yet built is marked as planned; mark it implemented when it lands.
   ../elasticsearch` installs it into a copy of the fork's local distribution, starts a node with entitlements enforced
   and checks the plugin loads without jar hell or entitlement errors. Rerun both after any dependency bump (a new clash
   needs a shade rule: see `build.sbt`)
+- `scripts/check-plugin-aspen.sh ../elasticsearch ../aspen` runs two nodes against a real one-host Aspen system
+  (bootstrapped from the Aspen checkout, whose `./aspen` launcher needs `sbt compile` there): create, index, search,
+  snapshot, restore, restart, delete; it fails on entitlement errors. Rerun it after a change to the store, the
+  entitlements or the bundled Netty
 - Publish steps: `sbt publishLocal` in `../aspen` and `../lucene-aspen`; in `../elasticsearch` (branch
   `lucene-on-aspen`) `JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew publishToMavenLocal localDistro`; after a
   change to its test framework only, `./gradlew :test:framework:publishToMavenLocal` is enough

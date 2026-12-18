@@ -12,13 +12,14 @@ enhancement that anyone can use, and runs on a fork of Elasticsearch whose chang
 points, meant to be proposed upstream. [The fork's design guide](docs/ElasticsearchForkDesign.md) explains each of them
 for reviewers; [the design document](docs/Design.md) describes what is built, its constraints and packaging.
 
-**Status:** stage 1 of 5. The plugin builds, installs and loads in the fork's distribution with Elasticsearch's
-entitlements enforced, and an in-process test cluster runs it. The translog in Aspen is built: the fork's translog
-provider, a translog over lucene-aspen's `AspenLog` with no local files, and an engine factory that fences older
-writers by primary term, tested with Elasticsearch's own engine. **No index can be stored in Aspen yet:** the `aspen`
-store that selects them comes next. The stages still to come, in order: the `aspen` store; copy-free replicas,
-relocation and failover; caches and warming; hot and warm tiers ([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages
-build, the same as lucene-aspen-opensearch offers on OpenSearch today.
+**Status:** stage 2 of 5. An index created with `index.aspen.enabled: true` keeps each shard's Lucene index and
+translog in Aspen, with no local shard files: the `aspen` store, one Aspen client per node, restarts and lost nodes
+recovered from Aspen at once, deletion of the Aspen indexes with their index, snapshots and restores, tested in
+process and against a real Aspen system (`scripts/check-plugin-aspen.sh`). **For now Aspen indices have primaries
+only:** replicas and shard moves are refused until copy-free replicas and relocation (stage 3), which come next. The
+stages still to come, in order: copy-free replicas, relocation and failover; caches and warming; hot and warm tiers
+([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages build, the same as
+lucene-aspen-opensearch offers on OpenSearch today.
 
 ## Why this exists
 

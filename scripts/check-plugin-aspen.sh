@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Runs the plugin against a real Aspen system: bootstraps a one-host Aspen system from an Aspen checkout, creates a
+# pool for shard indexes, installs the plugin zip into two copies of the fork's local Elasticsearch distribution, starts
+# two nodes connected to Aspen (the master, also a data node, and a data node), then:
+#   - creates an index.aspen.enabled index of two shards, indexes and searches documents, and checks that no shard
+#     path on either node has a local index or translog folder;
+#   - snapshots it into a file system repository and restores it under a new name: green, store type aspen, every
+#     document, writable;
+#   - stops the data node and starts it again: the index green with every document, writable;
+#   - deletes both indices and checks that the master deleted their Aspen indexes (aspen_deletions and the cleaner's log
+#     line);
+#   - fails on any entitlement failure in either node's log, and records the native libraries the node loaded.
+# Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
+# Usage: scripts/check-plugin-aspen.sh <elasticsearch-checkout> <aspen-checkout>
+#   Run "sbt pluginZip" here first, and "sbt compile" in the Aspen checkout (its ./aspen launcher runs the classes)
+set -euo pipefail
+
+if [ $# -ne 2 ]; then
+  echo "usage: $0 <elasticsearch-checkout> <aspen-checkout>" >&2
+  exit 2
+fi
+here="$(cd "$(dirname "$0")/.." && pwd)"
+es="$(cd "$1" && pwd)"
+aspen_cli="$(cd "$2" && pwd)/aspen"
+[ -x "$aspen_cli" ] || { echo "no $aspen_cli launcher" >&2; exit 2; }
+version="$(sed -n 's/^[[:space:]]*version[[:space:]]*:=[[:space:]]*"\([^"]*\)".*/\1/p' "$here/build.sbt" | head -1)"
+[ -n "$version" ] || { echo "no version := \"...\" found in $here/build.sbt" >&2; exit 2; }
+zip="$here/target/lucene-aspen-elasticsearch-$version.zip"
+[ -f "$zip" ] || { echo "no $zip: run sbt pluginZip first" >&2; exit 2; }
+# The most recently built local distribution ("./gradlew localDistro" in the checkout)
+dist="$(ls -td "$es"/build/distribution/local/elasticsearch-* 2>/dev/null | head -1 || true)"
+[ -n "$dist" ] && [ -x "$dist/bin/elasticsearch" ] \
+  || { echo "no local distribution in $es: run ./gradlew localDistro there" >&2; exit 2; }
+
+# Fixed ports, apart from check-plugin-loads.sh's and Aspen's defaults (4750-4752), checked free first: an Aspen host
+# or a node already on them is someone else's, and is neither stopped nor reused
+port=19210         # the master node (also a data node)
+transport=19310
+port2=19211        # the second node, data only
+transport2=19311
+aspen_data=47750   # UDP (QUIC)
+aspen_http=47751
+aspen_transfer=47752
+for p in "$port" "$transport" "$port2" "$transport2" "$aspen_http" "$aspen_transfer"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+    echo "FAIL: TCP port $p is already in use: stop what listens on it and rerun" >&2
+    exit 1
+  fi
+done
+if command -v ss > /dev/null && ss -lunH | awk '{print $4}' | grep -q ":$aspen_data\$"; then
+  echo "FAIL: UDP port $aspen_data is already in use: stop what listens on it and rerun" >&2
+  exit 1
+fi
+
+scratch="$(mktemp -d)"
+aspen_pid=""
+es_pid=""
+es2_pid=""
+stop() { # pid: TERM, then KILL after 30 s (a node stops slowly while shards wait on Aspen)
+  kill "$1" 2>/dev/null || return 0
+  for _ in $(seq 1 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 1; done
+  kill -9 "$1" 2>/dev/null || true
+}
+cleanup() {
+  # Both nodes at once; wait for that stop only (a bare wait would also wait for the Aspen host, killed below)
+  local stopping=""
+  if [ -n "$es2_pid" ]; then stop "$es2_pid" & stopping=$!; fi
+  if [ -n "$es_pid" ]; then stop "$es_pid"; fi
+  if [ -n "$stopping" ]; then wait "$stopping" || true; fi
+  # The host was started in its own session: its process group holds the launcher and its JVM. Aspen is crash-only
+  if [ -n "$aspen_pid" ]; then kill -9 -- "-$aspen_pid" 2>/dev/null || true; fi
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+log="$scratch/es/logs/check-plugin-aspen.log"
+log2="$scratch/es2/logs/check-plugin-aspen.log"
+fail() {
+  echo "FAIL: $*"
+  echo "--- node log (tail)"; tail -40 "$log" 2>/dev/null || tail -40 "$scratch/es.out"
+  echo "--- second node log (tail)"; tail -20 "$log2" 2>/dev/null || tail -20 "$scratch/es2.out" 2>/dev/null || true
+  echo "--- Aspen host (tail)"; tail -20 "$scratch/aspen-host.out" 2>/dev/null || true
+  exit 1
+}
+
+# --- The Aspen system: one host, the bootstrap pool replicated 3 ways (2 to read, 3 to write), and a pool for shards
+cd "$scratch"
+"$aspen_cli" bootstrap "$scratch/aspen-host" aspen-host 127.0.0.1 replication 2 3 3 \
+  --data-port "$aspen_data" --http-port "$aspen_http" --store-transfer-port "$aspen_transfer" \
+  --output-client-config "$scratch/aspen-client.yaml" > "$scratch/aspen-bootstrap.out" 2>&1 \
+  || { cat "$scratch/aspen-bootstrap.out"; fail "aspen bootstrap"; }
+setsid "$aspen_cli" host "$scratch/aspen-host" > "$scratch/aspen-host.out" 2>&1 &
+aspen_pid=$!
+up=0
+for _ in $(seq 1 60); do
+  if curl -s --max-time 2 -o /dev/null "127.0.0.1:$aspen_http/bootstrap"; then up=1; break; fi
+  kill -0 "$aspen_pid" 2>/dev/null || break
+  sleep 1
+done
+[ "$up" -eq 1 ] || fail "the Aspen host did not come up"
+"$aspen_cli" create-pool -c "$scratch/aspen-client.yaml" shards Replication 3 2 3 bootstrap > "$scratch/pool.out" 2>&1 \
+  || { cat "$scratch/pool.out"; fail "aspen create-pool"; }
+pool="$(sed -n 's/.*New Pool Created: \([0-9a-f-]*\).*/\1/p' "$scratch/pool.out" | head -1)"
+[ -n "$pool" ] || { cat "$scratch/pool.out"; fail "no pool id in create-pool's output"; }
+echo "Aspen system up; shard pool $pool"
+
+# --- The nodes: each its own copy of the distribution, with the client config in its config directory (where
+# aspen.client.config must be) and both allocators the pool. The first is the master; both hold shards. path.repo is
+# one shared directory, for the snapshot below. Security off (a first start with it on generates certificates and
+# passwords), and a 1 GB heap each (Elasticsearch otherwise sizes it from the machine's memory)
+cp -r "$dist" "$scratch/es"
+"$scratch/es/bin/elasticsearch-plugin" install --batch "file://$zip" > /dev/null
+cp "$scratch/aspen-client.yaml" "$scratch/es/config/aspen-client.yaml"
+cp -r "$scratch/es" "$scratch/es2"
+mkdir -p "$scratch/repo"
+start_node() { # home name http-port transport-port extra-settings...
+  local node_home="$1" name="$2" http="$3" tp="$4"
+  shift 4
+  ES_JAVA_OPTS="-Xms1g -Xmx1g" "$node_home/bin/elasticsearch" -Ehttp.port="$http" -Etransport.port="$tp" \
+    -Ecluster.name=check-plugin-aspen -Enode.name="$name" -Expack.security.enabled=false \
+    -Ediscovery.seed_hosts="127.0.0.1:$transport,127.0.0.1:$transport2" \
+    -Ecluster.initial_master_nodes=check-node -Epath.repo="$scratch/repo" \
+    -Easpen.client.config=aspen-client.yaml \
+    -Easpen.index.metadata_allocator="pool:$pool" -Easpen.index.content_allocator="pool:$pool" "$@"
+}
+start_node "$scratch/es" check-node "$port" "$transport" > "$scratch/es.out" 2>&1 &
+es_pid=$!
+start_second() {
+  start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data >> "$scratch/es2.out" 2>&1 &
+  es2_pid=$!
+}
+start_second
+h="127.0.0.1:$port"
+two_nodes() { # waits until both nodes are in the cluster
+  for _ in $(seq 1 120); do
+    kill -0 "$es_pid" 2>/dev/null || return 1
+    kill -0 "$es2_pid" 2>/dev/null || return 1
+    if curl -s --max-time 5 "$h/_cluster/health" | grep -q '"number_of_nodes":2,'; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+two_nodes || fail "the two nodes did not form a cluster"
+echo "Two nodes up"
+
+json=(-H 'Content-Type: application/json')
+green() { # index: waits until it is green
+  curl -s --max-time 100 "$h/_cluster/health/$1?wait_for_status=green&timeout=90s" | grep -q '"status":"green"'
+}
+uuid_of() { curl -s "$h/$1/_settings?filter_path=**.index.uuid" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'; }
+count() { # index: the hit count of a match-all search
+  curl -s --max-time 30 "$h/$1/_search?size=0&track_total_hits=true" | sed -n 's/.*"total":{"value":\([0-9]*\),.*/\1/p'
+}
+no_local_folders() { # uuid: no index or translog folder under the index's shard paths, on either node
+  ! find "$scratch/es/data" "$scratch/es2/data" -path "*/indices/$1/*" \( -name index -o -name translog \) | grep -q .
+}
+
+curl -s --max-time 120 -XPUT "$h/aspen-check" "${json[@]}" \
+  -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":2}}' > "$scratch/create.out"
+grep -q '"acknowledged":true' "$scratch/create.out" || { cat "$scratch/create.out"; fail "index creation"; }
+green aspen-check || fail "the index did not go green"
+curl -s "$h/aspen-check/_settings?filter_path=**.store.type" | grep -q '"type":"aspen"' || fail "store type is not aspen"
+uuid="$(uuid_of aspen-check)"
+# Every later check matches on it: an empty one would pass them vacuously
+[ -n "$uuid" ] || fail "no index UUID in the index's settings"
+curl -s --max-time 60 -XPUT "$h/aspen-check/_doc/1?refresh=true" "${json[@]}" -d '{"msg":"hello aspen"}' \
+  | grep -q '"result":"created"' || fail "indexing"
+curl -s --max-time 60 "$h/aspen-check/_search?q=msg:aspen" | grep -q '"total":{"value":1,' || fail "search"
+docs=20
+bulk=""
+for i in $(seq 2 $((docs + 1))); do bulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"msg":"bulk aspen '"$i"'"}'$'\n'; done
+curl -s --max-time 60 -XPOST "$h/aspen-check/_bulk?refresh=true" -H 'Content-Type: application/x-ndjson' \
+  --data-binary "$bulk" | grep -q '"errors":false' || fail "bulk indexing"
+expected=$((docs + 1))
+found="$(count aspen-check)"
+[ "$found" = "$expected" ] || fail "search found $found documents, not $expected"
+curl -s "$h/_cat/shards/aspen-check?h=shard,prirep,state,node" | sort > "$scratch/shards.out"
+no_local_folders "$uuid" || fail "a local index or translog folder exists under a shard path"
+echo "Indexed and searched $expected documents in index $uuid; no local index or translog folder. Shards:"
+sed 's/^/  /' "$scratch/shards.out"
+
+# A snapshot reads the primaries' commits from Aspen through Elasticsearch's own snapshot code
+curl -s --max-time 30 -XPUT "$h/_snapshot/check-repo" "${json[@]}" \
+  -d '{"type":"fs","settings":{"location":"'"$scratch/repo"'"}}' | grep -q '"acknowledged":true' \
+  || fail "registering the snapshot repository"
+curl -s --max-time 120 -XPUT "$h/_snapshot/check-repo/snap-1?wait_for_completion=true" "${json[@]}" \
+  -d '{"indices":"aspen-check"}' > "$scratch/snapshot.out"
+grep -q '"state":"SUCCESS"' "$scratch/snapshot.out" || { cat "$scratch/snapshot.out"; fail "snapshot"; }
+grep -q '"failed":0' "$scratch/snapshot.out" || { cat "$scratch/snapshot.out"; fail "snapshot had failed shards"; }
+echo "Snapshot of index $uuid succeeded"
+
+# Restoring it under a new name gives a new Aspen index per shard, written by the snapshot recovery through the store's
+# AspenDirectory
+curl -s --max-time 120 -XPOST "$h/_snapshot/check-repo/snap-1/_restore?wait_for_completion=true" "${json[@]}" \
+  -d '{"indices":"aspen-check","rename_pattern":"aspen-check","rename_replacement":"aspen-restored"}' \
+  > "$scratch/restore.out"
+grep -q '"failed":0' "$scratch/restore.out" || { cat "$scratch/restore.out"; fail "restore"; }
+green aspen-restored || fail "the restored index did not go green"
+curl -s "$h/aspen-restored/_settings?filter_path=**.store.type" | grep -q '"type":"aspen"' \
+  || fail "the restored index's store type is not aspen"
+ruuid="$(uuid_of aspen-restored)"
+[ -n "$ruuid" ] || fail "no index UUID in the restored index's settings"
+found="$(count aspen-restored)"
+[ "$found" = "$expected" ] || fail "the restored index has $found documents, not $expected"
+no_local_folders "$ruuid" || fail "a local index or translog folder exists under a restored shard path"
+curl -s --max-time 60 -XPUT "$h/aspen-restored/_doc/new?refresh=true" "${json[@]}" -d '{"msg":"after restore"}' \
+  | grep -q '"result":"created"' || fail "indexing into the restored index"
+echo "Restored index $ruuid from the snapshot: $expected documents, and writable"
+
+# A restart of the data node: its shards are placed again at once (on either node), from Aspen alone
+stop "$es2_pid"
+es2_pid=""
+for _ in $(seq 1 60); do
+  if curl -s --max-time 5 "$h/_cluster/health" | grep -q '"number_of_nodes":1,'; then break; fi
+  sleep 1
+done
+start_second
+two_nodes || fail "the data node did not rejoin after its restart"
+green aspen-check || fail "the index did not go green after the data node's restart"
+found="$(count aspen-check)"
+[ "$found" = "$expected" ] || fail "after the restart the index has $found documents, not $expected"
+curl -s --max-time 60 -XPUT "$h/aspen-check/_doc/after-restart?refresh=true" "${json[@]}" -d '{"msg":"restarted"}' \
+  | grep -q '"result":"created"' || fail "indexing after the restart"
+echo "The data node restarted: index $uuid green with every document, and writable"
+
+# Native libraries, while the node runs: Netty extracts each to its temp directory and loads it from there. The node's
+# JVM is the one whose es.path.home is the first node's home (the JDK it runs may be the distribution's or another)
+node_jvm="$(pgrep -f "es.path.home=$scratch/es( |\$)" | head -1 || true)"
+[ -n "$node_jvm" ] || fail "no JVM found for the first node"
+maps="$(grep -o '[^ /]*\.so' "/proc/$node_jvm/maps" 2>/dev/null | sort -u || true)"
+for lib in netty_quiche netty_transport_native_epoll zstd-jni; do
+  if echo "$maps" | grep -q "$lib"; then echo "native library loaded: $lib"; else echo "native library NOT loaded: $lib"; fi
+done
+
+# The master records each deleted index in aspen_deletions (shown by the cluster state API), deletes the shards' Aspen
+# indexes, logs so, then removes the entry. A deletion can finish between two polls, so the cleaner's log line seen
+# first also counts as the entry having been there
+curl -s --max-time 60 -XDELETE "$h/aspen-check,aspen-restored" | grep -q '"acknowledged":true' || fail "index deletion"
+# Whether aspen_deletions lists the index (no pipe into grep -q: under pipefail, curl's SIGPIPE would fail a match)
+pending() { [[ "$(curl -s "$h/_cluster/state/metadata?filter_path=**.aspen_deletions")" == *"\"$1\""* ]]; }
+for u in "$uuid" "$ruuid"; do
+  deleted_line="deleted the Aspen indexes of index \[$u\]"
+  seen=0
+  for _ in $(seq 1 150); do
+    if pending "$u"; then seen=1; break; fi
+    if grep -q "$deleted_line" "$log"; then seen=2; break; fi
+    sleep 0.2
+  done
+  case "$seen" in
+    1) echo "aspen_deletions lists index $u" ;;
+    2) echo "aspen_deletions entry of index $u not observed: its deletion finished between two polls" ;;
+    *) fail "the deleted index $u never appeared in aspen_deletions" ;;
+  esac
+  gone=0
+  for _ in $(seq 1 60); do
+    if ! pending "$u" && grep -q "$deleted_line" "$log"; then gone=1; break; fi
+    sleep 1
+  done
+  [ "$gone" -eq 1 ] || fail "the master did not delete the Aspen indexes of index $u (entry or log line)"
+  echo "The master deleted the Aspen indexes of index $u"
+done
+
+logs=("$log" "$scratch/es.out" "$log2" "$scratch/es2.out")
+if grep -qiE "NotEntitledException|not entitled" "${logs[@]}" 2>/dev/null; then
+  grep -hiE -A3 "NotEntitledException|not entitled" "${logs[@]}" 2>/dev/null | head -30
+  fail "an entitlement check refused something the plugin did"
+fi
+if grep -q "Cannot connect to the Aspen system" "${logs[@]}" 2>/dev/null; then fail "a node could not connect to Aspen"; fi
+echo "OK: the plugin ran against a real Aspen system"

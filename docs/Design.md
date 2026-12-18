@@ -6,11 +6,13 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stages 0 and 1 of 5 are implemented. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
+**Status:** stages 0 to 2 of 5 are implemented. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
 a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
 cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
-over an `AspenLog`, and the engine factory, tested at the engine level. No index can use them yet: the `aspen` store
-type that selects them comes with stage 2. Every part below marked planned is still to come, in the stages of
+over an `AspenLog`, and the engine factory, tested at the engine level. Stage 2
+(`docs/superpowers/specs/2026-12-18-store-design.md`): the `aspen` store, its settings and interim refusals, the
+allocator and move decider, deletion, snapshots and restores, tested in process and against a real Aspen system; Aspen
+indices have primaries only until stage 3. Every part below marked planned is still to come, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`.
 
 ## What it is
@@ -81,11 +83,10 @@ explains each in full.
 
 `AspenPlugin` (package `io.github.aspen_ddp.lucene.elasticsearch`) is the plugin class. Its parts:
 
-- **Opting in (planned, stage 2).** `index.aspen.enabled`; an `IndexSettingProvider` sets the store type, the `aspen`
-  allocator and a zero node-left delay for those indices.
-- **Store (planned, stage 2).** The `aspen` store type: one Aspen client per node, an `AspenDirectory` per shard
-  (writer or reader by the shard's routing), restarts that reopen the shard's Aspen index, index deletion, snapshots
-  and restores.
+- **Opting in (implemented, stage 2).** `index.aspen.enabled`; an `IndexSettingProvider` sets the store type, the
+  `aspen` allocator, a zero node-left delay and no replicas for those indices: see [The store](#the-store-implemented-stage-2).
+- **Store (implemented, stage 2).** The `aspen` store type: one Aspen client per node, an `AspenDirectory` per shard,
+  restarts that reopen the shard's Aspen index, index deletion, snapshots and restores. Primaries only until stage 3.
 - **Translog (implemented, stage 1).** A translog over an `AspenLog`, through the fork's translog provider, with no
   local files: see [The translog](#the-translog-implemented-stage-1).
 - **Primary engine (implemented, stage 1).** `AspenEngineFactory`: Elasticsearch's own `InternalEngine`, opened once
@@ -95,8 +96,8 @@ explains each in full.
   Elasticsearch's own apply.
 - **Search engine, recovery and relocation (planned, stage 3).** A read-only engine for search replicas; copy-free
   replica recovery and primary relocation.
-- **Allocation (planned, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the balancer
-  places it on any eligible node at once.
+- **Allocation (implemented, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the
+  balancer places it on any eligible node at once, and a decider refusing to move started Aspen shards until stage 3.
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
 
 ## The translog (implemented, stage 1)
@@ -155,6 +156,100 @@ section differ, this section is current.
   translog's tragic exception and fails that write. Its engine fails at its next operation, which meets the tragic
   exception, as with Elasticsearch's translog.
 
+## The store (implemented, stage 2)
+
+Stage 2 makes an Aspen index usable on its own: primaries only, with no replicas and no moves until stage 3 brings
+copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
+
+- **Settings and defaults.** `index.aspen.enabled` (boolean, index scope, final, and `UnmodifiableOnRestore`, a fork
+  property: a restore can neither flip nor remove it). For an index that enables it, the plugin's
+  `IndexSettingProvider` adds `index.store.type: aspen` (when unset), `index.allocation.existing_shards_allocator:
+  aspen`, `index.unassigned.node_left.delayed_timeout: 0` and `index.number_of_replicas: 0` (when unset). A template
+  may enable Aspen alone. Indices without it, system indices included, get nothing.
+- **Refusals (interim, lifted with stage 3 where marked).** Refused at creation, and where they apply on settings
+  updates and on closed indices: `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled,
+  `aspen` without it; an existing-shards allocator other than `aspen`; replicas above 0 and `auto_expand_replicas`
+  (stage 3 lifts both); a shrink, split or clone whose source or target is an Aspen index. Elasticsearch validates a
+  create request's raw settings before providers run, so the replica check cannot be a dependent validator on
+  `index.aspen.enabled` (every request without an explicit 0 would fail); it runs in `onIndexModule` (creation,
+  closed-index updates) and as update-consumer validators on the replica settings (open-index updates, including a
+  reset to `null`, which Elasticsearch refills with 1). The resize refusal runs first, so a resize target that
+  inherits Aspen settings is refused as a resize.
+- **One Aspen client per node.** Node settings `aspen.client.config` (a path under the config directory; one outside
+  fails startup), `aspen.index.metadata_allocator` and `aspen.index.content_allocator` (`pool:<uuid>` or
+  `group:<uuid>`, required with a client), `aspen.index.chunk_size` (8 MB). `createComponents` validates them and
+  connects in the background (retries from 5 s): an unreachable Aspen system fails only Aspen shards, until it is
+  reachable. A node without `aspen.client.config` fails its Aspen shards with a message naming the setting; its other
+  shards are unaffected. Leases name the node id; `lockWait` is `leaseExpiry + leaseRenewInterval`.
+- **Shard to Aspen index.** `AspenDirectoryFactory` (store type `aspen`) opens, or creates, the Aspen index
+  `elasticsearch/<index UUID>/<shard number>`; an index UUID is never reused, so names do not collide across an
+  index's lifetime or across clusters sharing an Aspen system. A restore over a closed index keeps its UUID, so it
+  restores into the same Aspen indexes. The factory runs on the cluster applier thread, so it waits at most 2 s for
+  the node's connection and 10 s for the open (a late open is closed when it completes), failing the shard with an
+  `IOException` for Elasticsearch's allocation retries. It sets the directory's lock token to the shard's primary term
+  from the index metadata before returning, so every write the shard makes is fenced at that term: an empty store's
+  first commit and a restore's files, before the engine starts, as well as the engine's own. A replica routing is
+  refused (none exist until stage 3).
+- **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting 0
+  bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's full size
+  as its data-set size; store stats show both. No `index/` or `translog/` folder is made under a shard path (tested,
+  and checked against a real Aspen system).
+- **Allocation.** `AspenShardsAllocator` (`aspen`) declines every shard (`NOT_TAKEN`, no shard-listing fetches), so
+  the balancer places it on any eligible node at once, under every decider. Every placement of a primary from
+  unassigned raises its term, so the new holder takes `write.lock` at once by lucene-aspen's token rule, without
+  waiting for an earlier holder's lease: a restarted node's shards, a crashed node's primaries (placed on the other
+  nodes at once, with `node_left.delayed_timeout` 0), a forced empty primary, a restore and a reopened closed index.
+  The fork's in-sync check accepts these primaries' fresh allocation ids. A restore's primary is placed at once too:
+  with the disk threshold decider on, the restore allocated without a size gate (tested).
+- **No moves until stage 3.** `AspenMoveDecider` refuses rebalancing a started Aspen shard and allocating one anywhere
+  else (exclusion filters, reroute `move`, a node replacement's forced move), with the message "shards of
+  index.aspen.enabled indices cannot be moved until copy-free relocation (stage 3)"; the shard may remain. A relocation
+  target would open the same Aspen index at the same term and take `write.lock` from the source mid-hand-off. The
+  balancer leaves Aspen shards crowded where they are and is not stuck on them (tested). A restarted node may hold
+  fewer shards until stage 3 rebalances.
+- **Closed indices.** Closing an Aspen index gives each shard a `NoOpEngine` over a directory the factory opened at the
+  shard's term; its translog trim writes under that `write.lock` and refuses, writing nothing, if the directory's
+  token were below the term. A closed index opens again with every document, after a crash of its holder too.
+- **Deleting Aspen indexes.** Driven only by the elected master, from cluster state, so it survives crashes and master
+  failover; a node dropping a shard deletes nothing. Every node registers an `AspenIndexCleaner` (a
+  `ClusterStateListener`, in `createComponents`), which acts only while its node is master:
+  - Index tombstones carry no shard count, so each project keeps a `Metadata.ProjectCustom`, `AspenDeletions` (type
+    `aspen_deletions`): its deleted Aspen indices awaiting deletion, as index UUID to shard count, with x-content
+    `{"pending": {"<uuid>": <shards>}}`. Context `API_AND_GATEWAY` (persisted across full cluster restarts, shown by
+    the cluster state API, not in snapshots); registered through `getNamedWriteables` and `getNamedXContent`. Its
+    minimal transport version is `TransportVersion.minimumCompatible()`: a plugin cannot generate one of its own, so
+    a change of its wire format needs a new custom type. Every node of a cluster carrying it must run the plugin.
+  - When an applied state deletes Aspen indices (open or closed), the cleaner submits a task adding them to their
+    project's entry, skipping any whose UUID is an index of that project again. Tasks go through one batched queue
+    (`createTaskQueue`, as Elasticsearch requires of new code). `NotMasterException`, or any failure once the node is
+    not master, ends it (the known gap below); other failures are resubmitted after a backoff (1 s doubling to 30 s),
+    never at once.
+  - A pending entry whose UUID is an index again (a dangling index imported) is dropped, and its Aspen indexes kept.
+  - For each other pending entry, on the `generic` pool, it deletes `elasticsearch/<uuid>/<n>` for every shard
+    (`NoSuchIndex` counts as done): unforced, retried every second while `IndexInUse` (a closing shard, or a crashed
+    node's lease until it expires), until `leaseExpiry + 5 s` after this master first saw the entry, then forced,
+    fencing any straggler. Other failures, an unreachable Aspen system included, are retried with backoff. When every
+    shard is done it logs `deleted the Aspen indexes of index [<uuid>]` at info and removes the entry. A new master
+    processes every entry already pending, with its own clock for the force deadline.
+- **Snapshots and restores.** Elasticsearch's own snapshot code reads the primaries' commits from Aspen; a restore under
+  a new name writes new Aspen indexes through the store's `AspenDirectory`, and one over the closed original writes
+  into its Aspen indexes (same UUID), leaving the documents of the snapshot only. A restore that changes or removes
+  `index.aspen.enabled` is refused by Elasticsearch before any index is made (the fork's `UnmodifiableOnRestore`). A
+  restore that changes `index.store.type` of an Aspen snapshot is not refused there (the store type is a core setting
+  the plugin cannot mark): the index is created and its shards fail on the settings check, leaving a red index.
+
+Known gaps, left open (the remedy for the first two is an orphan sweep by the master, deleting any
+`elasticsearch/<uuid>/*` Aspen index whose UUID is neither an index nor pending; it needs lucene-aspen's registry
+listed by prefix):
+- **A master crash between the deletion and its entry.** If the master fails after the index deletion commits but
+  before the entry's task commits, the index's Aspen indexes are leaked: the next master applied the deletion as a
+  follower and does not see it again.
+- **A shard opened from a stale cluster state.** `newDirectory` creates a shard's Aspen index when it finds none, so a
+  node creating a shard from a state older than the deletion, after the cleaner deleted that Aspen index, leaves a
+  fresh empty one. Only a node lagging the deletion by more than `cluster.publish.timeout` (30 s), which is removed
+  after `cluster.follower_lag.timeout` (90 s), can do so.
+- **A restore changing `index.store.type`** of an Aspen snapshot gives a red index rather than a refusal (above).
+
 ## Constraints
 
 - **Elasticsearch version.** The fork tracks Elasticsearch main, now 9.7.0-SNAPSHOT, built with JDK 21. Builds for
@@ -189,7 +284,8 @@ section differ, this section is current.
   Files under the data path, for mirrors and the block cache's disk tier, are granted with the stages that write them
   (4 and 5), not before: each grant needs an observed or documented need (`CLAUDE.md`), and `AspenPluginSuite` pins
   the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
-  Whether each is enough at runtime is shown once the Aspen client runs (stage 2's `check-plugin-aspen.sh`).
+  They are enough at runtime: `check-plugin-aspen.sh` runs the client against a real Aspen system with entitlements
+  enforced and finds no `NotEntitledException`; quiche, epoll and zstd-jni all load.
 - **No shading.** Elasticsearch's `lib/` holds none of the bundled libraries, where OpenSearch's held protobuf and
   reactor, which the OpenSearch plugin shades (Netty clashed in neither: both keep it in a module), so nothing is shaded
   (`build.sbt`, `shadedPackages`). zstd-jni is bundled: Elasticsearch's
@@ -197,12 +293,19 @@ section differ, this section is current.
 - **Netty's JVM-wide settings.** Elasticsearch's launcher sets `io.netty.noUnsafe=true`,
   `io.netty.noKeySetOptimization=true` and `io.netty.recycler.maxCapacityPerThread=0` as system properties
   (`SystemJvmOptions`). They apply to every Netty in the node's JVM, the plugin's bundled Netty (Aspen's client) too,
-  but not in `sbt test`, whose JVM has none of them. Their effect on the Aspen client, and whether it needs any of them
-  overridden, is checked against a real Aspen system in stage 2 (`Todo.txt`).
+  but not in `sbt test`, whose JVM has none of them. They do not break the Aspen client: `check-plugin-aspen.sh` runs
+  it under them against a real Aspen system (connection, indexing, snapshot, restore, restart, deletion). Their effect
+  on its speed is not measured; nothing is overridden.
 - **The load check.** `scripts/check-plugin-loads.sh ../elasticsearch` installs the zip into a copy of the fork's local
   distribution, starts a node (security off, a 1 GB heap: Elasticsearch otherwise sizes its heap from the machine's
   memory) and checks for the "loaded plugin" line, the plugin's linkage check line, and no jar hell or entitlement
   error.
+- **The real Aspen check.** `scripts/check-plugin-aspen.sh ../elasticsearch ../aspen` bootstraps a one-host Aspen
+  system from the Aspen checkout on fixed free ports, installs the zip into two copies of the local distribution, and
+  runs two nodes connected to it: an Aspen index of two shards created, indexed and searched with no local `index/` or
+  `translog/` folder; a snapshot and a restore under a new name; a restart of the data node; deletion of both indices
+  through the cleaner (`aspen_deletions` and its log line). It fails on any entitlement failure and records the native
+  libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
 
 ## Testing (implemented)
 
@@ -230,10 +333,19 @@ its `EngineConfig`). They cover crash and replay, takeovers by term (including o
 an engine waiting for a live writer's lease), acknowledgements waiting for durability, batched bulks replayed and read
 by row, generation rolls and trims at flush, and no file under the shard's translog path.
 
+The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
+`TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting
+`aspen.test.system`) and whose directories are wrapped to simulate a crashed process (leases no longer renewed, writes
+failing, nothing released). They cover the settings and refusals, creation, indexing and search, restarts (clean and
+crashed: no failed allocation and no `write.lock` wait), lost primaries, refused moves, closed indices, deletion
+(unassigned shards, closed indices, master failover, a straggler's lease), and snapshots and restores.
+
 ## Key trade-offs
 
 - **Search replicas are never promoted.** A lost primary is allocated afresh on any node; with nothing to copy and
   takeovers ordered by primary term, that is as fast as promotion would be.
+- **Primaries only, for now.** Until stage 3 an Aspen shard has no replica: a lost node's shards are unavailable from
+  the node's loss until they start on another node, which they do at once, without copying.
 - **A fork.** The plugin runs only on the fork's branch until its changes are accepted upstream; the fork is kept
   small by building on the hooks Elasticsearch already has.
 
