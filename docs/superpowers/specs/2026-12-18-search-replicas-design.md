@@ -149,18 +149,18 @@ Each is its own commit, published with `publishToMavenLocal localDistro`, and ge
     Elasticsearch's unpromotable recovery sets it, or the shown point's local checkpoint (data in Aspen is durable);
   - no translog: translog stats empty; every write, flush, merge and history operation refused as a read-only engine
     refuses it;
-  - `addPrimaryTermAndGenerationListener(term, generation, listener)`: completes from the first refresh that *began
+- `addPrimaryTermAndGenerationListener(term, generation, listener)`: completes from the first refresh that *began
     after the listener was added* and shows a point whose primary term is at least the requested one. The requested
     generation is not compared (*my call*, from the builder check): Elasticsearch's generation is a commit generation,
     which a published NRT point need not advance, and the reader's reported commit generation can lag the last commit
     (`InternalEngine` itself takes the greater of the two). Ordering makes the comparison unnecessary: every request
-    that reaches a replica (an explicit refresh, `refresh=true` or `wait_for`, a realtime get) is sent only after the primary's
-    refresh or flush has returned, and each internal refresh, a flush's included, publishes before it returns, so any
-    refresh the replica begins afterwards shows that point or a newer one. A new listener starts a refresh at once (on
-    the refresh pool, not the caller's thread) rather than waiting for the next scheduled one; a refresh already in
-    flight cannot complete it with an older point. Listeners still waiting when the engine closes fail. The builder
-    pins the ordering with tests: an explicit refresh, `refresh=true` and a realtime get on a replica each see a
-    document indexed just before;
+    that reaches a replica (an explicit refresh, `refresh=true` or `wait_for`, a realtime get) is sent only after the
+    primary's refresh or flush has returned, and each internal refresh, a flush's included, publishes before it
+    returns, so any refresh the replica begins afterwards shows that point or a newer one. A new listener starts a
+    refresh at once (on the refresh pool, not the caller's thread) rather than waiting for the next scheduled one; a
+    refresh already in flight cannot complete it with an older point. Listeners still waiting when the engine closes
+    fail. The builder pins the ordering with tests: an explicit refresh, `refresh=true` and a realtime get on a
+    replica each see a document indexed just before;
   - `getLastUnsafeSegmentGenerationForGets` is not needed on a replica (only the primary's is asked);
   - `segments()` through `Engine.getSegmentInfo` (fork change 3).
   A failed poll logs at warn and keeps what is shown: Aspen being unreachable never fails the engine.
