@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import org.apache.lucene.store.Directory
+import io.github.aspen_ddp.lucene.AspenDirectory
+import org.apache.lucene.store.{Directory, Lock, NoLockFactory}
 import org.elasticsearch.index.store.ByteSizeDirectory
 
 import java.nio.file.NoSuchFileException
@@ -9,11 +10,25 @@ import java.nio.file.NoSuchFileException
   * (`estimateSizeInBytes`, which disk accounting and watermarks charge to the node), since the data is in Aspen, and
   * the index's full size as its data-set size. Store stats report both. Stage 5 adds a hot node's mirror bytes as local
   *
-  * @param aspen the shard's `AspenDirectory`, possibly wrapped (tests wrap it), or the `AspenPendingDirectory` opening
-  *              it
+  * A search replica's directory answers `write.lock` with a lock of its own that guards nothing (Lucene's
+  * `NoLockFactory`), never reaching Aspen: a replica never fences its primary. Elasticsearch asks for it where it opens
+  * an engine of its own choosing on any copy: a closed index's `NoOpEngine` (a `ReadOnlyEngine` that takes `write.lock`
+  * to keep writers out, on a replica too). Through Aspen the replica's lock, at no token, would be refused while the
+  * primary holds the index at a higher term, failing the closed replica; a replica never writes, so there is no writer
+  * of its own to keep out
+  *
+  * @param aspen   the shard's `AspenDirectory`, possibly wrapped (tests wrap it), or the `AspenPendingDirectory`
+  *                opening it
+  * @param replica whether the shard is a search replica
   */
-final class AspenShardDirectory(aspen: Directory) extends ByteSizeDirectory(aspen):
+final class AspenShardDirectory(aspen: Directory, replica: Boolean = false) extends ByteSizeDirectory(aspen):
   override def estimateSizeInBytes(): Long = 0L
+
+  override def obtainLock(name: String): Lock =
+    if replica && name == AspenDirectory.WriteLock then
+      NoLockFactory.INSTANCE.obtainLock(this, name)
+    else
+      super.obtainLock(name)
 
   /** The sum of the shard's file lengths; a file deleted meanwhile counts for nothing. 0 while the directory's open is
     * pending: stats run on management threads, which must not wait on Aspen

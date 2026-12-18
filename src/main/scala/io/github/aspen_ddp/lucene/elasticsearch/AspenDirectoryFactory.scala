@@ -32,7 +32,8 @@ import scala.util.Try
   * restore's files and new history) as well as the engine's. Every primary placement raises the term in the index
   * metadata, which is current when the shard is created. A replica's directory reads its primary's index in place: its
   * open never creates the index (a replica allocated before its primary's index exists fails, and is retried) and sets
-  * no lock token, as a replica never writes nor takes `write.lock`.
+  * no lock token, as a replica never writes nor takes `write.lock` (its `AspenShardDirectory` answers `write.lock`
+  * without reaching Aspen).
   *
   * @param node          the node's Aspen client and options (`AspenPlugin.aspenNode`), waiting at most the given time
   *                      for the connection: `None` on a node without `aspen.client.config`, and an `IOException` while
@@ -89,7 +90,7 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
             case e: Throwable =>
               // Not returned, so nothing else would close it: its lease would be renewed for as long as the node runs
               Try(directory.close())
-              throw e))
+              throw e), replica = !shardRouting.primary)
 
   private def aspenOf(directory: Directory): AspenDirectory =
     FilterDirectory.unwrap(directory) match

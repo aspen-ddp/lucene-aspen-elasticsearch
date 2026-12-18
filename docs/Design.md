@@ -7,8 +7,8 @@ they and this document differ, this document and the code are current. The chang
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
 **Status:** stages 0 to 2 of 5 are implemented, and stage 3's copy-free search replicas
-(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`); its replica moves, primary relocation and failover
-work are still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
+(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`), which move copy-free too; its primary relocation and
+failover work are still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
 a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
 cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
 over an `AspenLog`, and the engine factory, tested at the engine level. Stage 2
@@ -173,9 +173,29 @@ explains each in full.
   shard refresh (`TransportShardRefreshAction`) for that shard, so the primary refreshes and publishes, then sends the
   unpromotable refresh to every search replica and replies once they show it. Realtime get and multi-get need nothing:
   Elasticsearch already reads them through the primary for a search replica.
-- **Relocation (planned, stage 3).** Copy-free replica moves and primary relocation.
+- **Replica moves (implemented, stage 3).** A search replica moves like any shard (a reroute `move`, an exclusion
+  filter, the balancer, a node replacement): its relocation target recovers through `TransportAspenReplicaRecoveryAction`
+  as a first replica does, opening the index in place and copying nothing (`_recovery` shows 0 bytes), and the source
+  closes its engine once the target has started. `AspenMoveDecider` refuses only primaries.
+- **Primary relocation (planned, the next spec).** A started primary stays where it is until copy-free primary
+  relocation hands `write.lock` over (`AspenMoveDecider`).
 - **Allocation (implemented, stage 2).** The `aspen` existing-shards allocator, which declines every shard so the
-  balancer places it on any eligible node at once, and a decider refusing to move started Aspen shards until stage 3.
+  balancer places it on any eligible node at once, and a decider refusing to move started Aspen primaries until
+  primary relocation (replicas move since stage 3).
+- **Failures with replicas (implemented, stage 3).** A replica's node lost: the replica is reallocated on another node
+  at once and reopens there (nothing to copy, nothing delayed); its primary keeps its term. The primary's node lost:
+  Elasticsearch unassigns the primary and, as it cannot promote a `SEARCH_ONLY` copy, every replica of the shard with
+  it (`UNPROMOTABLE_REPLICA`); the `aspen` allocator places the primary on another node at once, at a higher term, it
+  takes `write.lock` and replays the translog with no acknowledged document lost, and the replicas are reallocated and
+  reopened once it has started. Searches on that shard fail meanwhile (the gap `Backlog.txt` item 1 would close).
+  Aspen unreachable from a replica's node: its search engine keeps showing what it showed and searches go on; each
+  poll fails with a warning until Aspen answers, then it catches up (no shard fails). A replica's open that fails
+  (Aspen unreachable when it is allocated) fails its recovery, and Elasticsearch retries the allocation.
+- **Closed indices with replicas (implemented, stage 3).** A closed index's copies run Elasticsearch's `NoOpEngine`
+  (a `ReadOnlyEngine`), whatever the engine plugin says, and it asks the store for `write.lock` on every copy. A
+  replica's `AspenShardDirectory` answers that with a lock guarding nothing (Lucene's `NoLockFactory`), never reaching
+  Aspen: through Aspen, at no token, it would be refused while the primary holds the index at a higher term, failing
+  the replica. A closed index with replicas goes green; reopened, its replicas search again.
 - **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
 
 ## The translog (implemented, stage 1)
@@ -237,7 +257,7 @@ section differ, this section is current.
 ## The store (implemented, stage 2)
 
 Stage 2 makes an Aspen index usable on its own, with no moves until stage 3 brings copy-free relocation; stage 3's
-copy-free search replicas lifted its replica refusal. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
+copy-free search replicas lifted its replica refusal, and its replicas move copy-free. Spec: `docs/superpowers/specs/2026-12-18-store-design.md`.
 
 - **Settings and defaults.** `index.aspen.enabled` (boolean, index scope, final, and `UnmodifiableOnRestore`, a fork
   property: a restore can neither flip nor remove it). For an index that enables it, the plugin's
@@ -306,12 +326,13 @@ copy-free search replicas lifted its replica refusal. Spec: `docs/superpowers/sp
   index as it is, with every acknowledged document; `allocate_empty_primary` empties it (the new primary's empty
   commit, at its higher term, replaces the index's contents), so it discards the data, as its name says. A restore's primary is placed at once too:
   with the disk threshold decider on, the restore allocated without a size gate (tested).
-- **No moves until stage 3.** `AspenMoveDecider` refuses rebalancing a started Aspen shard and allocating one anywhere
-  else (exclusion filters, reroute `move`, a node replacement's forced move), with the message "shards of
-  index.aspen.enabled indices cannot be moved until copy-free relocation (stage 3)"; the shard may remain. A relocation
-  target would open the same Aspen index at the same term and take `write.lock` from the source mid-hand-off. The
-  balancer leaves Aspen shards crowded where they are and is not stuck on them (tested). A restarted node may hold
-  fewer shards until stage 3 rebalances.
+- **No primary moves until primary relocation.** `AspenMoveDecider` refuses rebalancing a started Aspen primary and
+  allocating one anywhere else (exclusion filters, reroute `move`, a node replacement's forced move), with the message
+  "primaries of index.aspen.enabled indices cannot be moved until copy-free primary relocation (stage 3)"; the
+  primary may remain. A relocation target would open the same Aspen index at the same term and take `write.lock` from
+  the source mid-hand-off. The balancer leaves Aspen primaries crowded where they are and is not stuck on them
+  (tested). A restarted node may hold fewer primaries until primary relocation rebalances them. Search replicas move
+  copy-free since stage 3 (see "Replica moves").
 - **Closed indices.** Closing an Aspen index gives each shard a `NoOpEngine` over a directory the factory opened at the
   shard's term; its translog trim writes under that `write.lock` and refuses, writing nothing, if the directory's
   token were below the term. A closed index opens again with every document, after a crash of its holder too.
@@ -460,7 +481,12 @@ after it began), Aspen failing a refresh, and that the replica never locks, sets
 nothing, no `write.lock` or token on a replica's directory, searches on each replica after `_refresh`, `refresh=true`
 and `refresh=wait_for` and within three intervals without one, realtime get, multi-get, term vectors and multi term
 vectors on a replica, a search-idle replica's next search, replica count changes, a plain index's `DEFAULT` replicas
-recovered by copying files, and `auto_expand_replicas` still refused.
+recovered by copying files, `auto_expand_replicas` still refused, replica moves by reroute and by an exclusion filter
+(copying nothing), a replica's node lost, the primary's node lost (a higher term, no document lost, an explicit
+refresh reaching the reallocated replica), Aspen unreachable from a replica's node (through the search engine's
+refresh hook: the replica keeps serving and catches up) and at a replica's open on one node (the test plugin's
+per-node `failOpensOn`: the allocation is retried), closing and reopening, deleting, and restoring a snapshot with a
+replica.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting

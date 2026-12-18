@@ -43,7 +43,7 @@ class TestAspenPlugin extends AspenPlugin:
     val nodeName = Node.NODE_NAME_SETTING.get(nodeSettings)
     TestAspenSystems.noteApplier(systemId, s"open of $name")
     given ExecutionContext = node.executionContext
-    TestAspenSystems.beforeOpen(systemId, name)
+    TestAspenSystems.beforeOpen(systemId, nodeName, name)
       .flatMap(_ => super.aspenOpenDirectory(node, name, options, mayCreate))
       .map(TestAspenSystems.track(systemId, nodeName, _))
 
@@ -91,6 +91,7 @@ object TestAspenSystems:
     applierCalls.remove(id)
     openGates.remove(id)
     openFailures.remove(id)
+    nodeOpenFailures.keySet.removeIf(_._1 == id)
 
   /** What reached Aspen on a cluster applier thread, by system id: each a description and the thread's name */
   private val applierCalls = new ConcurrentHashMap[String, ConcurrentLinkedQueue[String]]()
@@ -124,10 +125,22 @@ object TestAspenSystems:
   def failOpens(systemId: String, times: Int): Unit =
     openFailures.put(systemId, new java.util.concurrent.atomic.AtomicInteger(times))
 
-  /** Completes when a shard open of `systemId` may go on: at once, after its gate, or failed (see `failOpens`) */
-  private[elasticsearch] def beforeOpen(systemId: String, name: String): Future[Unit] =
-    val failures = openFailures.get(systemId)
-    if failures != null && failures.getAndDecrement() > 0 then
+  private val nodeOpenFailures =
+    new ConcurrentHashMap[(String, String), java.util.concurrent.atomic.AtomicInteger]()
+
+  /** Fails the next `times` shard opens on node `nodeName` of system `systemId`, as `failOpens` does: Aspen
+    * unreachable from that node only
+    */
+  def failOpensOn(systemId: String, nodeName: String, times: Int): Unit =
+    nodeOpenFailures.put((systemId, nodeName), new java.util.concurrent.atomic.AtomicInteger(times))
+
+  /** Completes when a shard open on node `nodeName` of `systemId` may go on: at once, after its gate, or failed (see
+    * `failOpens`, `failOpensOn`)
+    */
+  private[elasticsearch] def beforeOpen(systemId: String, nodeName: String, name: String): Future[Unit] =
+    def fails(counter: java.util.concurrent.atomic.AtomicInteger): Boolean =
+      counter != null && counter.getAndDecrement() > 0
+    if fails(openFailures.get(systemId)) || fails(nodeOpenFailures.get((systemId, nodeName))) then
       Future.failed(new IOException(s"simulated open failure of $name"))
     else
       Option(openGates.get(systemId)) match

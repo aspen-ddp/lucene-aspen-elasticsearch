@@ -1,19 +1,29 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.action.termvectors.TermVectorsRequest
+import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.cluster.routing.ShardRouting
+import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
+import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.index.query.QueryBuilders
+import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
+import java.io.IOException
+import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.{Failure, Try}
 
 /** Copy-free search replicas of Aspen indices on a cluster of in-process nodes: their roles, their recovery (an open,
-  * copying nothing), what they show and when, replica count changes, and that a plain index keeps Elasticsearch's own
-  * replicas
+  * copying nothing), what they show and when, replica count changes, moves and failures (a replica's node, the
+  * primary's node, Aspen unreachable for one node), closing, deleting and restoring indices with replicas, and that a
+  * plain index keeps Elasticsearch's own replicas
   */
 class AspenReplicaSuite extends AspenElasticsearchSuite:
   import AspenClusterOps.*
@@ -69,6 +79,47 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       Thread.sleep(50)
       held = condition
     held
+
+  /** How many documents a search on node `node`'s copy of shard 0 finds */
+  private def countOn(cluster: TestCluster, node: Int, index: String): Long =
+    cluster.client(cluster.master).prepareSearch(index)
+      .setPreference(s"_shards:0|_only_nodes:${cluster.nodeId(node)}")
+      .setSize(0).setTrackTotalHits(true).get()
+      .getHits.getTotalHits.value()
+
+  /** The running node holding `index`'s primary of shard 0 */
+  private def primaryNode(cluster: TestCluster, index: String): Int =
+    shardsOf(cluster, index).find(_.primary).map(nodeOf(cluster, _)).get
+
+  /** Waits until `index` is green with no relocation under way, every task queued so far run by the master */
+  private def settled(cluster: TestCluster, index: String): Unit =
+    val health = cluster.client(cluster.master).admin().cluster().prepareHealth(timeout, index)
+      .setWaitForGreenStatus().setWaitForNoRelocatingShards(true).setWaitForNoInitializingShards(true)
+      .setWaitForEvents(Priority.LANGUID).get()
+    withClue(s"$index: ${health.getStatus}, ${health.getRelocatingShards} relocating: "):
+      health.isTimedOut shouldBe false
+
+  /** The search engine of node `node`'s replica of `index`'s shard 0 */
+  private def searchEngineOn(cluster: TestCluster, node: Int, index: String): AspenSearchEngine =
+    cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
+      cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(0).getEngineOrNull match
+      case e: AspenSearchEngine => e
+      case other => fail(s"${cluster.nodeName(node)}'s copy of $index runs $other, not an AspenSearchEngine")
+
+  private def aspenIndexExists(name: String): Boolean =
+    Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds)) match
+      case Failure(_: NoSuchIndex) => false
+      case Failure(e) => throw e
+      case _ => true
+
+  /** Asserts the replica of `index` on `node` recovered copying nothing */
+  private def recoveredCopyingNothing(cluster: TestCluster, index: String, node: Int): Unit =
+    val r = recoveries(cluster, index).filter(r => !r.getPrimary && r.getTargetNode.getId == cluster.nodeId(node))
+    r should have size 1
+    withClue(s"${r.head.getShardId} on ${cluster.nodeName(node)}: "):
+      r.head.getStage shouldBe RecoveryState.Stage.DONE
+      r.head.getIndex.recoveredBytes shouldBe 0
+      r.head.getIndex.recoveredFileCount shouldBe 0
 
   atest("an Aspen index with 2 replicas goes green, its replicas SEARCH_ONLY, recovered copying nothing"):
     withAspenCluster(3): cluster =>
@@ -221,3 +272,181 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       refusal(cluster.client().admin().indices().prepareUpdateSettings("aspen")
         .setSettings(Settings.builder().put("index.auto_expand_replicas", "0-1")).get()) should
         include("index.auto_expand_replicas")
+
+  atest("a replica moves by reroute and by an exclusion filter, copying nothing"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1))
+      indexDocs(cluster, "aspen", 0 until 20)
+      val primary = primaryNode(cluster, "aspen")
+      val first = replicaNodes(cluster, "aspen").head
+      val other = cluster.running.find(n => n != primary && n != first).get
+      val request = new ClusterRerouteRequest(timeout, timeout)
+        .add(new MoveAllocationCommand("aspen", 0, cluster.nodeName(first), cluster.nodeName(other)))
+      cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
+      settled(cluster, "aspen")
+      replicaNodes(cluster, "aspen") shouldBe Seq(other)
+      primaryNode(cluster, "aspen") shouldBe primary
+      shardsOf(cluster, "aspen").filterNot(_.primary).map(_.role) shouldBe Seq(ShardRouting.Role.SEARCH_ONLY)
+      recoveredCopyingNothing(cluster, "aspen", other)
+      countOn(cluster, other, "aspen") shouldBe 20
+      put(cluster, "aspen", "moved", WriteRequest.RefreshPolicy.IMMEDIATE)
+      foundOn(cluster, other, "aspen", "moved") shouldBe 1
+      // Excluding the replica's node moves it back: the only node left that holds no copy
+      cluster.client(cluster.master).admin().indices().prepareUpdateSettings("aspen")
+        .setSettings(Settings.builder().put("index.routing.allocation.exclude._name", cluster.nodeName(other))).get()
+      settled(cluster, "aspen")
+      replicaNodes(cluster, "aspen") shouldBe Seq(first)
+      primaryNode(cluster, "aspen") shouldBe primary
+      recoveredCopyingNothing(cluster, "aspen", first)
+      countOn(cluster, first, "aspen") shouldBe 21
+      put(cluster, "aspen", "back", WriteRequest.RefreshPolicy.IMMEDIATE)
+      foundOn(cluster, first, "aspen", "back") shouldBe 1
+      // No directory is left open for the moved replica on the node it left
+      val name = AspenDirectoryFactory.indexName(cluster.indexUUID("aspen"), 0)
+      eventually(10.seconds)(TestAspenSystems.openDirectories(cluster.systemId.get, cluster.nodeName(other))
+        .forall(_.aspenDirectory.index.name != name)) shouldBe true
+
+  atest("a replica's node lost: the replica is reallocated and searches on it work"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1))
+      indexDocs(cluster, "aspen", 0 until 20)
+      val primary = primaryNode(cluster, "aspen")
+      val lost = replicaNodes(cluster, "aspen").head
+      val term = cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen").primaryTerm(0)
+      cluster.crashNode(lost)
+      cluster.waitForGreen("aspen", 30.seconds)
+      settled(cluster, "aspen")
+      val replica = replicaNodes(cluster, "aspen")
+      replica should have size 1
+      replica.head should not be lost
+      primaryNode(cluster, "aspen") shouldBe primary
+      cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen").primaryTerm(0) shouldBe term
+      recoveredCopyingNothing(cluster, "aspen", replica.head)
+      countOn(cluster, replica.head, "aspen") shouldBe 20
+      put(cluster, "aspen", "after", WriteRequest.RefreshPolicy.IMMEDIATE)
+      foundOn(cluster, replica.head, "aspen", "after") shouldBe 1
+
+  atest("the primary's node lost: a new primary at a higher term, replicas reallocated, no document lost; Review " +
+    "Focus 3: an explicit refresh then reaches the replicas"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1))
+      indexDocs(cluster, "aspen", 0 until 50)
+      val lost = primaryNode(cluster, "aspen")
+      val term = cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen").primaryTerm(0)
+      cluster.crashNode(lost)
+      cluster.waitForGreen("aspen", 30.seconds)
+      settled(cluster, "aspen")
+      val primary = primaryNode(cluster, "aspen")
+      primary should not be lost
+      cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen").primaryTerm(0) should be > term
+      val replica = replicaNodes(cluster, "aspen")
+      replica should have size 1
+      replica.head should not be lost
+      shardsOf(cluster, "aspen").filterNot(_.primary).map(_.role) shouldBe Seq(ShardRouting.Role.SEARCH_ONLY)
+      countOn(cluster, primary, "aspen") shouldBe 50
+      countOn(cluster, replica.head, "aspen") shouldBe 50
+      // No scheduled refresh from now on: only the explicit refresh can show the new document
+      cluster.client(cluster.master).admin().indices().prepareUpdateSettings("aspen")
+        .setSettings(Settings.builder().put("index.refresh_interval", "-1")).get()
+      put(cluster, "aspen", "new")
+      foundOn(cluster, replica.head, "aspen", "new") shouldBe 0
+      cluster.client(cluster.master).admin().indices().refresh(new RefreshRequest("aspen")).get()
+      foundOn(cluster, replica.head, "aspen", "new") shouldBe 1
+      countOn(cluster, replica.head, "aspen") shouldBe 51
+
+  atest("Aspen unreachable for a replica's node: the replica keeps serving what it showed, and catches up"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1, "index.refresh_interval" -> "1s"))
+      put(cluster, "aspen", "a", WriteRequest.RefreshPolicy.IMMEDIATE)
+      val node = replicaNodes(cluster, "aspen").head
+      val primary = primaryNode(cluster, "aspen")
+      foundOn(cluster, node, "aspen", "a") shouldBe 1
+      val engine = searchEngineOn(cluster, node, "aspen")
+      val failed = new java.util.concurrent.atomic.AtomicInteger()
+      engine.beforeAspenRefresh = () =>
+        failed.incrementAndGet()
+        throw new IOException("simulated: Aspen unreachable from this node")
+      try
+        put(cluster, "aspen", "b")
+        // The primary shows b on its next scheduled refresh; the replica's polls fail meanwhile
+        eventually(10.seconds)(foundOn(cluster, primary, "aspen", "b") == 1) shouldBe true
+        eventually(10.seconds)(failed.get >= 2) shouldBe true
+        foundOn(cluster, node, "aspen", "a") shouldBe 1
+        foundOn(cluster, node, "aspen", "b") shouldBe 0
+        shardsOf(cluster, "aspen").foreach(s => assert(s.started, s"$s"))
+      finally engine.beforeAspenRefresh = () => ()
+      eventually(10.seconds)(foundOn(cluster, node, "aspen", "b") == 1) shouldBe true
+      searchEngineOn(cluster, node, "aspen") should be theSameInstanceAs engine
+
+  atest("Aspen unreachable at a replica's open on one node: its allocation is retried and it searches"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1))
+      indexDocs(cluster, "aspen", 0 until 10)
+      val held = shardsOf(cluster, "aspen").map(nodeOf(cluster, _)).toSet
+      val node = cluster.running.find(n => !held.contains(n)).get
+      val failed = watchFailedAllocations(cluster, "aspen")
+      TestAspenSystems.failOpensOn(cluster.systemId.get, cluster.nodeName(node), 2)
+      setReplicas(cluster, "aspen", 2)
+      replicaNodes(cluster, "aspen") should contain(node)
+      failed.asScala.toSeq should not be empty
+      countOn(cluster, node, "aspen") shouldBe 10
+
+  atest("Review Focus 1: closing and reopening an Aspen index with replicas goes green and the replicas search"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(2))
+      indexDocs(cluster, "aspen", 0 until 30)
+      cluster.client(cluster.master).admin().indices().prepareClose("aspen").get().isAcknowledged shouldBe true
+      cluster.waitForGreen("aspen")
+      // The closed replicas' NoOpEngines asked for write.lock: their shard directories answered it, Aspen never saw it
+      val name = AspenDirectoryFactory.indexName(cluster.indexUUID("aspen"), 0)
+      def replicaDirectories() = replicaNodes(cluster, "aspen").map: node =>
+        TestAspenSystems.openDirectories(cluster.systemId.get, cluster.nodeName(node))
+          .filter(_.aspenDirectory.index.name == name).map(d => (d.obtainedWriteLock, d.aspenDirectory.lockToken))
+      replicaDirectories() shouldBe Seq.fill(2)(Seq((false, 0L)))
+      cluster.client(cluster.master).admin().indices().prepareOpen("aspen").get().isAcknowledged shouldBe true
+      cluster.waitForGreen("aspen", 30.seconds)
+      shardsOf(cluster, "aspen").filterNot(_.primary).map(_.role) shouldBe Seq.fill(2)(ShardRouting.Role.SEARCH_ONLY)
+      val replicas = replicaNodes(cluster, "aspen")
+      replicas should have size 2
+      for node <- replicas do countOn(cluster, node, "aspen") shouldBe 30
+      put(cluster, "aspen", "reopened", WriteRequest.RefreshPolicy.IMMEDIATE)
+      for node <- replicas do foundOn(cluster, node, "aspen", "reopened") shouldBe 1
+      replicaDirectories() shouldBe Seq.fill(2)(Seq((false, 0L)))
+
+  atest("Review Focus 2: deleting an Aspen index with replicas leaves no Aspen index"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(2))
+      indexDocs(cluster, "aspen", 0 until 20)
+      val name = AspenDirectoryFactory.indexName(cluster.indexUUID("aspen"), 0)
+      aspenIndexExists(name) shouldBe true
+      cluster.client(cluster.master).admin().indices().prepareDelete("aspen").get().isAcknowledged shouldBe true
+      eventually(30.seconds)(!aspenIndexExists(name) &&
+        AspenDeletions.get(cluster.state().metadata.getProject(ProjectId.DEFAULT)).pending.isEmpty) shouldBe true
+      for node <- cluster.running do
+        eventually(10.seconds)(TestAspenSystems.openDirectories(cluster.systemId.get, cluster.nodeName(node))
+          .forall(_.aspenDirectory.index.name != name)) shouldBe true
+      succeed
+
+  atest("Review Focus 5: a snapshot restored with number_of_replicas 1 gets a SEARCH_ONLY replica that searches"):
+    withAspenCluster(3): cluster =>
+      val admin = cluster.client(cluster.master).admin().cluster()
+      admin.preparePutRepository(timeout, timeout, "repo").setType("fs")
+        .setSettings(Settings.builder().put("location", cluster.repoPath.resolve("aspen").toString)).get()
+        .isAcknowledged shouldBe true
+      create(cluster, "source", aspen(0))
+      indexDocs(cluster, "source", 0 until 25)
+      val info = admin.prepareCreateSnapshot(timeout, "repo", "snap").setIndices("source").setWaitForCompletion(true)
+        .get().getSnapshotInfo
+      info.failedShards shouldBe 0
+      admin.prepareRestoreSnapshot(timeout, "repo", "snap").setWaitForCompletion(true)
+        .setRenamePattern("source").setRenameReplacement("copy")
+        .setIndexSettings(Settings.builder().put("index.number_of_replicas", 1)).get()
+        .getRestoreInfo.failedShards shouldBe 0
+      cluster.waitForGreen("copy", 30.seconds)
+      shardsOf(cluster, "copy").filter(_.primary).map(_.role) shouldBe Seq(ShardRouting.Role.DEFAULT)
+      shardsOf(cluster, "copy").filterNot(_.primary).map(_.role) shouldBe Seq(ShardRouting.Role.SEARCH_ONLY)
+      val replica = replicaNodes(cluster, "copy").head
+      recoveredCopyingNothing(cluster, "copy", replica)
+      countOn(cluster, replica, "copy") shouldBe 25
+      put(cluster, "copy", "restored", WriteRequest.RefreshPolicy.IMMEDIATE)
+      foundOn(cluster, replica, "copy", "restored") shouldBe 1

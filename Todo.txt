@@ -64,9 +64,10 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    copies; the plugin's AspenRoleStrategy (SEARCH_ONLY replicas), the primary engine publishing each refresh, the
    search engine, the replica recovery handler (an open, copying nothing) and the EnsureDocsSearchableAction handler.
    number_of_replicas above 0 is accepted; auto_expand_replicas stays refused (a non-goal), and the provider's
-   replica default stays 0 (replicas are optional: the primary searches too). Left: replica moves (lifting
-   AspenMoveDecider for SEARCH_ONLY copies) and replica failure cases, then copy-free primary relocation and failover.
-   Lift stage 2's move refusal (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement).
+   replica default stays 0 (replicas are optional: the primary searches too). Replica moves (AspenMoveDecider
+   refuses primaries only) and replica failure cases -- DONE (closed indices' replicas answer NoOpEngine's write.lock
+   locally). Left: copy-free primary relocation and failover, then lift the decider's primary refusal (rebalancing,
+   exclusion filters, reroute moves, node replacement).
    Check, from stage 1's review: a replica's RecoveryTarget bootstrap calls the provider's createEmptyTranslog, which
    sets the lock token and takes write.lock: a search replica must never reach it, or it fences the primary --
    ANSWERED for replicas: an unpromotable copy recovers through StatelessUnpromotableRelocationAction, whose handler

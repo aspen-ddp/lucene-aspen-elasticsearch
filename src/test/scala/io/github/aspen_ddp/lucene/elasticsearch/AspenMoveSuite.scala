@@ -9,9 +9,9 @@ import org.elasticsearch.common.settings.Settings
 
 import scala.concurrent.duration.*
 
-/** Started shards of Aspen indices are never moved until copy-free relocation (stage 3): the `aspen` move decider
-  * refuses allocating a started shard elsewhere and rebalancing it, so an exclusion filter, a reroute `move` and the
-  * balancer leave it where it is, and the balancer is not stuck on it
+/** Started primaries of Aspen indices are never moved until copy-free primary relocation (stage 3): the `aspen` move
+  * decider refuses allocating a started primary elsewhere and rebalancing it, so an exclusion filter, a reroute `move`
+  * and the balancer leave it where it is, and the balancer is not stuck on it. Replicas move (`AspenReplicaSuite`)
   */
 class AspenMoveSuite extends AspenElasticsearchSuite:
   private def timeout = TestCluster.timeValue(TestCluster.Timeout)
@@ -42,6 +42,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
         .get())
       val messages = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
       messages should include(AspenMoveDecider.Message)
+      AspenMoveDecider.Message should startWith("primaries of index.aspen.enabled indices cannot be moved")
       cluster.nodeOf("stay", 0) shouldBe holder
       indexDocs(cluster, "stay", 0 until 5)
       count(cluster, "stay") shouldBe 5
