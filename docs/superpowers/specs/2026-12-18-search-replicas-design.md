@@ -142,7 +142,8 @@ Each is its own commit, published with `publishToMavenLocal localDistro`, and ge
 - **Search engine.** `AspenSearchEngine extends Engine`, chosen by `AspenEngineFactory` when
   `EngineConfig.isPromotableToPrimary()` is false. Ported from the OpenSearch `AspenReplicaEngine`:
   - an `AspenNrtReaderManager` over the shard's directory; readers wrapped as `ReadOnlyEngine` wraps them; the
-    config's internal refresh listeners wired;
+    config's internal and external refresh listeners wired (the external ones carry `wait_for`'s listeners; the spec
+    first said internal only) (amended during implementation);
   - `refreshNeeded` always true, so the scheduled refresh polls; `maybeRefresh` does not block, `refresh` does;
     search-idle shards skip polling and refresh on their next search, as Elasticsearch does for any shard;
   - sequence-number stats and the local checkpoint from the shown point's user data; the global checkpoint as
@@ -166,7 +167,7 @@ Each is its own commit, published with `publishToMavenLocal localDistro`, and ge
   A failed poll logs at warn and keeps what is shown: Aspen being unreachable never fails the engine.
 - **Replica recovery.** A transport action registered for `StatelessUnpromotableRelocationAction.TYPE`. On the target
   node, for the request's shard (checked against its allocation id and the cluster-state version, as the request
-  carries them): `prepareForIndexRecovery`, `preRecovery`, then `openEngineAndSkipTranslogRecovery` (the search engine
+  carries them): `preRecovery`, then `prepareForIndexRecovery` (amended during implementation), then `openEngineAndSkipTranslogRecovery` (the search engine
   opens the newest point; a failure fails the recovery and Elasticsearch retries allocation), then
   `notifyEngineOpenedForUnpromotableRecovery`, honouring `ensureRecoveryNotCancelled` between steps. It copies nothing,
   never reaches `RecoveryTarget`'s file-based bootstrap (which would create a translog and take `write.lock`; a test

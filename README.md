@@ -16,9 +16,10 @@ for reviewers; [the design document](docs/Design.md) describes what is built, it
 translog in Aspen, with no local shard files: the `aspen` store, one Aspen client per node, restarts and lost nodes
 recovered from Aspen at once, deletion of the Aspen indexes with their index, snapshots and restores, tested in
 process and against a real Aspen system (`scripts/check-plugin-aspen.sh`). Stage 3's copy-free search replicas are
-built: each replica opens its primary's Aspen index in place, copying nothing. **For now shards of Aspen indices
-cannot be moved:** moves are refused until copy-free relocation (the rest of stage 3), which comes next. The stages
-still to come, in order: replica moves, relocation and failover; caches and warming; hot and warm tiers
+built: each replica opens its primary's Aspen index in place, copying nothing, and moves the same way. **For now
+primaries of Aspen indices cannot be moved:** moves are refused until copy-free primary relocation (the rest of
+stage 3), which comes next. The stages still to come, in order: primary relocation and failover; caches and warming;
+hot and warm tiers
 ([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages build, the same as
 lucene-aspen-opensearch offers on OpenSearch today.
 

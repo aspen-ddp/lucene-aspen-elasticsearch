@@ -7,8 +7,9 @@ they and this document differ, this document and the code are current. The chang
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
 **Status:** stages 0 to 2 of 5 are implemented, and stage 3's copy-free search replicas
-(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`), which move copy-free too; its primary relocation and
-failover work are still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
+(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the
+search engine, replica recovery, moves and failures, all implemented, and checked against a real Aspen system by
+`scripts/check-plugin-aspen.sh`); only its copy-free primary relocation is still to come. Stage 0 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build,
 a plugin zip that installs and loads in the fork's distribution with entitlements enforced, and an in-process test
 cluster. Stage 1 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog
 over an `AspenLog`, and the engine factory, tested at the engine level. Stage 2
@@ -453,7 +454,8 @@ listed by prefix):
   system from the Aspen checkout on fixed free ports, installs the zip into two copies of the local distribution, and
   runs two nodes connected to it: an Aspen index of two shards created, indexed and searched with no local `index/` or
   `translog/` folder; a snapshot and a restore under a new name, and a restore changing the store type refused with
-  nothing created; a restart of the data node; deletion of both indices
+  nothing created; a one-shard index with one search replica, searched with `preference=_only_nodes` on each node
+  after a refresh (both find every document, no local folder); a restart of the data node; deletion of both indices
   through the cleaner (`aspen_deletions` and its log line). It fails on any entitlement failure and records the native
   libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
 
@@ -515,9 +517,14 @@ cluster applier thread (`AspenApplierSuite`, through a recorder on every directo
   once on another node, without copying. Until then, with replicas or without (an Aspen index's default), the shard
   is unavailable.
 - **Replicas lag by up to a refresh interval.** A replica polls Aspen at its own scheduled refresh; only explicit
-  refreshes, `refresh=true` and `refresh=wait_for` reach it at once. Its primary refreshes on schedule even when
-  search-idle, as the replicas depend on it: an Aspen index written to but never searched keeps refreshing (and
-  publishing) every interval.
+  refreshes, `refresh=true` and `refresh=wait_for` reach it at once. Known limits:
+  - The primary opts out of search-idle: an Aspen primary that indexes without being searched refreshes (and
+    publishes) every interval, so its replicas catch up.
+  - A replica lags its primary by up to about one refresh interval after the primary's own refresh, so by up to about
+    two intervals after a write, without an explicit refresh.
+  - An Aspen refresh that keeps its reader without failing (two gone files; later, mirror mode's not-yet-local
+    checkpoint) counts as done, and can complete a waiting refresh listener on an older point. Revisit with mirror
+    mode (stage 5).
 - **A fork.** The plugin runs only on the fork's branch until its changes are accepted upstream; the fork is kept
   small by building on the hooks Elasticsearch already has.
 
