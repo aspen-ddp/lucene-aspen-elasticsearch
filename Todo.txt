@@ -55,10 +55,10 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    replicas kept serving while a lost primary is reallocated, and a non-blocking engine reset. In the plugin, the
    search engine over AspenNrtReaderManager, handlers for StatelessUnpromotableRelocationAction and
    StatelessPrimaryRelocationAction, writer failover by primary term, and their tests.
-   First, from stage 2's review: open a shard's Aspen directory on first use, off the cluster applier thread (as
-   lucene-aspen-opensearch does), so a slow Aspen system cannot hold a node's applier past cluster.follower_lag.timeout;
-   and refuse, before the index is made, a restore whose index_settings change an Aspen snapshot's index.store.type
-   (a fork hook for plugins to validate restored index metadata), which now gives a red index.
+   First, from stage 2's review (docs/superpowers/specs/2026-12-18-applier-and-restore-design.md): the Aspen directory
+   opened off the cluster applier thread -- DONE; and refuse, before the index is made, a restore whose
+   index_settings change an Aspen snapshot's index.store.type (a fork hook for plugins to validate restored index
+   metadata), which now gives a red index.
    Lift stage 2's interim refusals: replicas (index.number_of_replicas above 0, auto_expand_replicas) and moves
    (AspenMoveDecider: rebalancing, exclusion filters, reroute moves, node replacement); revisit the replica default
    the IndexSettingProvider sets (0) once replicas are copy-free.

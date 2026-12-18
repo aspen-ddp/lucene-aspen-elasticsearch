@@ -26,9 +26,10 @@ builds them.
 5. [The translog provider](#5-the-translog-provider)
 6. [The in-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators)
 7. [Index settings a restore keeps](#7-index-settings-a-restore-keeps)
-8. [New public API at a glance](#8-new-public-api-at-a-glance)
-9. [Compatibility](#9-compatibility)
-10. [Reviewing tips](#10-reviewing-tips)
+8. [The size alone for shard placement](#8-the-size-alone-for-shard-placement)
+9. [New public API at a glance](#9-new-public-api-at-a-glance)
+10. [Compatibility](#10-compatibility)
+11. [Reviewing tips](#11-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -78,6 +79,7 @@ extension points.
 | [Translog provider](#5-the-translog-provider) | implemented (eight commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
 | [In-sync check for shared-store allocators](#6-the-in-sync-check-for-shared-store-allocators) | implemented (`Accept shared-store primaries in in-sync check`, stage 2) | `IndexMetadataUpdater` |
 | [Index settings a restore keeps](#7-index-settings-a-restore-keeps) | implemented (`Add UnmodifiableOnRestore index setting property`, stage 2) | `Setting.Property`, `RestoreService` |
+| [The size alone for shard placement](#8-the-size-alone-for-shard-placement) | implemented (`Skip data set size in average shard size`, stage 3) | `Store`, `IndexService` |
 | Other generalised stateless-only checks | planned, stage 3 | `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
@@ -277,7 +279,41 @@ No existing setting has the property, so restores behave exactly as before until
 with two test settings; `SettingTests.testRejectNonIndexScopedUnmodifiableOnRestoreSetting`. The plugin's
 `AspenSnapshotSuite` restores with `index.aspen.enabled` flipped both ways and removed: all refused, no index made.
 
-## 8. New public API at a glance
+## 8. The size alone for shard placement
+
+### The problem
+
+When a node creates a shard with no data path yet, `IndexService.createShard`, on the cluster applier thread, picks one
+from the average size of the index's other shards on the node. It took each size from `Store.stats`, which also
+estimates each store's data-set size. For an Aspen shard that estimate lists the shard's files and reads their lengths
+from Aspen, so every new Aspen shard made the applier wait on Aspen once per Aspen shard of its index already on the
+node: work the applier must never wait for (a node applying a cluster state for longer than
+`cluster.follower_lag.timeout` is removed from the cluster), for a value the caller discards.
+
+### The change
+
+`Store.estimateSizeInBytes()`: the store's size as `stats` reports it before any local size adjustment, without the
+data-set size. `IndexService.getAvgShardSizeInBytes` uses it.
+
+### Why it is built this way
+
+The value the placement uses is unchanged (`stats(0L, identity()).sizeInBytes()` is exactly the directory's size);
+only the unused data-set estimate goes. `ByteSizeDirectory` already lets a store report its data-set size separately,
+for stores whose data lives elsewhere (searchable snapshots, stateless); this makes the one caller on the applier
+thread that wants only the size ask for only the size.
+
+### Compatibility
+
+No behaviour changes: the same size is read. Directories whose data-set estimate is cheap see no difference.
+
+### Tests
+
+`StoreTests.testEstimateSizeInBytesDoesNotEstimateTheDataSetSize`: a `ByteSizeDirectory` whose data-set estimate
+throws; `estimateSizeInBytes` returns its size, and fails once the store is closed. The plugin's `AspenApplierSuite`
+records every Aspen call made on an applier thread; before this change it recorded `listAll` and `fileLength` from
+`IndexService.getAvgShardSizeInBytes`, and now none.
+
+## 9. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -291,8 +327,9 @@ with two test settings; `SettingTests.testRejectNonIndexScopedUnmodifiableOnRest
 | `Store#trimUnsafeCommits(CheckedFunction<String, Long, IOException>)` | The `Path` form is deprecated |
 | `TranslogConfig.hasTranslog(IndexSettings)` | The rule `hasTranslog()` applies, before a shard exists |
 | `Setting.Property.UnmodifiableOnRestore` | An index setting a restore can neither change nor remove |
+| `Store#estimateSizeInBytes()` | A store's size without its data-set size |
 
-## 9. Compatibility
+## 10. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -304,8 +341,9 @@ For clusters that do not use these extension points, nothing changes:
   `EngineTestCase.getTranslog(Engine)`.
 - **The in-sync check:** an assertion only; indices on the gateway allocator are checked as before.
 - **Index settings a restore keeps:** no existing setting has the new property, so every restore behaves as before.
+- **The size alone for shard placement:** the same size is read; only an unused estimate is skipped.
 
-## 10. Reviewing tips
+## 11. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

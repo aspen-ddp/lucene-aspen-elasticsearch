@@ -2,7 +2,8 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.client.AspenClient
 import io.github.aspen_ddp.lucene.{AspenDirectory, DirectoryOptions, IndexConfig}
-import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexOutput, Lock}
+import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexInput, IndexOutput, Lock}
+import org.elasticsearch.cluster.service.ClusterApplierService
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.env.Environment
 import org.elasticsearch.node.Node
@@ -40,8 +41,11 @@ class TestAspenPlugin extends AspenPlugin:
                                             mayCreate: () => Boolean): Future[Directory] =
     val systemId = TestAspenPlugin.SystemSetting.get(nodeSettings)
     val nodeName = Node.NODE_NAME_SETTING.get(nodeSettings)
-    super.aspenOpenDirectory(node, name, options, mayCreate).map(TestAspenSystems.track(systemId, nodeName, _))(
-      using node.executionContext)
+    TestAspenSystems.noteApplier(systemId, s"open of $name")
+    given ExecutionContext = node.executionContext
+    TestAspenSystems.beforeOpen(systemId, name)
+      .flatMap(_ => super.aspenOpenDirectory(node, name, options, mayCreate))
+      .map(TestAspenSystems.track(systemId, nodeName, _))
 
   override protected def aspenRetryFloor: FiniteDuration = 200.millis
 
@@ -84,6 +88,51 @@ object TestAspenSystems:
     directories.keySet.removeIf(_._1 == id)
     lockWaits.keySet.removeIf(_._1 == id)
     gates.keySet.removeIf(_._1 == id)
+    applierCalls.remove(id)
+    openGates.remove(id)
+    openFailures.remove(id)
+
+  /** What reached Aspen on a cluster applier thread, by system id: each a description and the thread's name */
+  private val applierCalls = new ConcurrentHashMap[String, ConcurrentLinkedQueue[String]]()
+
+  /** Records `what` if the current thread is a cluster applier thread */
+  def noteApplier(systemId: String, what: String): Unit =
+    val thread = Thread.currentThread.getName
+    if thread.contains(ClusterApplierService.CLUSTER_UPDATE_THREAD_NAME) then
+      applierCalls.computeIfAbsent(systemId, _ => new ConcurrentLinkedQueue()).add(s"$what on $thread")
+
+  /** Every call that reached Aspen, through a node's directory or a shard's open, on a cluster applier thread */
+  def applierAspenCalls(systemId: String): Seq[String] =
+    Option(applierCalls.get(systemId)).map(_.asScala.toSeq).getOrElse(Seq.empty)
+
+  /** Holds every shard open of a system until `release` (or `limit`, so a failing test never blocks for good) */
+  final class OpenGate(limit: FiniteDuration = 120.seconds):
+    private val released = new CountDownLatch(1)
+    def release(): Unit = released.countDown()
+    private[TestAspenSystems] def await(): Unit = released.await(limit.toMillis, TimeUnit.MILLISECONDS)
+
+  private val openGates = new ConcurrentHashMap[String, OpenGate]()
+  private val openFailures = new ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicInteger]()
+
+  /** Holds every shard open of system `systemId` from now on, until the gate is released */
+  def holdOpens(systemId: String): OpenGate =
+    val gate = new OpenGate()
+    openGates.put(systemId, gate)
+    gate
+
+  /** Fails the next `times` shard opens of system `systemId` with `IOException("simulated open failure")` */
+  def failOpens(systemId: String, times: Int): Unit =
+    openFailures.put(systemId, new java.util.concurrent.atomic.AtomicInteger(times))
+
+  /** Completes when a shard open of `systemId` may go on: at once, after its gate, or failed (see `failOpens`) */
+  private[elasticsearch] def beforeOpen(systemId: String, name: String): Future[Unit] =
+    val failures = openFailures.get(systemId)
+    if failures != null && failures.getAndDecrement() > 0 then
+      Future.failed(new IOException(s"simulated open failure of $name"))
+    else
+      Option(openGates.get(systemId)) match
+        case None => Future.unit
+        case Some(gate) => Future(scala.concurrent.blocking(gate.await()))(using ExecutionContext.global)
 
   /** The message of the `IOException` a crashed node's directory fails every write with */
   val CrashedMessage = "simulated crash: this node's directory no longer writes"
@@ -156,6 +205,20 @@ object TestAspenSystems:
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
     @volatile private var crashed = false
 
+    private def note(what: String): Unit = noteApplier(key._1, s"$what on ${aspen.index.name}")
+
+    override def listAll(): Array[String] =
+      note("listAll")
+      in.listAll()
+
+    override def fileLength(name: String): Long =
+      note("fileLength")
+      in.fileLength(name)
+
+    override def openInput(name: String, context: IOContext): IndexInput =
+      note("openInput")
+      in.openInput(name, context)
+
     private[TestAspenSystems] def crash(): Unit =
       crashed = true
       aspen.stopLeaseRenewal()
@@ -165,6 +228,7 @@ object TestAspenSystems:
         throw new IOException(CrashedMessage)
 
     override def obtainLock(name: String): Lock =
+      note(s"obtainLock($name)")
       val gate = if name == AspenDirectory.WriteLock then Option(gates.remove(key)) else None
       gate.filterNot(_.afterObtain).foreach(_.hold())
       val start = java.lang.System.nanoTime()
@@ -181,27 +245,33 @@ object TestAspenSystems:
         override def ensureValid(): Unit = lock.ensureValid()
 
     override def createOutput(name: String, context: IOContext): IndexOutput =
+      note("createOutput")
       ensureAlive()
       in.createOutput(name, context)
 
     override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
+      note("createTempOutput")
       ensureAlive()
       in.createTempOutput(prefix, suffix, context)
 
     override def sync(names: java.util.Collection[String]): Unit =
+      note("sync")
       ensureAlive()
       in.sync(names)
 
     override def syncMetaData(): Unit =
+      note("syncMetaData")
       ensureAlive()
       in.syncMetaData()
 
     override def rename(source: String, dest: String): Unit =
+      note("rename")
       ensureAlive()
       in.rename(source, dest)
 
     /** A dead process deletes nothing, but quietly: the writer's rollback on close would warn of a failed delete */
     override def deleteFile(name: String): Unit =
+      note("deleteFile")
       if !crashed then
         in.deleteFile(name)
 

@@ -186,12 +186,24 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
 - **Shard to Aspen index.** `AspenDirectoryFactory` (store type `aspen`) opens, or creates, the Aspen index
   `elasticsearch/<index UUID>/<shard number>`; an index UUID is never reused, so names do not collide across an
   index's lifetime or across clusters sharing an Aspen system. A restore over a closed index keeps its UUID, so it
-  restores into the same Aspen indexes. The factory runs on the cluster applier thread, so it waits at most 2 s for
-  the node's connection and 10 s for the open (a late open is closed when it completes), failing the shard with an
-  `IOException` for Elasticsearch's allocation retries. It sets the directory's lock token to the shard's primary term
-  from the index metadata before returning, so every write the shard makes is fenced at that term: an empty store's
-  first commit and a restore's files, before the engine starts, as well as the engine's own. A replica routing is
-  refused (none exist until stage 3).
+  restores into the same Aspen indexes. A replica routing is refused (none exist until stage 3).
+- **No Aspen I/O on the cluster applier thread.** `newDirectory` runs there, and a node still applying a cluster state
+  after `cluster.follower_lag.timeout` (90 s) is removed from the cluster, its other indices with it. So it only makes
+  its checks (a replica, a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
+  `AspenPendingDirectory`, whose open runs on the factory's own daemon threads: up to 30 s waiting for the node's
+  connection (`aspenConnectWait`), then opening or creating the index and its directory, each Aspen step bounded by
+  `ioTimeout`. The shard's first use waits for it: its recovery, on the generic pool. A failed open fails that
+  recovery with an `IOException` naming the index, so Elasticsearch's allocation retries try again, as for any failing
+  store. The open sets the directory's lock token to the shard's primary term from the index metadata before anything
+  can use it, so every write the shard makes is fenced at that term: an empty store's first commit and a restore's
+  files, before the engine starts, as well as the engine's own. A shard closed while its open is pending closes the
+  directory when it opens, releasing its lease, and never creates its Aspen index (so a shard deleted meanwhile leaves
+  none behind). Size estimates never wait: the data-set size is 0 until the open completes. Elasticsearch itself read
+  the other shards' store stats on the applier thread when placing a new shard (`IndexService`'s average shard size),
+  which listed their files in Aspen; the fork now reads only their sizes there (`docs/ElasticsearchForkDesign.md`).
+  `AspenApplierSuite` checks that no Aspen call is made on an applier thread across creation, indexing, a restart and
+  deletion, and that a node given 20 Aspen shards whose opens hang keeps applying cluster states.
+  lucene-aspen-opensearch still opens on its applier thread, within 2 s and 10 s bounds.
 - **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting 0
   bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's full size
   as its data-set size. Store stats show both (`size_in_bytes` 0, `total_data_set_size_in_bytes` the index's size);
@@ -261,13 +273,11 @@ listed by prefix):
   snapshot (through `index_settings`) gives a red index rather than a refusal: a restore runs no plugin hook, so the
   settings check first runs when each shard is created and fails it. The remedy is a fork hook letting plugins validate
   restored index metadata; stage 3 removes the replica part by lifting the replica refusal.
-- **Blocking on the cluster applier thread.** The factory's bounds (2 s for the connection, 10 s for the open) are per
-  shard, and Elasticsearch creates a cluster state's shards one after another on the applier thread. A node given many
-  Aspen shards at once while Aspen is slow or unreachable can therefore block its applier past
-  `cluster.follower_lag.timeout` (90 s) and be removed from the cluster, its other indices with it. Failing fast after a
-  first timeout is not a fix: each failure counts toward `index.allocation.max_retries`. The remedy is opening the Aspen
-  directory on first use, from the shard's recovery on the generic pool, as lucene-aspen-opensearch does, so
-  `newDirectory` does no Aspen I/O (`Todo.txt`).
+- **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
+  open (up to the 30 s connection wait, then Aspen's `ioTimeout` per step) instead of failing within 10 s as before.
+  Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
+  and `node_concurrent_recoveries`, so on that node new primaries of other indices, Aspen or not, wait behind them
+  (throttled, not failed) until the opens complete or fail.
 
 ## Constraints
 
@@ -359,7 +369,8 @@ failing, nothing released). They cover the settings and refusals, creation, inde
 crashed: no failed allocation and no `write.lock` wait), lost primaries, refused moves, closed indices, deletion
 (unassigned shards, closed indices, master failover, a straggler's lease; and, in unit suites over the in-memory
 system, the cleaner's deletion steps: unforced retries, the forced delete, backoff, stopping on losing mastership),
-an empty primary forced while the crashed holder's lease lives, and snapshots and restores.
+an empty primary forced while the crashed holder's lease lives, snapshots and restores, and no Aspen call on the
+cluster applier thread (`AspenApplierSuite`, through a recorder on every directory call and open of the test system).
 
 ## Key trade-offs
 
