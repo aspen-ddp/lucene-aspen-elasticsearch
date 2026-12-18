@@ -3,6 +3,9 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import org.elasticsearch.action.admin.cluster.node.info.PluginsAndModules
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.engine.InternalEngine
+import org.elasticsearch.index.translog.LocalTranslogProvider
+import org.elasticsearch.indices.IndicesService
 
 import scala.jdk.CollectionConverters.*
 
@@ -19,3 +22,9 @@ class TestClusterSuite extends AspenElasticsearchSuite:
       cluster.client().prepareIndex("plain").setId("1").setSource("f", "v")
         .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get()
       assert(cluster.client(1).prepareSearch("plain").get().getHits.getTotalHits.value() == 1)
+      // Review Focus 5: with the plugin installed, an ordinary index's shards get Elasticsearch's own translog and engine
+      val shards = cluster.running.flatMap: i =>
+        cluster.node(i).injector().getInstance(classOf[IndicesService]).asScala.flatMap(_.asScala)
+      assert(shards.size == 2)
+      assert(shards.forall(_.getTranslogProvider eq LocalTranslogProvider.INSTANCE))
+      assert(shards.forall(_.getEngineOrNull.getClass == classOf[InternalEngine]))

@@ -63,6 +63,17 @@ class AspenTranslogProviderSuite extends AspenTranslogSuiteBase:
           shard.translogFiles shouldBe empty
     yield res
 
+  atest("an empty UUID is no UUID: a new one is made, as Translog.createEmptyTranslog does"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        withShard(dir): shard =>
+          val u = provider.createEmptyTranslog(shard.context, 5, 1, "")
+          assert(u.nonEmpty, "the empty UUID was kept")
+          provider.readGlobalCheckpoint(shard.context, u) shouldBe 5
+    yield res
+
   atest("a given UUID already stored starts empty at the given checkpoint"):
     for
       index <- newIndex()

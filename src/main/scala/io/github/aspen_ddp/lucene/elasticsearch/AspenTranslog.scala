@@ -37,8 +37,8 @@ import scala.util.{Failure, Success, Try}
   * '''Generations.''' A counter of this translog's own, carried by every global-checkpoint record. It starts one above
   * the newest record's, and every operation replayed from the log belongs to that starting generation. `rollGeneration`
   * increments it and syncs, so the sync's record covers everything added before the roll and records the new
-  * generation, and a reopened translog starts above it. A location carries the generation it was written in, and its position packed into
-  * `translogLocation`; both grow, so locations order as the log does, across reopens too.
+  * generation, and a reopened translog starts above it. A location carries the generation it was written in, and its
+  * position packed into `translogLocation`; both grow, so locations order as the log does, across reopens too.
   *
   * '''Batches.''' An `IndexOperationBatch.TranslogRecord` is one record, as Elasticsearch writes it, chunked like an
   * operation when oversized. The `OpIndex` holds one entry per row with a sequence number, at the record's position
@@ -68,7 +68,8 @@ import scala.util.{Failure, Success, Try}
   *    `LocalCheckpointTracker`) is called under it, never under `state`.
   *  - `state`: guards every mutable field below. `add` enqueues under it, so the order of `pending` is the order of the
   *    positions the log hands out. It is held only for in-memory work, except for the one scan that loads the
-  *    `OpIndex`. No call into Elasticsearch is made under it.
+  *    `OpIndex`. The only calls into Elasticsearch under it read the primary term and global checkpoint suppliers,
+  *    plain reads of volatile fields in `IndexShard` and `ReplicationTracker`.
   * Log futures run their callbacks on the global execution context, never inline under `state`.
   *
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
@@ -114,8 +115,8 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
   private var windowBytes = 0L
   /** Records enqueued and not yet processed as durable, in log order */
   private val pending = new java.util.ArrayDeque[Pending]()
-  /** Packed as a location's `translogLocation`: sorts after the last record written and before the next one; set when
-    * the index is loaded
+  /** The position of the last record written (its last chunk's), packed as a location's `translogLocation`: the next
+    * record's sorts after it. Set to the log's last record when the index is loaded
     */
   private var lastWrite: Long = 0L
   /** The last record of an operation or batch this translog added */
@@ -236,7 +237,8 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
     val p = TranslogRecords.position(location)
     val waitFor = state.synchronized:
       loaded()
-      val covered = syncedThrough.exists(s => Ordering[LogPosition].gt(s, p))
+      // A location at the durable checkpoint record itself (a reopened translog's last write) is that record
+      val covered = syncedThrough.exists(s => Ordering[LogPosition].gteq(s, p))
       if covered && lastSyncedGlobalCheckpoint >= globalCheckpointToPersist then
         None
       else
@@ -586,7 +588,7 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
         generation = found.maxGeneration + 1
         recordedGeneration = generation
       index.assignGeneration(generation)
-      lastWrite = pack(log.end) - 1
+      found.lastRecord.foreach(p => lastWrite = pack(p))
       opIndex = index
     opIndex
 

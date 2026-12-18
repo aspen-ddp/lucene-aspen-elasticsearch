@@ -73,7 +73,7 @@ extension points.
 | Area | Status | Main classes |
 |---|---|---|
 | [MockNode without ESTestCase](#4-mocknode-without-estestcase) | implemented (`Let MockNode start without ESTestCase`) | `MockNode` (test framework) |
-| [Translog provider](#5-the-translog-provider) | implemented (five commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
+| [Translog provider](#5-the-translog-provider) | implemented (eight commits, stage 1) | `EngineTranslog`, `TranslogProvider`, `LocalTranslogProvider`, `EnginePlugin`, `EngineConfig`, `InternalEngine`, `Translog`, `Store`, `IndexShard`, `StoreRecovery`, `RecoveryTarget`, `ReadOnlyEngine`, `NoOpEngine`, `IndicesService` |
 | Generalised stateless-only checks | planned, stages 2 and 3 | `IndexMetadataUpdater`, `TransportTermVectorsAction`, `TransportShardMultiTermsVectorAction`, `Engine` |
 | Per-index shard roles | planned, stage 3 | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
@@ -120,6 +120,9 @@ test port range. That `ESTestCase` stays unloaded can only be seen from outside 
 3. `Route shard translog calls through provider` (`c744a25cc6d9`)
 4. `Refuse plugin translog where undefined` (`3c164485a7f3`)
 5. `Mark the translog provider API as new` (`069c7638d79d`)
+6. `Wrap a long EngineTranslog javadoc line` (`12d9b58a8d53`)
+7. `Test translog provider refusal on index creation` (`1a8ba07f8b6a`)
+8. `Scope EngineTranslog generations to one translog` (`d33532df3d08`)
 
 ### The problem
 
@@ -179,7 +182,8 @@ to put the translog. Stateless mode keeps local files and replicates them, which
 - `TranslogTests.testTotalDiskSpaceIsTheTranslogFileStore`.
 - `IndicesServiceTests`: `testGetTranslogProvider` (the local provider without a plugin, a plugin's when it supplies
   one), `testConflictingTranslogProviders`, `testTranslogProviderRefusedOnStatelessNode`,
-  `testTranslogProviderRefusedWithoutTranslog`.
+  `testTranslogProviderRefusedWithoutTranslog`, and `testTranslogProviderRefusedOnIndexCreation` (creating an index
+  runs the refusal).
 - `InternalEngineTests.testOpensTranslogThroughProvider`: the engine reads the checkpoint and opens the translog only
   through the provider on its config.
 - `StoreTests.testTrimUnsafeCommitsTakesCheckpointFunction`.

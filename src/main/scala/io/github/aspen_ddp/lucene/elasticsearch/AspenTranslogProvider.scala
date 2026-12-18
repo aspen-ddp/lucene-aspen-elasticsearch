@@ -47,7 +47,8 @@ final class AspenTranslogProvider(logOptions: LogOptions = LogOptions(), readWin
   override def createEmptyTranslog(shard: ShardTranslogContext, initialGlobalCheckpoint: Long, primaryTerm: Long,
                                    translogUUID: String): String =
     val dir = aspenDirectoryOf(shard.store)
-    val uuid = Option(translogUUID).getOrElse(UUIDs.randomBase64UUID())
+    // As `Translog.createEmptyTranslog`: an empty UUID is none
+    val uuid = Option(translogUUID).filter(_.nonEmpty).getOrElse(UUIDs.randomBase64UUID())
     try dir.setLockToken(primaryTerm)
     catch
       case e: IllegalArgumentException =>

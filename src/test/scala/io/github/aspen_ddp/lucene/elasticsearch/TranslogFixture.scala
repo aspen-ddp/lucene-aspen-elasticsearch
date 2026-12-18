@@ -38,6 +38,9 @@ final class TranslogFixture(val dir: AspenDirectory, val provider: AspenTranslog
   /** Every sequence number reported persisted, in the order reported */
   def persisted: Seq[Long] = persistedCalls.asScala.toSeq.flatten
 
+  /** Opens translogs on the history `translogUUID`, made by another fixture over the same Aspen index */
+  def adopt(translogUUID: String): Unit = uuid = translogUUID
+
   /** A new history at the current global checkpoint and term */
   def bootstrap(): String =
     uuid = provider.createEmptyTranslog(shard.context, globalCheckpoint.get, primaryTerm.get, null)

@@ -211,6 +211,54 @@ class AspenTranslogSuite extends AspenTranslogSuiteBase:
         fixture.persisted should contain(2L)
       finally reopened.close()
 
+  atest("Review Focus 1: a crashed translog's durable operations, with no checkpoint record after them, are synced " +
+      "by the new one's ensureSynced for the old location"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        val other = open(index)
+        val fixture = TranslogFixture(dir)
+        val successor = TranslogFixture(other)
+        try
+          fixture.bootstrap()
+          val crashed = fixture.open()
+          val old = crashed.add(op("doc-0", 0))
+          // The operation's batch commits on its own (no linger); no sync writes a checkpoint record after it
+          val deadline = System.nanoTime() + 30.seconds.toNanos
+          while !fixture.persisted.contains(0L) && System.nanoTime() < deadline do Thread.sleep(10)
+          fixture.persisted should contain(0L)
+          records(dir).last._2 shouldBe a[OpRecord]
+          // A newer primary takes over at once, without the old translog closing
+          successor.adopt(fixture.translogUUID)
+          successor.primaryTerm.set(2)
+          other.setLockToken(2)
+          val reopened = successor.open()
+          try
+            reopened.ensureSynced(old, successor.globalCheckpoint.get) shouldBe true
+            records(dir).last._2 shouldBe a[GlobalCheckpointRecord]
+            reopened.ensureSynced(old, successor.globalCheckpoint.get) shouldBe false
+          finally reopened.close()
+        finally
+          Try(successor.close())
+          Try(fixture.close())
+          Try(dir.close())
+          Try(other.close())
+    yield res
+
+  atest("a reopened translog has nothing to sync at its last write location"):
+    onTranslog(): (fixture, translog) =>
+      translog.add(op("doc-0", 0))
+      translog.close()
+      val reopened = fixture.open()
+      try
+        val last = reopened.getLastWriteLocation
+        reopened.ensureSynced(last, fixture.globalCheckpoint.get) shouldBe false
+        reopened.syncNeeded() shouldBe false
+        val next = reopened.add(op("doc-1", 1))
+        assert(last.compareTo(next) < 0, s"$last sorts after $next")
+      finally reopened.close()
+
   atest("a fenced translog fails its sync and reports the tragic exception"):
     for
       index <- newIndex()
