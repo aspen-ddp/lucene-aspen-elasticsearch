@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
-import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.common.settings.{ClusterSettings, Setting, Settings}
 import org.elasticsearch.env.{Environment, NodeEnvironment}
 import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata}
 import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings}
@@ -11,6 +11,7 @@ import org.elasticsearch.logging.LogManager
 import io.github.aspen_ddp.lucene.DirectoryOptions
 import org.apache.lucene.store.Directory
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
+import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 
 import java.util.concurrent.{Executors, ThreadFactory}
@@ -163,6 +164,11 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
       AspenDirectoryFactory(aspenNode(_), aspenApplierConnectWait, aspenOpenTimeout, aspenOpenDirectory))
+
+  /** Refuses moving started shards of Aspen indices until copy-free relocation (`AspenMoveDecider`) */
+  override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
+      : java.util.Collection[AllocationDecider] =
+    Collections.singletonList(AspenMoveDecider())
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =
