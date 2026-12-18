@@ -87,7 +87,8 @@ explains each in full.
 - **Copy-free relocation for a searchable primary (planned, stage 3).**
 - **Realtime term vectors keyed on shard role (implemented, stage 3).** A realtime term-vectors request on a copy that
   is not promotable to primary goes through the primary first, as in stateless mode, instead of reading locally.
-  Realtime multi term vectors is still planned.
+  Realtime multi term vectors does the same. Outside stateless mode the plugin must register a handler for
+  `EnsureDocsSearchableAction` (planned, stage 3 replicas).
 - **Segment reporting for engine subclasses (implemented, stage 3).** `Engine.getSegmentInfo` is `protected final`.
 - **Search replicas kept serving while a lost primary is reallocated (planned, stage 3, conditional).**
 - **Non-blocking engine reset (planned, stage 3, probably unneeded).**

@@ -87,7 +87,7 @@ extension points.
 | [Restored index metadata validators](#9-restored-index-metadata-validators) | implemented (`Let plugins validate restored index metadata`, stage 3) | `RestoredIndexMetadataValidator`, `ClusterPlugin`, `RestoreService`, `NodeConstruction` |
 | [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime term vectors on shard role`, stage 3) | `TransportTermVectorsAction` |
 | [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses) | implemented (`Let engine subclasses report segments`, stage 3) | `Engine` |
-| Realtime multi term vectors keyed on shard role | planned, stage 3 | `TransportShardMultiTermsVectorAction` |
+| [Realtime multi term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime multi term vectors on role`, stage 3) | `TransportShardMultiTermsVectorAction` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
@@ -432,7 +432,13 @@ document the primary has accepted and not yet refreshed.
 
 The branch is decided by `mustEnsureDocsSearchable(ShardRouting, boolean stateless)`, package-private and static: true
 in stateless mode, and on any node for a copy whose routing entry is not `isPromotableToPrimary()`. A promotable copy
-outside stateless mode still reads locally.
+outside stateless mode still reads locally. `TransportShardMultiTermsVectorAction` (`_mtermvectors`) makes the same
+decision through the same method.
+
+The request to the primary is an `EnsureDocsSearchableAction`, whose handler Elasticsearch registers only in stateless
+mode (x-pack's stateless plugin). Outside it, a plugin that gives an index unpromotable copies must register a handler
+for that action: the Aspen plugin does, with its search replicas (planned, stage 3). Until then a realtime request on
+such a copy fails for want of a handler.
 
 ### Why it is built this way
 
@@ -445,12 +451,15 @@ client.
 ### Compatibility
 
 Indices whose copies are all promotable, which is every index without `SEARCH_ONLY` roles, behave as before on a
-non-stateless node, and stateless mode is untouched. No wire format change.
+non-stateless node, and stateless mode is untouched. A non-stateless cluster that has unpromotable copies must have a
+plugin handler for `EnsureDocsSearchableAction` (the Aspen plugin registers one, planned, stage 3); without one,
+realtime term vectors on those copies fail. No wire format change.
 
 ### Tests
 
 `TransportTermVectorsActionTests`: `testRealtimeOnUnpromotableShardGoesThroughPrimaryWithoutStateless`,
-`testRealtimeOnPromotableShardStaysLocal` (primary and `DEFAULT` replica) and `testStatelessModeIsUnchanged`.
+`testRealtimeOnPromotableShardStaysLocal` (primary and `DEFAULT` replica) and `testStatelessModeIsUnchanged`. The
+multi action shares the method, so its decision is covered by these.
 
 ## 12. Segment reporting for engine subclasses
 
