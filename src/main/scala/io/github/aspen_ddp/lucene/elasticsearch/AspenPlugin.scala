@@ -3,14 +3,17 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
 import org.elasticsearch.common.settings.{ClusterSettings, Setting, Settings}
 import org.elasticsearch.env.{Environment, NodeEnvironment}
-import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata}
+import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, Metadata}
 import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings}
 import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
 import org.elasticsearch.logging.LogManager
 import io.github.aspen_ddp.lucene.DirectoryOptions
 import org.apache.lucene.store.Directory
+import org.elasticsearch.cluster.NamedDiff
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry
+import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.plugins.{ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 
@@ -76,7 +79,21 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
     startAspen(services.environment(), services.nodeEnvironment())
+    // On every node; it acts only while the node is the elected master
+    val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())
+    services.clusterService().addListener(cleaner)
     Collections.emptyList[Object]()
+
+  /** `AspenDeletions`, the project custom of pending deletions of Aspen indexes, and its diff */
+  override def getNamedWriteables: java.util.List[NamedWriteableRegistry.Entry] =
+    java.util.List.of(
+      new NamedWriteableRegistry.Entry(classOf[Metadata.ProjectCustom], AspenDeletions.TYPE, AspenDeletions.read(_)),
+      new NamedWriteableRegistry.Entry(classOf[NamedDiff[?]], AspenDeletions.TYPE, AspenDeletions.readDiff(_)))
+
+  /** `AspenDeletions` in the gateway metadata and the cluster state API */
+  override def getNamedXContent: java.util.List[NamedXContentRegistry.Entry] =
+    java.util.List.of(new NamedXContentRegistry.Entry(classOf[Metadata.ProjectCustom], new ParseField(AspenDeletions.TYPE),
+      (p: XContentParser) => AspenDeletions.fromXContent(p)))
 
   /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
     * and, when `aspen.client.config` is set, starts connecting to Aspen in the background: an unreachable Aspen system
