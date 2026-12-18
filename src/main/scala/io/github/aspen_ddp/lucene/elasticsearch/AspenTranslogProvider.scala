@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenLog, AspenLogReader, LogOptions, LogPosition}
-import org.apache.lucene.store.{FilterDirectory, LockObtainFailedException}
+import org.apache.lucene.store.{Directory, FilterDirectory, LockObtainFailedException}
 import org.apache.lucene.util.LongsRef
 import org.elasticsearch.common.UUIDs
 import org.elasticsearch.index.engine.EngineConfig
@@ -117,12 +117,20 @@ object AspenTranslogProvider:
   /** The name of the shard's translog log */
   val LogName = "translog"
 
-  /** The `AspenDirectory` under the store's wrappers. `IllegalStateException` if the store is not over one */
-  def aspenDirectoryOf(store: Store): AspenDirectory =
-    FilterDirectory.unwrap(store.directory()) match
+  /** The `AspenDirectory` under the store's wrappers, waiting for its open if it is pending.
+    * `IllegalStateException` if the store is not over one
+    */
+  def aspenDirectoryOf(store: Store): AspenDirectory = aspenDirectoryOf(store.directory(), s"shard ${store.shardId}")
+
+  /** The `AspenDirectory` under `directory`'s wrappers, waiting for its open if it is pending (`IOException` if the
+    * open failed). `IllegalStateException`, naming `what`, if there is none
+    */
+  def aspenDirectoryOf(directory: Directory, what: String): AspenDirectory =
+    FilterDirectory.unwrap(directory) match
       case dir: AspenDirectory => dir
+      case pending: AspenPendingDirectory => aspenDirectoryOf(pending.directory, what)
       case other =>
-        throw new IllegalStateException(s"The store of shard ${store.shardId} is over ${other.getClass.getName}, " +
+        throw new IllegalStateException(s"The store of $what is over ${other.getClass.getName}, " +
           "not an AspenDirectory: the Aspen translog is for indices whose index.store.type is aspen")
 
   /** The source named by the translog's `TranslogCorruptedException`s */

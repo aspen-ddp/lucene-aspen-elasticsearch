@@ -36,11 +36,11 @@ class TestAspenPlugin extends AspenPlugin:
     Some(new AspenNode(system.client, system.config, system.options.copy(holder = nodeId))(
       using system.executionContext))
 
-  override protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions)
-      : Future[Directory] =
+  override protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions,
+                                            mayCreate: () => Boolean): Future[Directory] =
     val systemId = TestAspenPlugin.SystemSetting.get(nodeSettings)
     val nodeName = Node.NODE_NAME_SETTING.get(nodeSettings)
-    super.aspenOpenDirectory(node, name, options).map(TestAspenSystems.track(systemId, nodeName, _))(
+    super.aspenOpenDirectory(node, name, options, mayCreate).map(TestAspenSystems.track(systemId, nodeName, _))(
       using node.executionContext)
 
   override protected def aspenRetryFloor: FiniteDuration = 200.millis

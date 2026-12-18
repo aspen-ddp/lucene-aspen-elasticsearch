@@ -73,8 +73,8 @@ class AspenIndexCleanerDeletionSuite extends AspenElasticsearchSuite:
 
   /** Opens (creating) shard `shard`'s Aspen index of `uuid`, holding its lease until closed */
   private def openShard(n: AspenNode, uuid: String, shard: Int): Directory =
-    Await.result(AspenDirectoryFactory.openOrCreate(n, AspenDirectoryFactory.indexName(uuid, shard), n.options),
-      30.seconds)
+    Await.result(AspenDirectoryFactory.openOrCreate(n, AspenDirectoryFactory.indexName(uuid, shard), n.options,
+      () => true), 30.seconds)
 
   private def exists(n: AspenNode, uuid: String, shard: Int): Boolean =
     Try(Await.result(AspenIndex.open(client, AspenDirectoryFactory.indexName(uuid, shard), n.options)(

@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, NoSuchIndex}
 import org.apache.lucene.store.{Directory, FilterDirectory, IOContext}
 import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.{RecoveryPriority, RecoverySource, ShardRouting, UnassignedInfo}
@@ -13,9 +13,10 @@ import org.elasticsearch.index.store.ByteSizeDirectory
 import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise, blocking}
 
 class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
   private def aspenNode: AspenNode =
@@ -50,22 +51,45 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       factory.newDirectory(settings, new ShardPath(false, path, path, shardId), routing)
     finally IOUtils.rm(root)
 
-  private def aspenOf(d: Directory): AspenDirectory = FilterDirectory.unwrap(d).asInstanceOf[AspenDirectory]
+  /** The `AspenDirectory` under `d`, waiting for a pending open */
+  private def aspenOf(d: Directory): AspenDirectory =
+    FilterDirectory.unwrap(d) match
+      case p: AspenPendingDirectory => FilterDirectory.unwrap(p.directory).asInstanceOf[AspenDirectory]
+      case other => other.asInstanceOf[AspenDirectory]
 
   test("a shard's Aspen index is named elasticsearch/<index UUID>/<shard>"):
     assert(AspenDirectoryFactory.indexName("u1", 3) == "elasticsearch/u1/3")
+
+  /** A factory over `n`, with the test's open */
+  private def factory(n: AspenNode,
+                      openDirectory: AspenDirectoryFactory.Opener =
+                        AspenDirectoryFactory.openOrCreate): AspenDirectoryFactory =
+    AspenDirectoryFactory(_ => Some(n), () => true, 5.seconds, openDirectory)
+
+  /** Runs `body` and returns how long it took */
+  private def timed[T](body: => T): (T, FiniteDuration) =
+    val start = System.nanoTime()
+    val r = body
+    (r, (System.nanoTime() - start).nanos)
+
+  /** A directory whose close completes `closed` */
+  private def closeObserved(closed: Promise[Unit]): Directory =
+    new FilterDirectory(new org.apache.lucene.store.ByteBuffersDirectory()):
+      override def close(): Unit =
+        closed.trySuccess(())
+        super.close()
 
   atest("a primary's directory is created in Aspen under its name, at the shard's primary term, as a ByteSizeDirectory"):
     val n = aspenNode
     blockingly:
       val settings = indexSettings(term = 7)
-      val dir = open(AspenDirectoryFactory(_ => Some(n)), settings)
+      val dir = open(factory(n), settings)
       try
         dir shouldBe a[ByteSizeDirectory]
-        aspenOf(dir).lockToken shouldBe 7
         val out = dir.createOutput("f", IOContext.DEFAULT)
         out.writeBytes(Array.fill[Byte](100)(1), 100)
         out.close()
+        aspenOf(dir).lockToken shouldBe 7
         dir.asInstanceOf[ByteSizeDirectory].estimateSizeInBytes() shouldBe 0
         dir.asInstanceOf[ByteSizeDirectory].estimateDataSetSizeInBytes() shouldBe 100
       finally dir.close()
@@ -77,68 +101,141 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
     val n = aspenNode
     blockingly:
       val settings = indexSettings()
-      val first = open(AspenDirectoryFactory(_ => Some(n)), settings)
+      val first = open(factory(n), settings)
       val out = first.createOutput("kept", IOContext.DEFAULT)
       out.writeInt(42)
       out.close()
       first.close()
-      val second = open(AspenDirectoryFactory(_ => Some(n)), indexSettings(term = 2, uuid = settings.getUUID))
+      val second = open(factory(n), indexSettings(term = 2, uuid = settings.getUUID))
       try second.listAll() should contain("kept")
       finally second.close()
 
   atest("a replica's directory is refused until copy-free replicas"):
     val n = aspenNode
     blockingly:
-      val e = intercept[IllegalStateException](open(AspenDirectoryFactory(_ => Some(n)), indexSettings(), primary = false))
+      val e = intercept[IllegalStateException](open(factory(n), indexSettings(), primary = false))
       e.getMessage should include("copy-free replicas")
 
   atest("a node without aspen.client.config fails the shard, naming the setting"):
     blockingly:
-      val e = intercept[IllegalStateException](open(AspenDirectoryFactory(_ => None), indexSettings()))
+      val f = AspenDirectoryFactory(_ => None, () => false, 5.seconds)
+      val e = intercept[IllegalStateException](open(f, indexSettings()))
       e.getMessage should include("aspen.client.config")
 
-  atest("the connection wait is the applier's bound, passed to the node accessor"):
-    val asked = AtomicReference[FiniteDuration]()
+  atest("newDirectory returns at once while the open is held, and the first use waits for it"):
+    val n = aspenNode
+    val held = Promise[Unit]()
     blockingly:
-      val factory = AspenDirectoryFactory(d => { asked.set(d); throw new IOException("unreachable") })
-      intercept[IOException](open(factory, indexSettings()))
-      asked.get shouldBe AspenDirectoryFactory.ConnectWait
+      val f = factory(n, (node, name, o, mayCreate) =>
+        held.future.flatMap(_ => AspenDirectoryFactory.openOrCreate(node, name, o, mayCreate))(using executionContext))
+      val (dir, took) = timed(open(f, indexSettings()))
+      try
+        took should be < 1.second
+        val listing = Future(blocking(dir.listAll()))(using ExecutionContext.global)
+        Thread.sleep(500)
+        listing.isCompleted shouldBe false
+        held.success(())
+        Await.result(listing, 30.seconds) shouldBe empty
+      finally dir.close()
 
-  atest("an open past the timeout fails the shard, and the directory opened late is closed"):
+  atest("newDirectory never waits for the node's connection"):
+    val n = aspenNode
+    val connected = new CountDownLatch(1)
+    val asked = AtomicReference[(FiniteDuration, String)]()
+    blockingly:
+      val f = AspenDirectoryFactory(d =>
+        asked.set((d, Thread.currentThread.getName))
+        connected.await()
+        Some(n), () => true, 7.seconds)
+      val (dir, took) = timed(open(f, indexSettings()))
+      try
+        took should be < 1.second
+        connected.countDown()
+        dir.listAll() shouldBe empty
+        asked.get._1 shouldBe 7.seconds
+        asked.get._2 should startWith("aspen-directory-open")
+      finally dir.close()
+
+  atest("a failed open fails the first use with an IOException naming the index"):
+    val n = aspenNode
+    blockingly:
+      val settings = indexSettings()
+      val dir = open(factory(n, (_, _, _, _) => Future.failed(new RuntimeException("boom"))), settings)
+      try
+        val e = intercept[IOException](dir.listAll())
+        e.getMessage should include(AspenDirectoryFactory.indexName(settings.getUUID, 0))
+        e.getCause.getMessage shouldBe "boom"
+      finally dir.close()
+
+  atest("a shard closed while its open is pending closes the directory when it opens"):
     val n = aspenNode
     val late = Promise[Directory]()
     val closed = Promise[Unit]()
     blockingly:
-      val factory = AspenDirectoryFactory(_ => Some(n), openTimeout = 300.millis,
-        openDirectory = (_, _, _) => late.future)
-      val e = intercept[IOException](open(factory, indexSettings()))
-      e.getMessage should include("did not finish within")
-      late.success(new FilterDirectory(new org.apache.lucene.store.ByteBuffersDirectory()):
-        override def close(): Unit =
-          closed.trySuccess(())
-          super.close())
+      val dir = open(factory(n, (_, _, _, _) => late.future), indexSettings())
+      dir.close()
+      late.success(closeObserved(closed))
     .flatMap(_ => closed.future)
     .map(_ => succeed)
 
+  atest("a pending directory closed before its index exists never creates it"):
+    val n = aspenNode
+    val connected = new CountDownLatch(1)
+    blockingly:
+      val settings = indexSettings()
+      val f = AspenDirectoryFactory(_ =>
+        connected.await()
+        Some(n), () => true, 5.seconds)
+      val dir = open(f, settings)
+      dir.close()
+      connected.countDown()
+      val e = intercept[IOException](FilterDirectory.unwrap(dir).asInstanceOf[AspenPendingDirectory].directory)
+      e.getMessage + Option(e.getCause).map(_.getMessage).getOrElse("") should include("closed before")
+      settings
+    .flatMap: settings =>
+      AspenIndex.open(client, AspenDirectoryFactory.indexName(settings.getUUID, 0), n.options)(using executionContext)
+        .transform(t => scala.util.Success(t))(using executionContext)
+    .map: t =>
+      t.failed.get shouldBe a[NoSuchIndex]
+
+  atest("the data-set size is 0 while the open is pending"):
+    val n = aspenNode
+    val late = Promise[Directory]()
+    blockingly:
+      val dir = open(factory(n, (_, _, _, _) => late.future), indexSettings())
+      try
+        val (size, took) = timed(dir.asInstanceOf[ByteSizeDirectory].estimateDataSetSizeInBytes())
+        size shouldBe 0
+        took should be < 100.millis
+      finally dir.close()
+
   atest("a directory opened but refused (no AspenDirectory inside) is closed, not leaked with its lease"):
     val n = aspenNode
-    val closed = AtomicReference(false)
+    val closed = Promise[Unit]()
     blockingly:
-      val factory = AspenDirectoryFactory(_ => Some(n), openDirectory = (_, _, _) =>
-        Future.successful(new FilterDirectory(new org.apache.lucene.store.ByteBuffersDirectory()):
-          override def close(): Unit =
-            closed.set(true)
-            super.close()))
-      val e = intercept[IOException](open(factory, indexSettings()))
+      val dir = open(factory(n, (_, _, _, _) => Future.successful(closeObserved(closed))), indexSettings())
+      val e = intercept[IOException](dir.listAll())
       e.getCause.getMessage should include("Expected an AspenDirectory")
-      closed.get shouldBe true
+      dir.close()
+    .flatMap(_ => closed.future)
+    .map(_ => succeed)
+
+  atest("the translog finds the AspenDirectory under a pending directory"):
+    val n = aspenNode
+    blockingly:
+      val dir = open(factory(n), indexSettings())
+      try
+        val pending = FilterDirectory.unwrap(dir)
+        pending shouldBe an[AspenPendingDirectory]
+        AspenTranslogProvider.aspenDirectoryOf(dir, "shard 0") shouldBe aspenOf(dir)
+      finally dir.close()
 
   atest("a create that loses a race to another node's opens the winner's index"):
     val n = aspenNode
     blockingly:
       val settings = indexSettings()
       val name = AspenDirectoryFactory.indexName(settings.getUUID, 0)
-      val both = Future.sequence(Seq.fill(2)(AspenDirectoryFactory.openOrCreate(n, name, n.options)))(
+      val both = Future.sequence(Seq.fill(2)(AspenDirectoryFactory.openOrCreate(n, name, n.options, () => true)))(
         implicitly, executionContext)
       val dirs = scala.concurrent.Await.result(both, 30.seconds)
       try dirs.map(d => aspenOf(d).index.name) shouldBe Seq(name, name)

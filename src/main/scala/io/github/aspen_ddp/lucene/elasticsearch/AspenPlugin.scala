@@ -159,28 +159,20 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   private[elasticsearch] def aspenNode(within: FiniteDuration): Option[AspenNode] =
     aspenConnection.map(_.node(within))
 
-  /** How long a shard's `newDirectory`, on the cluster applier thread, waits for a connection attempt in progress
-    * (`AspenDirectoryFactory.ConnectWait`); tests change it
+  /** Opens or creates a shard's Aspen index and opens its directory (`AspenDirectoryFactory.openOrCreate`, creating the
+    * index only while `mayCreate()`); tests wrap the directory
     */
-  protected def aspenApplierConnectWait: FiniteDuration = AspenDirectoryFactory.ConnectWait
+  protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions, mayCreate: () => Boolean)
+      : Future[Directory] =
+    AspenDirectoryFactory.openOrCreate(node, name, options, mayCreate)
 
-  /** How long a shard's `newDirectory`, on the cluster applier thread, may take to open or create its Aspen index and
-    * open its directory (`AspenDirectoryFactory.OpenTimeout`); tests change it
-    */
-  protected def aspenOpenTimeout: FiniteDuration = AspenDirectoryFactory.OpenTimeout
-
-  /** Opens or creates a shard's Aspen index and opens its directory (`AspenDirectoryFactory.openOrCreate`); tests wrap
-    * the directory
-    */
-  protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions): Future[Directory] =
-    AspenDirectoryFactory.openOrCreate(node, name, options)
-
-  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client, within the cluster applier
-    * thread's bounds (`aspenApplierConnectWait`, `aspenOpenTimeout`)
+  /** The `aspen` store type: an `AspenDirectory` per shard over the node's client, opened off the cluster applier
+    * thread, waiting up to `aspenConnectWait` for the node's connection
     */
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
-      AspenDirectoryFactory(aspenNode(_), aspenApplierConnectWait, aspenOpenTimeout, aspenOpenDirectory))
+      AspenDirectoryFactory(aspenNode(_), () => aspenConnection.isDefined, aspenConnectWait,
+        aspenOpenDirectory))
 
   /** Refuses moving started shards of Aspen indices until copy-free relocation (`AspenMoveDecider`) */
   override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
