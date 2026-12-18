@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** seven changes are implemented (sections 4 to 10); the others are planned, in the stages of
+**Status:** ten changes are implemented (sections 4 to 13); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
 builds them.
 
@@ -31,9 +31,10 @@ builds them.
 10. [Per-index shard roles](#10-per-index-shard-roles)
 11. [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role)
 12. [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses)
-13. [New public API at a glance](#13-new-public-api-at-a-glance)
-14. [Compatibility](#14-compatibility)
-15. [Reviewing tips](#15-reviewing-tips)
+13. [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies)
+14. [New public API at a glance](#14-new-public-api-at-a-glance)
+15. [Compatibility](#15-compatibility)
+16. [Reviewing tips](#16-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -88,6 +89,7 @@ extension points.
 | [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime term vectors on shard role`, stage 3) | `TransportTermVectorsAction` |
 | [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses) | implemented (`Let engine subclasses report segments`, stage 3) | `Engine` |
 | [Realtime multi term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime multi term vectors on role`, stage 3) | `TransportShardMultiTermsVectorAction` |
+| [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies) | implemented (`Refresh search copies after wait_for writes`, stage 3) | `PostWriteRefresh` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
@@ -486,7 +488,43 @@ Visibility only; no behaviour changes.
 
 None of their own: the existing segments tests (`EngineTests`, the segments API tests) exercise the methods.
 
-## 13. New public API at a glance
+## 13. wait_for refresh reaching a searchable primary's search copies
+
+### The problem
+
+A write with `refresh=wait_for` waits on the primary's refresh listener and then, in `PostWriteRefresh`, tells the
+unpromotable copies (search-only replicas) to refresh so the write is visible there too. That second step ran only
+when the primary was not searchable, as in stateless mode, where the primary has no reader of its own. With a role
+strategy that gives an index a searchable `DEFAULT` primary and `SEARCH_ONLY` replicas, the primary's refresh made the
+write visible locally but the replicas were never told, so a `wait_for` write could return before searches on them
+could see it. (`refresh=true` already notified them.)
+
+### The change
+
+In the `WAIT_UNTIL` branch, a searchable primary whose replication group has unpromotable shards now sends the
+unpromotable refresh request once its refresh listener has fired, using the generation of the commit its current
+reader is open on (taken from an acquired searcher, as the `IMMEDIATE` path gets it from its refresh result). A
+non-searchable primary keeps its flush-listener path; a searchable primary with no unpromotable shards, or a write with
+no translog location, completes as before.
+
+### Why it is built this way
+
+The primary has already refreshed, so no flush need be awaited as in the non-searchable path; the reader's commit
+generation is what the copies must reach. The branch is keyed on the replication group's contents rather than on a
+setting, so it fires only where unpromotable copies exist.
+
+### Compatibility
+
+Clusters whose searchable primaries have no unpromotable copies (every ordinary index) take the old path. Stateless
+mode is unchanged. No wire format change.
+
+### Tests
+
+`PostWriteRefreshTests`: `testWaitUntilRefreshesUnpromotablesOfSearchablePrimary` and
+`testWaitUntilWithoutUnpromotablesSendsNothing`; the non-searchable-primary test (`testPrimaryWithUnpromotables`)
+is unchanged.
+
+## 14. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -505,8 +543,9 @@ None of their own: the existing segments tests (`EngineTests`, the segments API 
 | `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 | `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
+| (none) | Section 13 adds behaviour only |
 
-## 14. Compatibility
+## 15. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -523,8 +562,9 @@ For clusters that do not use these extension points, nothing changes:
   a parameter.
 - **Per-index shard roles:** the new strategy methods default to the old ones, so a strategy that does not override
   them gives the same roles; the deprecated `updateNumberOfReplicas` forms behave as before.
+- **wait_for refresh to search copies:** only a searchable primary with unpromotable copies behaves differently.
 
-## 15. Reviewing tips
+## 16. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

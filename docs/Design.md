@@ -90,6 +90,8 @@ explains each in full.
   Realtime multi term vectors does the same. Outside stateless mode the plugin must register a handler for
   `EnsureDocsSearchableAction` (planned, stage 3 replicas).
 - **Segment reporting for engine subclasses (implemented, stage 3).** `Engine.getSegmentInfo` is `protected final`.
+- **wait_for refresh reaching search copies (implemented, stage 3).** `refresh=wait_for` on a searchable primary with
+  unpromotable (search-only) copies now sends them the refresh request after the primary's refresh.
 - **Search replicas kept serving while a lost primary is reallocated (planned, stage 3, conditional).**
 - **Non-blocking engine reset (planned, stage 3, probably unneeded).**
 
