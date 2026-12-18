@@ -1,22 +1,117 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.aspen.cmdline.ClientSession
+import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.env.{Environment, NodeEnvironment}
 import org.elasticsearch.index.{IndexModule, IndexSettings}
 import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
+import org.elasticsearch.logging.LogManager
 import org.elasticsearch.plugins.{EnginePlugin, Plugin}
 
-import java.util.Optional
+import java.util.concurrent.{Executors, ThreadFactory}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.{Collections, Optional}
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** The plugin that stores shards of Aspen indices in Aspen through lucene-aspen. Its parts (the translog, the store,
   * replicas, allocation, caches and tiers) are added stage by stage: see docs/Design.md. For an index whose
   * `index.store.type` is `aspen` it supplies the engine factory and the translog provider; for any other index,
-  * nothing, so Elasticsearch's own apply
+  * nothing, so Elasticsearch's own apply. Each node has one connection to Aspen (`AspenNodeConnection`), started in
+  * the background of node startup when `aspen.client.config` is set
   */
 class AspenPlugin extends Plugin with EnginePlugin:
   LinkageCheck.run()
 
   private lazy val engineFactory = AspenEngineFactory()
   private lazy val translogProvider = AspenTranslogProvider()
+
+  /** The node's connection to Aspen, set once by `startAspen`; `None` on a node without `aspen.client.config` */
+  @volatile private var aspenConnection: Option[AspenNodeConnection] = None
+
+  /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
+  private lazy val aspenPool = Executors.newCachedThreadPool(AspenPlugin.daemonThreads("aspen-node"))
+
+  /** `aspenPool` as an `ExecutionContext` that logs uncaught failures, not to stderr */
+  private lazy val aspenContext: ExecutionContext =
+    ExecutionContext.fromExecutorService(aspenPool, AspenPlugin.reportFailure)
+
+  override def getSettings: java.util.List[Setting[?]] = AspenNodeSettings.all.asJava
+
+  override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
+    startAspen(services.environment(), services.nodeEnvironment())
+    Collections.emptyList[Object]()
+
+  /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
+    * and, when `aspen.client.config` is set, starts connecting to Aspen in the background: an unreachable Aspen system
+    * fails only Aspen shards, until it is reachable
+    */
+  private[elasticsearch] def startAspen(environment: Environment, nodeEnvironment: NodeEnvironment): Unit =
+    val settings = environment.settings
+    if AspenNodeSettings.ClientConfig.get(settings).nonEmpty then
+      AspenNodeSettings.clientConfigPath(settings, environment.configDir)
+      AspenNodeSettings.indexConfig(settings)
+      val nodeId = nodeEnvironment.nodeId
+      given ExecutionContext = aspenContext
+      val connection = AspenNodeConnection(
+        () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(
+          s"${AspenNodeSettings.ClientConfig.getKey} is not set")),
+        aspenRetryFloor, aspenConnectWait)
+      aspenConnection = Some(connection)
+      connection.start()
+
+  /** The least time between a failed connection attempt and the next; tests shorten it */
+  protected def aspenRetryFloor: FiniteDuration = 5.seconds
+
+  /** How long `aspenNode()` waits for a connection attempt in progress, off the cluster applier thread; tests shorten
+    * it
+    */
+  protected def aspenConnectWait: FiniteDuration = 30.seconds
+
+  /** The node's Aspen client and shard index configuration, or `None` when `aspen.client.config` is empty. Opens the
+    * client as Aspen's command-line client does, from the client config file (under the node's config directory);
+    * blocks, and fails if Aspen cannot be reached. Runs on the plugin's pool, in the background of node startup and
+    * again on demand after a failure. Tests override it to use an in-memory Aspen system's client
+    */
+  protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
+    val configFile = AspenNodeSettings.ClientConfig.get(settings)
+    if configFile.isEmpty then
+      None
+    else
+      val config = AspenNodeSettings.indexConfig(settings)
+      val path = os.Path(AspenNodeSettings.clientConfigPath(settings, environment.configDir))
+      val (client, network, _) = ClientSession.createAspenClient(ClientSession.open(path, None))
+      val release = () =>
+        Try(client.shutdown())
+        Try(network.shutdown(1.second))
+        ()
+      // Released if anything from here fails, or each retry would leak a client and its QUIC network
+      try
+        // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
+        // nothing reaches a pool other than the bootstrap pool
+        network.startIoThread(client)
+        Some(new AspenNode(client, config, AspenNode.directoryOptions(nodeId), release)(using aspenContext))
+      catch
+        case e: Throwable =>
+          release()
+          throw e
+
+  /** The node's `AspenNode`, for what needs the node's Aspen client off the cluster applier thread: `None` on a node
+    * without `aspen.client.config`; otherwise waits up to `aspenConnectWait` for the connection, and fails
+    * `IOException` if Aspen cannot be reached (see `AspenNodeConnection.node`)
+    */
+  def aspenNode(): Option[AspenNode] = aspenConnection.map(_.node())
+
+  /** As `aspenNode()`, waiting up to `within` for the connection */
+  private[elasticsearch] def aspenNode(within: FiniteDuration): Option[AspenNode] =
+    aspenConnection.map(_.node(within))
+
+  /** Releases the node's Aspen client if it connected, best-effort: crash-only, nothing depends on it */
+  override def close(): Unit =
+    aspenConnection.foreach(c => Try(c.close()))
 
   override def getEngineFactory(indexSettings: IndexSettings): Optional[EngineFactory] =
     if isAspen(indexSettings) then Optional.of(engineFactory) else Optional.empty()
@@ -30,3 +125,16 @@ class AspenPlugin extends Plugin with EnginePlugin:
 object AspenPlugin:
   /** The `index.store.type` of indices whose shards are in Aspen */
   val StoreType = "aspen"
+
+  private val log = LogManager.getLogger(classOf[AspenPlugin])
+
+  private def reportFailure(e: Throwable): Unit =
+    log.warn("an Aspen task failed", e)
+
+  /** Daemon threads named `<prefix>-<n>`, so they never keep the JVM alive */
+  private def daemonThreads(prefix: String): ThreadFactory =
+    val count = AtomicInteger()
+    (r: Runnable) =>
+      val t = new Thread(r, s"$prefix-${count.incrementAndGet()}")
+      t.setDaemon(true)
+      t
