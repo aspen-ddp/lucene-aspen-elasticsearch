@@ -117,9 +117,13 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
       AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled)))
     e.getMessage should include("index.store.type")
 
-  test("checkRestore accepts any store type change on a plain index"):
+  test("checkRestore accepts any store type change on a plain index but aspen"):
     AspenStoreSettings.checkRestore(metadata(store -> "fs"), metadata(store -> "niofs"))
     AspenStoreSettings.checkRestore(metadata(store -> "fs"), metadata())
+
+  test("checkRestore refuses a plain index restored with store type aspen, naming index.aspen.enabled"):
+    val e = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(metadata(), metadata(aspenStore)))
+    e.getMessage should include("index.aspen.enabled")
 
   test("the plugin registers a restore validator that runs checkRestore"):
     val validators = AspenPlugin().getRestoredIndexMetadataValidators.asScala.toSeq

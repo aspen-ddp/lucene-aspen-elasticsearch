@@ -203,14 +203,18 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   recovery with an `IOException` naming the index, so Elasticsearch's allocation retries try again, as for any failing
   store. The open sets the directory's lock token to the shard's primary term from the index metadata before anything
   can use it, so every write the shard makes is fenced at that term: an empty store's first commit and a restore's
-  files, before the engine starts, as well as the engine's own. A shard closed while its open is pending closes the
-  directory when it opens, releasing its lease, and never creates its Aspen index (so a shard deleted meanwhile leaves
-  none behind). Size estimates never wait: the data-set size is 0 until the open completes. Elasticsearch itself read
-  the other shards' store stats on the applier thread when placing a new shard (`IndexService`'s average shard size),
-  which listed their files in Aspen; the fork now reads only their sizes there (`docs/ElasticsearchForkDesign.md`).
-  `AspenApplierSuite` checks that no Aspen call is made on an applier thread across creation, indexing, a restart and
-  deletion, and that a node given 20 Aspen shards whose opens hang keeps applying cluster states.
-  lucene-aspen-opensearch still opens on its applier thread, within 2 s and 10 s bounds.
+  files, before the engine starts, as well as the engine's own. A shard's recovery holds its store open while it
+  waits, so Elasticsearch closes the store of a shard removed meanwhile (its index deleted, say) only once the open
+  completes: an `IndexEventListener` therefore abandons the pending open as the shard is closed
+  (`beforeIndexShardClosed`). An abandoned open never creates the shard's Aspen index, so a shard deleted meanwhile
+  leaves none behind, and the calls waiting for it fail at once, so the recovery ends and frees its recovery slot; an
+  open that completes anyway is closed with the store, releasing its lease. Size estimates never wait: the data-set
+  size is 0 until the open completes. Elasticsearch itself read the other shards' store stats on the applier thread
+  when placing a new shard (`IndexService`'s average shard size), which listed their files in Aspen; the fork now
+  reads only their sizes there (`docs/ElasticsearchForkDesign.md`). `AspenApplierSuite` checks that no Aspen call is
+  made on an applier thread across creation, indexing, a restart and deletion, that a node given 20 Aspen shards whose
+  opens hang keeps applying cluster states, and that an index deleted while its shard's open hangs leaves no Aspen
+  index once the open goes on. lucene-aspen-opensearch still opens on its applier thread, within 2 s and 10 s bounds.
 - **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting 0
   bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's full size
   as its data-set size. Store stats show both (`size_in_bytes` 0, `total_data_set_size_in_bytes` the index's size);
@@ -265,8 +269,9 @@ copy-free replicas and relocation. Spec: `docs/superpowers/specs/2026-12-18-stor
   `index.aspen.enabled` is refused by Elasticsearch before any index is made (the fork's `UnmodifiableOnRestore`). One
   that changes `index.store.type` of an Aspen snapshot's index, or removes it (`ignore_index_settings`), is refused
   before any index is made by the plugin's restore validator (`AspenStoreSettings.checkRestore`, through the fork's
-  `RestoredIndexMetadataValidator`), naming the index and the store type; the store type of a plain index may still
-  change on restore. Tested in `AspenSnapshotSuite` and against a real Aspen system.
+  `RestoredIndexMetadataValidator`), naming the index and the store type. So is a plain index's snapshot restored with
+  store type `aspen` (only an index's creation sets `index.aspen.enabled`); any other store type change of a plain
+  index is accepted. Tested in `AspenSnapshotSuite` and against a real Aspen system.
 
 Known gaps, left open (the remedy for the first two is an orphan sweep by the master, deleting any
 `elasticsearch/<uuid>/*` Aspen index whose UUID is neither an index nor pending; it needs lucene-aspen's registry
@@ -277,7 +282,9 @@ listed by prefix):
 - **A shard opened from a stale cluster state.** `newDirectory` creates a shard's Aspen index when it finds none, so a
   node creating a shard from a state older than the deletion, after the cleaner deleted that Aspen index, leaves a
   fresh empty one. Only a node lagging the deletion by more than `cluster.publish.timeout` (30 s), which is removed
-  after `cluster.follower_lag.timeout` (90 s), can do so.
+  after `cluster.follower_lag.timeout` (90 s), can do so. Since the open runs off the applier thread, there is one more
+  case: an open that found no Aspen index and began creating it just before the node applied the deletion (the
+  abandon comes too late for a create in flight), when the cleaner probes before that create registers.
 - **A restore changing `index.number_of_replicas` or `index.auto_expand_replicas`** of an Aspen snapshot (through
   `index_settings`) gives a red index rather than a refusal: the settings check first runs when each shard is created
   and fails it. Lifting the replica refusals, later in stage 3, removes it.

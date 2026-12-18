@@ -16,6 +16,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
+import scala.util.Try
 import scala.concurrent.{Await, ExecutionContext, Future, Promise, blocking}
 
 class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
@@ -191,6 +192,30 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       connected.countDown()
       val e = intercept[IOException](FilterDirectory.unwrap(dir).asInstanceOf[AspenPendingDirectory].directory)
       e.getMessage + Option(e.getCause).map(_.getMessage).getOrElse("") should include("closed before")
+      settings
+    .flatMap: settings =>
+      AspenIndex.open(client, AspenDirectoryFactory.indexName(settings.getUUID, 0), n.options)(using executionContext)
+        .transform(t => scala.util.Success(t))(using executionContext)
+    .map: t =>
+      t.failed.get shouldBe a[NoSuchIndex]
+
+  atest("an abandoned pending directory fails its waiters at once and never creates its index"):
+    val n = aspenNode
+    val connected = new CountDownLatch(1)
+    blockingly:
+      val settings = indexSettings()
+      val f = AspenDirectoryFactory(_ =>
+        connected.await()
+        Some(n), () => true, 5.seconds)
+      val dir = open(f, settings)
+      val pending = FilterDirectory.unwrap(dir).asInstanceOf[AspenPendingDirectory]
+      val listing = Future(blocking(Try(dir.listAll())))(using ExecutionContext.global)
+      Thread.sleep(200)
+      pending.abandon()
+      Await.result(listing, 5.seconds).failed.get shouldBe an[IOException]
+      connected.countDown()
+      Thread.sleep(1000)
+      dir.close()
       settings
     .flatMap: settings =>
       AspenIndex.open(client, AspenDirectoryFactory.indexName(settings.getUUID, 0), n.options)(using executionContext)

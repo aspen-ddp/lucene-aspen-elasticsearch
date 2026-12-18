@@ -1,7 +1,12 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
+import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
+import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.common.settings.Settings
+
+import scala.concurrent.Await
+import scala.util.{Failure, Try}
 
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -65,3 +70,30 @@ class AspenApplierSuite extends AspenElasticsearchSuite:
       shardsOf(cluster, "retried").foreach(s => assert(s.started, s"$s"))
       indexDocs(cluster, "retried", 0 until 3)
       count(cluster, "retried") shouldBe 3
+
+  atest("an index deleted while its shard's open hangs leaves no Aspen index behind once the open goes on"):
+    withAspenCluster(2): cluster =>
+      val system = cluster.systemId.get
+      val gate = TestAspenSystems.holdOpens(system)
+      try
+        cluster.client(cluster.master).admin().indices().prepareCreate("gone").setSettings(aspenIndex(1)).execute()
+        val deadline = 30.seconds.fromNow
+        while !Try(shardsOf(cluster, "gone")).toOption.exists(_.exists(_.initializing)) && deadline.hasTimeLeft() do
+          Thread.sleep(50)
+        // The shard's recovery is under way, waiting for the held open (and holding a reference to its store)
+        Thread.sleep(1000)
+        val uuid = cluster.indexUUID("gone")
+        cluster.client(cluster.master).admin().indices().prepareDelete("gone").get()
+        val cleaned = 30.seconds.fromNow
+        while AspenDeletions.get(cluster.state(cluster.master).metadata.getProject(ProjectId.DEFAULT)).pending
+            .nonEmpty && cleaned.hasTimeLeft() do
+          Thread.sleep(100)
+        gate.release()
+        // The open goes on now: it must not create the deleted index's Aspen index
+        Thread.sleep(3000)
+        val sys = TestAspenSystems.get(system)
+        Try(Await.result(AspenIndex.open(sys.client, AspenDirectoryFactory.indexName(uuid, 0), sys.options)(
+          using sys.executionContext), 30.seconds)) match
+          case Failure(_: NoSuchIndex) => succeed
+          case other => fail(s"the deleted index's Aspen index exists after its shard's open went on: $other")
+      finally gate.release()

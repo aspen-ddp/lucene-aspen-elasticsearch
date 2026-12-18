@@ -5,7 +5,7 @@ import org.apache.lucene.store.{Directory, IOContext, IndexInput, IndexOutput, L
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.Duration
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success, Try}
 
 /** A shard's directory while its Aspen open runs in the background: `AspenDirectoryFactory.newDirectory` returns at
@@ -15,15 +15,28 @@ import scala.util.{Failure, Success, Try}
   *
   * A failed open fails every call with an `IOException` naming the index, as a failing directory would, so the shard's
   * recovery fails and Elasticsearch's allocation retries try again. Closing before the open completes closes the
-  * directory when it does, releasing its lease (crash-only: an abandoned lease expires on its own)
+  * directory when it does, releasing its lease (crash-only: an abandoned lease expires on its own).
+  *
+  * Elasticsearch closes a store only once its last reference goes, and a shard's recovery holds one while it waits for
+  * the open, so a shard removed meanwhile (its index deleted, say) is not closed until the open completes. `abandon`,
+  * called as the shard is closed, tells the open the shard no longer wants the directory, so it never creates the
+  * shard's Aspen index, and fails the calls waiting for an open still pending, so the recovery ends at once
   *
   * @param name  the shard's Aspen index name, for messages
-  * @param start starts the open, given whether the shard still wants the directory (false once closed): the shard's
-  *              directory, its lock token set
+  * @param start starts the open, given whether the shard still wants the directory (false once abandoned or closed):
+  *              the shard's directory, its lock token set
   */
 final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future[Directory]) extends Directory:
   private val closed = new AtomicBoolean(false)
-  private val opened: Future[Directory] = start(() => !closed.get)
+  private val abandoned = Promise[Directory]()
+  private val opened: Future[Directory] = start(() => !closed.get && !abandoned.isCompleted)
+
+  /** The shard no longer wants the directory: its open never creates the shard's Aspen index, and calls waiting for an
+    * open still pending fail at once. An open that has completed is unaffected (its directory stays usable until
+    * `close`)
+    */
+  def abandon(): Unit =
+    abandoned.tryFailure(new IOException(s"The shard was closed before the Aspen directory of $name opened"))
 
   /** Whether the open has completed successfully */
   def isOpen: Boolean = opened.value.exists(_.isSuccess)
@@ -33,7 +46,9 @@ final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future
 
   /** The opened directory, waiting for the open; `IOException` if it failed */
   def directory: Directory =
-    Try(Await.result(opened, Duration.Inf)) match
+    val first = if opened.isCompleted then opened else Future.firstCompletedOf(Seq(opened, abandoned.future))(
+      using ExecutionContext.parasitic)
+    Try(Await.result(first, Duration.Inf)) match
       case Success(d) => d
       case Failure(e: IOException) => throw e
       case Failure(e: InterruptedException) =>

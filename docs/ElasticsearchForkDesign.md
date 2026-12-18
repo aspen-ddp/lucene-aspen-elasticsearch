@@ -354,8 +354,9 @@ With no plugin supplying a validator, restores behave as before. `RestoreService
 `RestoreServiceTests`: `testValidateRestoredIndexMetadataWithoutValidators`, `...Accepting` (the validator sees the
 snapshot's metadata and the restored one with the changed setting), `...Refusing` (the message names the index and the
 reason; a validator's own `SnapshotRestoreException` passes as is). `RestoredIndexMetadataValidatorIT`: a test plugin
-locking a setting refuses a restore changing it, creating no index; refuses a two-index restore with one locked index,
-creating neither; and accepts a restore keeping it. The plugin's `AspenSnapshotSuite` refuses an Aspen index's restore
+locking a setting refuses a restore changing it, creating no index; refuses a two-index restore whose second index
+passes the check, creating neither, then accepts that index alone with the same request; and accepts a restore keeping
+the setting. The plugin's `AspenSnapshotSuite` refuses an Aspen index's restore
 with `index.store.type` changed or removed, and accepts a plain index's store type change.
 
 ## 10. New public API at a glance

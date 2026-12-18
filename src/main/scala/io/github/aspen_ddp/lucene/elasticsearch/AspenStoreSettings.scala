@@ -85,7 +85,8 @@ object AspenStoreSettings:
           additionalSettings.put(ReplicasKey, 0)
 
   /** Throws if a restore would give an Aspen index's snapshot a store type other than `aspen` (through `index_settings`
-    * or `ignore_index_settings`): such an index would be created, then fail every shard. Run by the plugin's
+    * or `ignore_index_settings`), or a plain index's store type `aspen` (an index is made an Aspen index only with
+    * `index.aspen.enabled` at creation): either index would be created, then fail every shard. Run by the plugin's
     * `RestoredIndexMetadataValidator` (a fork hook) before the restore changes anything. `index.aspen.enabled` itself
     * cannot change on a restore (`UnmodifiableOnRestore`)
     *
@@ -97,6 +98,12 @@ object AspenStoreSettings:
       val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings)
       if storeType != AspenPlugin.StoreType then
         throw new IllegalArgumentException(RestoreWithOtherStoreMessage.format(storeType))
+    else if IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings) == AspenPlugin.StoreType then
+      throw new IllegalArgumentException(RestoreIntoAspenMessage)
+
+  /** Why a restore giving a plain index's snapshot store type `aspen` is refused */
+  val RestoreIntoAspenMessage: String = s"$StoreTypeKey [${AspenPlugin.StoreType}] needs ${Enabled.getKey}, which " +
+    "only an index's creation sets: a plain index's snapshot cannot be restored into Aspen"
 
   /** Why a restore changing an Aspen index's store type is refused; `%s` is the restored store type */
   val RestoreWithOtherStoreMessage: String = s"$StoreTypeKey [%s] is not [${AspenPlugin.StoreType}]: an " +

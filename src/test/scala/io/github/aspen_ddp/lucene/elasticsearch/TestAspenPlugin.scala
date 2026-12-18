@@ -276,6 +276,7 @@ object TestAspenSystems:
         in.deleteFile(name)
 
     override def close(): Unit =
+      note("close")
       if !crashed then
         Option(directories.get(key)).foreach(_.remove(this))
         in.close()

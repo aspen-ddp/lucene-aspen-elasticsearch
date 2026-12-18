@@ -9,7 +9,8 @@ import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
 import org.elasticsearch.logging.LogManager
 import io.github.aspen_ddp.lucene.DirectoryOptions
-import org.apache.lucene.store.Directory
+import org.apache.lucene.store.{Directory, FilterDirectory}
+import org.elasticsearch.index.shard.{IndexEventListener, IndexShard, ShardId}
 import org.elasticsearch.cluster.NamedDiff
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
@@ -71,6 +72,14 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
       throw new IllegalArgumentException(AspenPlugin.ResizeMessage)
     AspenStoreSettings.check(settings)
     if AspenStoreSettings.Enabled.get(settings) then
+      // A shard closed while its directory's open is pending (its recovery holding the store open): the open must not
+      // create the shard's Aspen index, and the recovery should end now (`AspenPendingDirectory.abandon`)
+      indexModule.addIndexEventListener(new IndexEventListener:
+        override def beforeIndexShardClosed(shardId: ShardId, shard: IndexShard, settings: Settings): Unit =
+          Option(shard).foreach: s =>
+            FilterDirectory.unwrap(s.store().directory()) match
+              case pending: AspenPendingDirectory => pending.abandon()
+              case _ => ())
       // Settings updates: an open index's are applied to its settings through these validators before they are
       // published, so adding replicas is refused (a closed index's are checked by `check`, on a new temporary index)
       indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING, (_: Integer) => (),

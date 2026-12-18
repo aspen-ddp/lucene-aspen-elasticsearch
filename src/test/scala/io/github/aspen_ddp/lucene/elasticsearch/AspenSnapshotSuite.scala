@@ -119,12 +119,14 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen")
 
-  atest("a restore of a plain index changing its store type still succeeds"):
+  atest("a restore of a plain index changing its store type still succeeds, unless to aspen"):
     withAspenCluster(2): cluster =>
       repository(cluster)
       create(cluster, "plain", Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0)
         .build())
       snapshot(cluster, "snap", "plain")
+      messages(restore(cluster, "snap", Settings.builder().put("index.store.type", "aspen").build(),
+        rename = Some("plain" -> "plain-aspen"), indices = Seq("plain"))) should include("index.aspen.enabled")
       restore(cluster, "snap", Settings.builder().put("index.store.type", "niofs").build(),
         rename = Some("plain" -> "plain-niofs"), indices = Seq("plain"))
       cluster.waitForGreen("plain-niofs")
