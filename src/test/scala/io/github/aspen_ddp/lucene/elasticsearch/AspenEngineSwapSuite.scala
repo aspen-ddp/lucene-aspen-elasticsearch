@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions}
 import org.apache.lucene.index.DirectoryReader
-import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
+import org.apache.lucene.store.{AlreadyClosedException, LockObtainFailedException}
 import org.elasticsearch.action.support.TransportActions
 import org.elasticsearch.common.bytes.BytesArray
 import org.elasticsearch.common.lucene.uid.Versions
@@ -33,40 +33,31 @@ class AspenEngineSwapSuite extends AspenElasticsearchSuite:
   private def open(index: AspenIndex, lockWait: FiniteDuration = Duration.Zero): AspenDirectory =
     AspenDirectory.open(index, opts.copy(lockWait = lockWait))(using executionContext)
 
-  /** The shard's directory: every lock obtained through it is wrapped so that, once `failNextRelease` is set, the next
-    * close throws without releasing the lock (kept in `unreleased`, for the test to release)
+  /** Makes `dir`'s next lock release fail with an `IOException` as a release that never reached Aspen does: through
+    * lucene-aspen's own test hook, so the directory is left exactly as a real failed release leaves it (the lock no
+    * longer held by the directory, its fence still owned by the directory's instance, unreleased in Aspen)
     */
-  private final class FailingRelease(aspen: AspenDirectory) extends FilterDirectory(aspen):
-    val failNextRelease = new AtomicBoolean()
-    @volatile var unreleased: Option[Lock] = None
-
-    override def obtainLock(name: String): Lock =
-      val lock = in.obtainLock(name)
-      new Lock:
-        override def ensureValid(): Unit = lock.ensureValid()
-        override def close(): Unit =
-          if failNextRelease.compareAndSet(true, false) then
-            unreleased = Some(lock)
-            throw new IOException(s"releasing $name failed")
-          lock.close()
+  private def failNextRelease(dir: AspenDirectory): Unit =
+    val armed = new AtomicBoolean(true)
+    dir.beforeLockRelease = () =>
+      if armed.compareAndSet(true, false) then
+        throw new IOException("releasing write.lock failed")
 
   /** Runs `body` with the index, the shard's directory and a bootstrapped shard's fixture over it, then closes them and
     * forgets the store's mark
     */
-  private def onShard[T](body: (AspenIndex, FailingRelease, EngineFixture) => T): Future[T] =
+  private def onShard[T](body: (AspenIndex, AspenDirectory, EngineFixture) => T): Future[T] =
     for
       index <- newIndex()
       res <- blockingly:
         val aspen = open(index)
-        val dir = new FailingRelease(aspen)
         val pool = new TestThreadPool("aspen-engine-swap")
-        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST)
+        val fixture = EngineFixture(aspen, pool, Translog.Durability.REQUEST)
         try
           fixture.bootstrap()
-          body(index, dir, fixture)
+          body(index, aspen, fixture)
         finally
           AspenHandoffs.clear(fixture.shard.store)
-          dir.unreleased.foreach(l => Try(l.close()))
           fixture.close()
           ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
           Try(aspen.close())
@@ -171,14 +162,41 @@ class AspenEngineSwapSuite extends AspenElasticsearchSuite:
         finally target.close()
       finally engine.close()
 
-  atest("confirmReleased succeeds after a clean close and fails when the release fails"):
-    onShard: (_, dir, fixture) =>
+  atest("confirmReleased frees write.lock for another directory, and frees it again after a failed release"):
+    onShard: (index, aspen, fixture) =>
       val engine = swap(fixture, fixture.openEngine())
       try
-        AspenHandoffs.confirmReleased(fixture.shard.store)
-        dir.failNextRelease.set(true)
-        intercept[IOException](AspenHandoffs.confirmReleased(fixture.shard.store))
-        dir.failNextRelease.get shouldBe false
+        val other = open(index)
+        try
+          other.setLockToken(fixture.primaryTerm.get)
+          AspenHandoffs.confirmReleased(fixture.shard.store)
+          // Released: another directory takes it at once, never waiting (lockWait 0)
+          other.obtainLock(AspenDirectory.WriteLock).close()
+          failNextRelease(aspen)
+          intercept[IOException](AspenHandoffs.confirmReleased(fixture.shard.store))
+          // The failed release left the fence owned by the shard's directory: another directory cannot take it
+          intercept[LockObtainFailedException](other.obtainLock(AspenDirectory.WriteLock))
+          // The shard's directory takes its own unreleased fence again at once, and this time releases it
+          AspenHandoffs.confirmReleased(fixture.shard.store)
+          noException should be thrownBy other.obtainLock(AspenDirectory.WriteLock).close()
+        finally other.close()
+      finally engine.close()
+
+  atest("a marked primary still takes writes until its engine is reset"):
+    onShard: (_, _, fixture) =>
+      val primary = fixture.openEngine()
+      fixture.index(primary, "doc-0")
+      // Marked, not yet reset: the mark only chooses the next engine the factory makes
+      AspenHandoffs.mark(fixture.shard.store)
+      fixture.index(primary, "doc-1")
+      primary.delete(new Engine.Delete("doc-0", Uid.encodeId("doc-0"), fixture.primaryTerm.get))
+      fixture.failures shouldBe empty
+      primary.refresh("test")
+      count(primary) shouldBe 1
+      val engine = swap(fixture, primary)
+      try
+        engine shouldBe a[AspenSearchEngine]
+        count(engine) shouldBe 1
       finally engine.close()
 
   atest("a marked store's search engine rejects writes as shard-not-available"):
