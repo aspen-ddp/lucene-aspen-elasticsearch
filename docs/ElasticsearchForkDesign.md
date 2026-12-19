@@ -574,8 +574,9 @@ there is no transport version.
 ### Tests
 
 `SharedStorePrimaryRelocationIT`: `testSharedStorePrimaryRelocationReachesAction` (a test plugin's store type declares
-a shared store and its handler for the action counts the call and fails the recovery; the move reaches the handler,
-the primary stays on its node and nothing is copied) and `testDefaultStoreRelocatesByPeerRecovery` (the same index on
+a shared store and its handler for the action counts the call, records the target's recovery state and fails the
+recovery; the move reaches the handler as a peer recovery that has copied no file, the primary stays on its node, and
+no peer recovery of the index copies a file) and `testDefaultStoreRelocatesByPeerRecovery` (the same index on
 `fs` relocates by peer recovery, copying files, and never reaches the handler).
 
 ## 15. New public API at a glance

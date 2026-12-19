@@ -7,7 +7,7 @@
 #   - creates a one-shard index with one search replica: a search pinned to each node (preference=_only_nodes) finds
 #     every document after a refresh, and no local index or translog folder exists;
 #   - moves that index's primary to the other node (a reroute move): green, every document on both nodes, writable,
-#     and the move's _recovery reports 0 recovered bytes (the hand-off copies nothing);
+#     and the move, the index's only recovery then, is a peer recovery that copied 0 files and 0 bytes;
 #   - snapshots the first index into a file system repository and restores it under a new name: green, store type
 #     aspen, every document, writable; a restore changing its store type is refused, creating nothing;
 #   - stops the data node and starts it again: the index green with every document, writable;
@@ -243,7 +243,7 @@ curl -s --max-time 60 -XPOST "$h/_cluster/reroute" "${json[@]}" \
 moved=0
 for _ in $(seq 1 90); do
   curl -s "$h/_cat/shards/aspen-replicas?h=prirep,state,node" > "$scratch/moved-shards.out"
-  if [ "$(cat "$scratch/moved-shards.out" | tr -s ' ')" = "p STARTED $to_node" ]; then moved=1; break; fi
+  if [ "$(tr -s ' ' < "$scratch/moved-shards.out")" = "p STARTED $to_node" ]; then moved=1; break; fi
   sleep 1
 done
 [ "$moved" -eq 1 ] || { cat "$scratch/moved-shards.out"; fail "the primary did not move from $from_node to $to_node"; }
@@ -251,6 +251,15 @@ green aspen-replicas || fail "the index did not go green after the primary's mov
 curl -s --max-time 60 -XPUT "$h/aspen-replicas/_doc/after-move?refresh=true" "${json[@]}" \
   -d '{"msg":"after the move"}' \
   | grep -q '"result":"created"' || fail "indexing after the primary's move"
+# The primary is the index's only copy now, so the index's one recovery is the move: a peer recovery to the target,
+# done, that recovered no file and no byte. Missing or empty output fails, as any other line does
+curl -s --max-time 30 \
+  "$h/_cat/recovery/aspen-replicas?h=type,stage,target_node,files_recovered,bytes_recovered&bytes=b" \
+  > "$scratch/recovery.out" || fail "reading the primary's recovery"
+if [ "$(tr -s ' ' < "$scratch/recovery.out" | sed 's/ *$//')" != "peer done $to_node 0 0" ]; then
+  cat "$scratch/recovery.out"
+  fail "the primary's move is not the one recovery, a peer recovery to $to_node that copied nothing"
+fi
 # The replica comes back on the node the primary left, and reopens the index in place
 curl -s --max-time 60 -XPUT "$h/aspen-replicas/_settings" "${json[@]}" -d '{"index.number_of_replicas":1}' \
   | grep -q '"acknowledged":true' || fail "restoring the replica after the primary move"
@@ -265,16 +274,9 @@ for n in check-node check-node-2; do
   done
   [ "$rfound" = "11" ] || fail "after the move a search on $n found '$rfound' documents, not 11"
 done
-curl -s --max-time 30 "$h/aspen-replicas/_recovery?filter_path=**.index.size.recovered_in_bytes,**.type,**.primary" \
-  > "$scratch/recovery.out"
-grep -q '"type":"PEER"' "$scratch/recovery.out" \
-  || { cat "$scratch/recovery.out"; fail "no peer recovery (the move) reported for the replica index"; }
-if grep -o '"recovered_in_bytes":[0-9]*' "$scratch/recovery.out" | grep -qv '"recovered_in_bytes":0$'; then
-  cat "$scratch/recovery.out"; fail "a recovery of the replica index recovered bytes"
-fi
 no_local_folders "$rep_uuid" || fail "a local index or translog folder exists after the primary's move"
 echo "The primary of index $rep_uuid moved from $from_node to $to_node: green, both nodes find all 11 documents," \
-  "writable, 0 bytes recovered"
+  "writable, 0 files and 0 bytes recovered"
 curl -s --max-time 60 -XDELETE "$h/aspen-replicas" | grep -q '"acknowledged":true' || fail "deleting the replica index"
 
 # A snapshot reads the primaries' commits from Aspen through Elasticsearch's own snapshot code
