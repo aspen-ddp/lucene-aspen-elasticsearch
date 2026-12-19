@@ -129,11 +129,13 @@ object AspenClusterOps:
       while running && (!stopOnFailure || failures.isEmpty) do
         val id = s"w$i"
         sent.incrementAndGet()
+        current.set(i)
         try
           cluster.client(node).prepareIndex(index).setId(id).setSource("n", i)
             .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE).get(TestCluster.timeValue(TestCluster.Timeout))
           acked.add(id)
         catch case e: Exception => failures.add(e)
+        finally current.set(-1)
         i += 1
         // Paced, so that it does not starve the rest of the test run's parallel suites of CPU
         Thread.sleep(10)): Runnable, s"indexer-$index")
@@ -144,9 +146,21 @@ object AspenClusterOps:
       val target = acked.size + n
       eventually(TestCluster.Timeout)(acked.size >= target || (stopOnFailure && !failures.isEmpty)) shouldBe true
 
-    /** Waits until a write is in flight: sent, not yet answered (whatever holds it) */
+    /** The number of the write being sent and not yet answered, -1 between writes */
+    private val current = AtomicLong(-1)
+
+    /** Waits until one write stays unanswered for 100 ms from now on: in flight all that time, whatever holds it.
+      * `current` is set just before the send and cleared just after the answer, so a write seen once may already be
+      * answered; seen again 100 ms later, the same write was unanswered throughout
+      */
     def awaitInFlight(): Unit =
-      eventually(TestCluster.Timeout)(sent.get > acked.size + failures.size) shouldBe true
+      def stillUnanswered(): Boolean =
+        val seen = current.get
+        seen >= 0 && {
+          Thread.sleep(100)
+          current.get == seen
+        }
+      eventually(TestCluster.Timeout)(stillUnanswered()) shouldBe true
 
     def stop(): Unit =
       running = false

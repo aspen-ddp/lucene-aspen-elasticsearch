@@ -314,11 +314,13 @@ object TestAspenSystems:
           if !crashed then
             val failing = Option(failedReleases.get(key))
             if name == AspenDirectory.WriteLock && failing.exists(_.getAndDecrement() > 0) then
-              // One release only: lucene-aspen runs the hook before each release of this directory's locks
+              // This release only: disarmed in `finally`, even if the close throws before lucene-aspen runs the hook
               aspen.beforeLockRelease = () =>
-                aspen.beforeLockRelease = () => ()
                 throw new IOException(s"simulated failure releasing $name of ${aspen.index.name}")
-            lock.close()
+              try lock.close()
+              finally aspen.beforeLockRelease = () => ()
+            else
+              lock.close()
             tracked.foreach(_.released = true)
 
         override def ensureValid(): Unit = lock.ensureValid()

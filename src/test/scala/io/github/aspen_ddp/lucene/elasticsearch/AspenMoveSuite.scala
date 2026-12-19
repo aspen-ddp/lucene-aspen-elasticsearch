@@ -11,6 +11,7 @@ import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.Tuple
 import org.elasticsearch.index.engine.Engine
 import org.elasticsearch.index.query.QueryBuilders
+import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, TimeUnit}
@@ -187,18 +188,24 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       val second = cluster.running.find(_ != first).get
       val before = term(cluster, "twice")
       indexDocs(cluster, "twice", 0 until 10)
-      move(cluster, "twice", 0, first, second)
-      waitForSettled(cluster, "twice")
+      // Each move's source is marked, then closed as the move ends: once its node holds no copy of the index, its
+      // store's mark must be gone. The test keeps the store, so the weak set cannot lose a leaked mark to a GC
+      def moveAndCheck(from: Int, to: Int): Unit =
+        val store = shardOn(cluster, from, "twice").store()
+        move(cluster, "twice", 0, from, to)
+        waitForSettled(cluster, "twice")
+        val index = cluster.state().metadata.getProject(ProjectId.DEFAULT).index("twice").getIndex
+        withClue(s"${cluster.nodeName(from)} still holds the index: "):
+          eventually(30.seconds)(!cluster.node(from).injector().getInstance(classOf[IndicesService]).hasIndex(index))
+            .shouldBe(true)
+        withClue(s"the mark of the store ${cluster.nodeName(from)} closed: "):
+          AspenHandoffs.isMarked(store) shouldBe false
+      moveAndCheck(first, second)
       indexDocs(cluster, "twice", 10 until 20)
-      move(cluster, "twice", 0, second, first)
-      waitForSettled(cluster, "twice")
+      moveAndCheck(second, first)
       cluster.nodeOf("twice", 0) shouldBe first
       val shard = shardOn(cluster, first, "twice")
       AspenHandoffs.isMarked(shard.store()) shouldBe false
-      // Each move's source was marked, then closed: no mark is left on any store of the shard (the one copy left, the
-      // primary on `first`, is a new copy, unmarked)
-      withClue("marks left: "):
-        eventually(10.seconds)(!AspenHandoffs.markedShards.contains(shard.shardId)) shouldBe true
       shard.withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
       indexDocs(cluster, "twice", 20 until 30)
       count(cluster, "twice") shouldBe 30

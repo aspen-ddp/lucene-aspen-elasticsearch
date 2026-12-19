@@ -3,6 +3,8 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
 import io.github.aspen_ddp.lucene.elasticsearch.RelocationHooks.{FailOnce, Gate, Point}
+import org.elasticsearch.ExceptionsHelper
+import org.elasticsearch.action.NoShardAvailableActionException
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.bulk.BulkRequest
 import org.elasticsearch.action.index.IndexRequest
@@ -45,7 +47,8 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
     AspenDirectoryFactory.indexName(cluster.indexUUID(index), 0)
 
   /** Asserts node `target` took `write.lock` of `index` at the hand-off's term `term`, the term the source released it
-    * at, and never waited for it (each obtain under a second, far below the 4 s `lockWait`): the source had released it
+    * at, and never waited for it (each obtain under 2.5 s, loose for the test run's load yet clearly below the 4 s
+    * `lockWait` a held lock would cost): the source had released it
     */
   private def targetTookLockAtOnce(cluster: TestCluster, index: String, target: Int, term: Long)
       : org.scalatest.Assertion =
@@ -53,7 +56,7 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
     val taken = locks.filter(l => l.nodeName == cluster.nodeName(target) && l.token == term)
     withClue(s"$locks: "):
       taken should not be empty
-      all(taken.map(_.waited)) should be < 1.second
+      all(taken.map(_.waited)) should be < 2500.millis
 
   /** Asserts, once the old copies have closed, that exactly one `write.lock` of `index` is held: the primary's, on its
     * node, at a token above `term`
@@ -396,6 +399,28 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       n(client.prepareGet("window", "0").setRealtime(true)
         .setPreference(s"_only_nodes:${cluster.nodeId(replica)}").get(timeout)) shouldBe (100: Any)
       n(client.prepareGet("window", "w").setRealtime(true).get(timeout)) shouldBe (-1: Any)
+
+  atest("between the hand-off and the target's start, a realtime get pinned to the source fails NoShardAvailable"):
+    withHooks(2): (cluster, hooks) =>
+      val (source, target) = setUp(cluster, "pinned", 5)
+      val gate = Gate()
+      hooks.on(Point.AfterStartReply, cluster, "pinned")(gate.hold())
+      move(cluster, "pinned", 0, source, target)
+      gate.awaitReached()
+      val outcome =
+        try
+          // The window: the source has handed off, and the cluster state still routes to it as the started primary
+          shardsOf(cluster, "pinned").find(_.primary).get.currentNodeId shouldBe cluster.nodeId(source)
+          Try(cluster.client(cluster.master).prepareGet("pinned", "0").setRealtime(true)
+            .setPreference(s"_only_nodes:${cluster.nodeId(source)}").get(timeout))
+        finally gate.release()
+      withClue(s"$outcome: "):
+        outcome.failed.toOption.map(ExceptionsHelper.unwrapCause) match
+          case Some(e) => e shouldBe a[NoShardAvailableActionException]
+          case None => fail("the get answered")
+      waitForSettled(cluster, "pinned")
+      cluster.client(cluster.master).prepareGet("pinned", "0").setRealtime(true)
+        .setPreference(s"_only_nodes:${cluster.nodeId(target)}").get(timeout).isExists shouldBe true
 
   private def aspenIndexExists(name: String): Boolean =
     Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds)) match
