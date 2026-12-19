@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions, WriterFenced}
+import org.apache.lucene.index.{IndexWriter, IndexWriterConfig}
 import org.apache.lucene.store.AlreadyClosedException
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
@@ -166,4 +167,39 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
           intercept[AlreadyClosedException](engine.acquireSearcher("closed"))
           succeed
         finally Try(b.close())
+      finally Try(engine.close())
+
+  atest("an old primary that only refreshes after a takeover fails its engine for the fence"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine()
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        // doc-1's segment is written but, its publish failing, not published: the publish is retried at each refresh
+        fixture.index(engine, "doc-1")
+        @volatile var failed = false
+        engine.asInstanceOf[AspenPrimaryEngine].beforePublish = () =>
+          if !failed then
+            failed = true
+            throw new IOException("Aspen unreachable")
+        engine.refresh("failing")
+        engine.refreshNeeded() shouldBe true
+        // A new primary at a higher term takes write.lock; its writer deletes the files no commit references
+        val b = open(index)
+        b.setLockToken(2L)
+        val successor = new IndexWriter(b, new IndexWriterConfig())
+        try
+          successor.commit()
+          // No write reaches the old primary any more: only its refreshes run
+          val e = intercept[Exception](engine.refresh("after-takeover"))
+          assert(causes(e).exists(_.isInstanceOf[WriterFenced]), s"not fenced: $e")
+          assert(fixture.failures.toArray.exists:
+            case (_, f: Exception) => causes(f).exists(_.isInstanceOf[WriterFenced])
+            case _ => false
+          , s"the engine was not failed for the fence: ${fixture.failures}")
+          intercept[AlreadyClosedException](engine.acquireSearcher("closed"))
+          succeed
+        finally
+          Try(successor.close())
+          Try(b.close())
       finally Try(engine.close())

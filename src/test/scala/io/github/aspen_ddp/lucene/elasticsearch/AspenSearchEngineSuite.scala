@@ -6,6 +6,13 @@ import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.action.ActionListener
 import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest
+import org.apache.logging.log4j.LogManager
+import org.apache.lucene.index.CorruptIndexException
+import org.elasticsearch.common.metrics.MeanMetric
+import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.common.util.concurrent.ThreadContext
+import org.elasticsearch.index.shard.RefreshListeners
+import org.elasticsearch.index.store.Store
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
@@ -193,9 +200,13 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         val search = p.replica.newSearchEngine()
         try
           listen(search, 1L).get(30, TimeUnit.SECONDS)
+          val begun = new AtomicInteger()
+          search.asInstanceOf[AspenSearchEngine].beforeAspenRefresh = () => begun.incrementAndGet(): Unit
           val higher = listen(search, 2L)
           search.refresh("test")
-          Thread.sleep(200)
+          // Both refreshes, the listener's own and this one, have begun; a refresh after them waits for both to end
+          waitUntil(30.seconds)(begun.get >= 2)
+          search.refresh("after")
           higher.isDone shouldBe false
           // The primary's term rises (as a new primary's would); its next point carries it
           p.primary.primaryTerm.set(2L)
@@ -216,9 +227,8 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           val begun = new AtomicInteger()
           search.asInstanceOf[AspenSearchEngine].beforeAspenRefresh = () => begun.incrementAndGet(): Unit
           val higher = listen(search, 2L)
-          // The listener's own refresh succeeds but shows term 1
-          waitUntil(30.seconds)(begun.get >= 1)
-          Thread.sleep(100)
+          // The listener's own refresh succeeds but shows term 1; its retry begins once it has ended
+          waitUntil(30.seconds)(begun.get >= 2)
           higher.isDone shouldBe false
           // The new primary publishes at term 2; nothing refreshes the replica but its waiting listener's retries
           p.primary.primaryTerm.set(2L)
@@ -245,20 +255,138 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           waitUntil(30.seconds)(gate.hasQueuedThreads)
           val n = 16
           val listeners = (0 until n).map(_ => listen(search, 1L))
+          // None completes while the refresh is held: given 200 ms to (wrongly) do so
           Thread.sleep(200)
           listeners.exists(_.isDone) shouldBe false
           gating = false
           gate.release()
           Await.result(held, 30.seconds)
           listeners.foreach(_.get(30, TimeUnit.SECONDS))
-          Thread.sleep(200)
-          // The held refresh, then the one listener-driven refresh that covers all n
+          // The held refresh, then the one listener-driven refresh that covers all n, and no retry after: the held
+          // refresh left only listeners added after it began, which the listeners' own refresh covers. Waits out the
+          // retry delay with a margin of 500 ms
+          Thread.sleep(AspenSearchEngine.RetryDelay.millis + 500)
           begun.get shouldBe 2
         finally
           gating = false
           gate.release(100)
           search.close()
       finally primary.close()
+
+  atest("a scheduled retry finds no listener waiting and refreshes nothing more"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        try
+          val begun = new AtomicInteger()
+          search.asInstanceOf[AspenSearchEngine].beforeAspenRefresh = () =>
+            if begun.incrementAndGet() == 1 then throw new IOException("Aspen unreachable")
+          val waiting = listen(search, 1L)
+          // The listener's own refresh fails, which schedules a retry; an explicit refresh completes it first
+          waitUntil(30.seconds)(begun.get >= 1)
+          search.refresh("explicit")
+          waiting.get(30, TimeUnit.SECONDS)
+          val refreshes = begun.get
+          // Waits out the retry delay with a margin of 500 ms
+          Thread.sleep(AspenSearchEngine.RetryDelay.millis + 500)
+          begun.get shouldBe refreshes
+        finally search.close()
+      finally primary.close()
+
+  atest("a refresh that keeps its reader behind a newer point completes no term listener, and is retried"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          val begun = new AtomicInteger()
+          engine.beforeAspenRefresh = () => begun.incrementAndGet(): Unit
+          val real = engine.keptBehind
+          // As a second gone file, or mirror mode's checkpoint not yet local, would: Aspen has a newer point, unshown
+          engine.keptBehind = () => true
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          val waiting = listen(search, 1L)
+          // The listener's own refresh, then a retry: nothing else refreshes the replica
+          waitUntil(30.seconds)(begun.get >= 2)
+          waiting.isDone shouldBe false
+          count(search) shouldBe 1
+          engine.keptBehind = real
+          waiting.get(30, TimeUnit.SECONDS)
+          count(search) shouldBe 2
+        finally search.close()
+      finally primary.close()
+
+  atest("a refresh that fails or keeps its reader behind completes no wait_for location listener"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        // Elasticsearch's own, as `IndexShard` wires them to its engine
+        val listeners = new RefreshListeners(() => 1000, () => (),
+          LogManager.getLogger(classOf[AspenSearchEngineSuite]), new ThreadContext(Settings.EMPTY), new MeanMetric())
+        val search = p.replica.newSearchEngine(refreshListeners = Seq(listeners))
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          listeners.setCurrentRefreshLocationSupplier(() => search.getTranslogLastWriteLocation)
+          listeners.setCurrentProcessedCheckpointSupplier(() => search.getProcessedLocalCheckpoint)
+          listeners.setMaxIssuedSeqNoSupplier(() => search.getMaxSeqNo)
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          // A search-idle replica's next search waits so, for a refresh begun after it
+          val fired = new CompletableFuture[java.lang.Boolean]()
+          listeners.addOrNotify(search.getTranslogLastWriteLocation, b => fired.complete(b): Unit) shouldBe false
+          engine.beforeAspenRefresh = () => throw new IOException("Aspen unreachable")
+          maybeRefresh(search)
+          fired.isDone shouldBe false
+          engine.beforeAspenRefresh = () => ()
+          val real = engine.keptBehind
+          engine.keptBehind = () => true
+          maybeRefresh(search)
+          fired.isDone shouldBe false
+          count(search) shouldBe 1
+          engine.keptBehind = real
+          maybeRefresh(search)
+          fired.get(30, TimeUnit.SECONDS) shouldBe false
+          count(search) shouldBe 2
+        finally search.close()
+      finally primary.close()
+
+  atest("a corruption failing a replica's engine is reported as itself, not as the refused corruption marker"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val primaryDir = open(index)
+        val replicaAspen = open(index)
+        val pool = new TestThreadPool("aspen-search-engine")
+        val primary = EngineFixture(primaryDir, pool, Translog.Durability.REQUEST)
+        val replica = EngineFixture(new AspenShardDirectory(replicaAspen, replica = true), pool,
+          Translog.Durability.REQUEST)
+        try
+          primary.bootstrap()
+          val engine = primary.openEngine()
+          try
+            indexAndRefresh(primary, engine, docs(0, 1))
+            val search = replica.newSearchEngine()
+            try
+              val corruption = new CorruptIndexException("checksum failed", "_0.cfs")
+              LogCapture(classOf[Store]): messages =>
+                search.failEngine("test", corruption)
+                messages().filter(_.contains("corrupted")) shouldBe empty
+              replica.failures.asScala.map(_._2).toSeq shouldBe Seq(corruption)
+              replica.shard.store.isMarkedCorrupted shouldBe false
+              replicaAspen.listAll().filter(_.startsWith(Store.CORRUPTED_MARKER_NAME_PREFIX)) shouldBe empty
+            finally search.close()
+          finally engine.close()
+        finally
+          primary.close()
+          replica.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(replicaAspen.close())
+          Try(primaryDir.close())
+    yield res
 
   atest("a shown point whose state cannot be read still runs the refresh's later listeners"):
     onPair: p =>

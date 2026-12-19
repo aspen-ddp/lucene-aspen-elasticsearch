@@ -20,6 +20,7 @@ import org.elasticsearch.threadpool.ThreadPool
 
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.function.{Consumer, Function}
 import scala.compiletime.uninitialized
@@ -38,18 +39,23 @@ import scala.util.control.NonFatal
   * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight), and `refreshNeeded` is always true,
   * so the scheduled refresh polls Aspen. Sequence-number state comes from the shown point's user data
   * (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint, the data being durable in Aspen.
-  * A failing refresh is logged at warn and keeps what was shown: Aspen being unreachable never fails the engine.
+  * A failing refresh is logged at warn and keeps what was shown: Aspen being unreachable never fails the engine. A
+  * refresh polls Aspen before it tells the reader manager's listeners anything, and tells them only if it reached the
+  * newest point: one that fails, or keeps its reader behind a newer point it cannot show yet, completes no waiter
+  * (Elasticsearch's location listeners included), and is retried while term-and-generation listeners wait.
   *
   * `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first refresh
-  * that begins after the listener was added, succeeds, and shows a point whose primary term is at least the one asked
+  * that begins after the listener was added, reaches the newest point, and shows a point whose primary term is at least
+  * the one asked
   * (a point with no term counts as `UNKNOWN_PRIMARY_TERM`). The generation asked is not compared: every request that
   * waits on a replica is sent after the primary's refresh or flush returned, which published first, so any refresh
   * begun afterwards shows that point or a newer one (see "Search engine" in
   * docs/superpowers/specs/2026-12-18-search-replicas-design.md). Adding a listener queues a blocking refresh on the
   * refresh pool unless one is queued and not yet begun, which covers it: at most one per shard waits there. While
-  * listeners wait, a failed refresh, or a successful one that does not show the term they wait for, is retried after
-  * `RetryDelay`, so a search-idle shard that is not polled still completes them once Aspen answers and the term is
-  * published. Listeners still waiting when the engine closes fail with `AlreadyClosedException`.
+  * listeners added before it wait, a refresh that failed, kept its reader behind, or does not show the term they wait
+  * for, is retried after `RetryDelay` (unless every listener has completed by then), so a search-idle shard that is not
+  * polled still completes them once Aspen answers and the term is published. Listeners still waiting when the engine
+  * closes fail with `AlreadyClosedException`.
   *
   * A shown point whose state cannot be read (malformed user data) keeps the previous state, logged at warn; the
   * refresh's other listeners still run.
@@ -67,6 +73,11 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     * would
     */
   @volatile private[elasticsearch] var beforeShownRead: () => Unit = () => ()
+
+  /** Tests: whether the last Aspen refresh kept its reader behind a newer point it could not show yet; tests replace
+    * it to make a refresh do so
+    */
+  @volatile private[elasticsearch] var keptBehind: () => Boolean = () => aspenManager.lastRefreshKeptBehind
 
   /** What the shown point holds */
   @volatile private var shown: Shown = uninitialized
@@ -104,12 +115,17 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     */
   private val listenersRefreshQueued = new AtomicBoolean()
 
-  // The refresh in progress: written under the reader manager's refresh lock only
-  private var ticket = 0L
-  private var succeeded = false
+  /** Runs refreshes one at a time: each polls Aspen, then shows what it found */
+  private val refreshLock = new ReentrantLock()
+
+  /** The thread showing a refresh's reader, while it does, and the location that refresh covers: the refresh
+    * listeners, which take `getTranslogLastWriteLocation` as the refresh begins, are given that location
+    */
+  @volatile private var showingThread: Thread = null
+  @volatile private var showingLocation = 0L
 
   store.incRef()
-  private var aspenManager: AspenNrtReaderManager = null
+  @volatile private var aspenManager: AspenNrtReaderManager = null
   try
     lastCommitted = store.readLastCommittedSegmentsInfo()
     aspenManager = new AspenNrtReaderManager(AspenTranslogProvider.aspenDirectoryOf(store))
@@ -117,23 +133,13 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     shown = withReader(Shown.of)
     // First, so the listeners after it see the state of the point they are told of
     readerManager.addListener(new ReferenceManager.RefreshListener:
-      override def beforeRefresh(): Unit =
-        listenersLock.synchronized:
-          listenersRefreshQueued.set(false)
-          begun += 1
-          ticket = begun
-        succeeded = false
+      override def beforeRefresh(): Unit = ()
       override def afterRefresh(didRefresh: Boolean): Unit = if didRefresh then shownChanged()
     )
     completionStatsCache = new CompletionStatsCache(() => acquireSearcher("completion_stats"))
     readerManager.addListener(completionStatsCache)
     config.getExternalRefreshListener.forEach(l => readerManager.addListener(l))
     config.getInternalRefreshListener.forEach(l => readerManager.addListener(l))
-    // Last, so a completed listener's caller finds every other listener told of the point
-    readerManager.addListener(new ReferenceManager.RefreshListener:
-      override def beforeRefresh(): Unit = ()
-      override def afterRefresh(didRefresh: Boolean): Unit = if succeeded then completeListeners(ticket)
-    )
   catch
     case NonFatal(e) =>
       IOUtils.closeWhileHandlingException(Option(readerManager).getOrElse(aspenManager))
@@ -170,9 +176,10 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       case NonFatal(e) =>
         if !isClosed.get then logger.warn(s"Reading the newest commit of $shardId failed; keeping the previous", e)
 
-  /** Completes the listeners waiting since before refresh `ticket`, which succeeded, if the shown term suffices. If
-    * listeners still wait (for a term not yet shown), a retry is scheduled: nothing else may refresh a search-idle
-    * shard
+  /** Completes the listeners waiting since before refresh `ticket`, which reached the newest point, if the shown term
+    * suffices. If listeners from before it still wait (for a term not yet shown), a retry is scheduled: nothing else
+    * may refresh a search-idle shard. Those added since it began need none: each found a refresh queued after it began,
+    * or queued one
     */
   private def completeListeners(ticket: Long): Unit =
     val s = shown
@@ -180,7 +187,7 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     val (ready, more) = listenersLock.synchronized:
       val (done, rest) = waiting.partition(w => w.after < ticket && term >= w.minPrimaryTerm)
       waiting = rest
-      (done, rest.nonEmpty)
+      (done, rest.exists(_.after < ticket))
     if more then retryLater()
     ready.reverse.foreach: w =>
       try w.listener.onResponse(java.lang.Long.valueOf(s.generation))
@@ -188,20 +195,50 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   private def hasWaiting: Boolean = listenersLock.synchronized(waiting.nonEmpty)
 
-  /** Runs a refresh of the reader manager while the engine is open (a close waits for it). A failure is logged and
-    * keeps the shown reader, unless the engine is closed; while listeners wait, a retry is scheduled
+  /** Runs a refresh while the engine is open (a close waits for it): blocking, or skipped if one is in flight. See
+    * `poll`
     */
   private def refreshing(source: String, blocking: Boolean): Unit =
     val ref = acquireEnsureOpenRef()
     try
-      if blocking then readerManager.maybeRefreshBlocking()
-      else readerManager.maybeRefresh(): Unit
+      if blocking then refreshLock.lock()
+      if blocking || refreshLock.tryLock() then
+        try poll(source)
+        finally refreshLock.unlock()
+    finally ref.close()
+
+  /** One refresh, under `refreshLock`. It polls Aspen first, then shows what it found through the reader manager, whose
+    * listeners (Elasticsearch's refresh listeners among them) are told only of a refresh that reached the newest point:
+    * one that fails, or keeps its reader behind a newer point it cannot show yet (a second gone file; later, mirror
+    * mode's point not yet local), tells them nothing, so it completes no waiter, and while listeners wait a retry is
+    * scheduled. A refresh that reached the newest point covers every location handed out before it polled
+    * (`getTranslogLastWriteLocation`), and completes the term-and-generation listeners added before it began. A
+    * failure is logged and keeps the shown reader, unless the engine is closed
+    */
+  private def poll(source: String): Unit =
+    // Every location handed out before is below it, every later one above
+    val location = lastWriteLocations.incrementAndGet()
+    val ticket = listenersLock.synchronized:
+      listenersRefreshQueued.set(false)
+      begun += 1
+      begun
+    try
+      beforeAspenRefresh()
+      aspenManager.maybeRefreshBlocking()
+      if keptBehind() then
+        logger.debug(s"Refreshing $shardId ($source) kept the shown reader behind a newer point; retrying")
+        retryLater()
+      else
+        showingLocation = location
+        showingThread = Thread.currentThread()
+        try readerManager.maybeRefreshBlocking()
+        finally showingThread = null
+        completeListeners(ticket)
     catch
       case e: AlreadyClosedException if isClosed.get => throw e
       case NonFatal(e) =>
         logger.warn(s"Refreshing $shardId ($source) failed; the shown reader stays", e)
         retryLater()
-    finally ref.close()
 
   /** A blocking refresh for waiting listeners, on the refresh pool, unless one is queued and has not yet begun: that
     * one begins after every listener added so far, so it covers them. At most one is queued per shard, so listeners
@@ -227,7 +264,8 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       try
         config.getThreadPool.schedule(() =>
           retryScheduled.set(false)
-          refreshForListeners(), RetryDelay, config.getThreadPool.generic())
+          // Listeners may all have completed since, from another refresh
+          if hasWaiting then refreshForListeners(), RetryDelay, config.getThreadPool.generic())
         : Unit
       catch
         case NonFatal(e) =>
@@ -326,12 +364,17 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   /** Hands out a new location, above every one before, at each call: a replica learns of no writes, so "the last write"
     * is whatever was written before now. A refresh's listeners (Elasticsearch's `RefreshListeners`, and the shard's
-    * pending-refresh tracking) take it as the refresh begins, so a location is covered only by a refresh begun after it
-    * was handed out. That is what a search-idle shard waits for on its next search: with one fixed location, the last
-    * refresh before the shard went idle would already cover it, and the search would run before the replica polled
+    * pending-refresh tracking) take it as the reader manager's refresh begins, on the refreshing thread, which is given
+    * the location taken as that refresh polled Aspen instead (see `poll`): a location is covered only by a refresh that
+    * polled after it was handed out, and reached the newest point. That is what a search-idle shard waits for on its
+    * next search: with one fixed location, the last refresh before the shard went idle would already cover it, and the
+    * search would run before the replica polled
     */
   override def getTranslogLastWriteLocation: Translog.Location =
-    new Translog.Location(0, lastWriteLocations.incrementAndGet(), 0)
+    if Thread.currentThread() eq showingThread then
+      new Translog.Location(0, showingLocation, 0)
+    else
+      new Translog.Location(0, lastWriteLocations.incrementAndGet(), 0)
 
   override def getMaxSeqNo: Long = shown.maxSeqNo
 
@@ -455,9 +498,9 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     completionStatsCache.get(fieldNamePatterns*)
 
   /** The readers Elasticsearch searches: each reader of `inner`, its soft deletes applied, wrapped in an
-    * `ElasticsearchDirectoryReader`, as `ReadOnlyEngine` wraps its reader. A refresh refreshes `inner` and wraps its
-    * reader if it changed, warming it before it is shown. Each wrapper owns one reference to the reader of `inner` it
-    * wraps, released when it closes. Closing closes `inner`
+    * `ElasticsearchDirectoryReader`, as `ReadOnlyEngine` wraps its reader. A refresh shows `inner`'s reader (which
+    * `poll` has refreshed) if it changed, wrapped and warmed first. Each wrapper owns one reference to the reader of
+    * `inner` it wraps, released when it closes. Closing closes `inner`
     */
   private final class SearchReaderManager(inner: AspenNrtReaderManager)
       extends ReferenceManager[ElasticsearchDirectoryReader]:
@@ -477,17 +520,13 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       reader.getDelegate.asInstanceOf[FilterDirectoryReader].getDelegate
 
     override protected def refreshIfNeeded(old: ElasticsearchDirectoryReader): ElasticsearchDirectoryReader =
-      beforeAspenRefresh()
-      inner.maybeRefreshBlocking()
       val next = inner.acquire()
       if next.eq(unwrap(old)) then
         inner.release(next)
-        succeeded = true
         null
       else
         val wrapped = wrap(next)
         warm(wrapped)
-        succeeded = true
         wrapped
 
     override protected def decRef(reference: ElasticsearchDirectoryReader): Unit = reference.decRef()

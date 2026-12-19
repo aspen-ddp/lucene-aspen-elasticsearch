@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenDirectory
 import org.apache.lucene.store.{Directory, IOContext, IndexOutput, Lock, NoLockFactory}
-import org.elasticsearch.index.store.ByteSizeDirectory
+import org.elasticsearch.index.store.{ByteSizeDirectory, ImmutableDirectoryException, Store}
 
 import java.io.IOException
 import java.nio.file.NoSuchFileException
@@ -22,7 +22,9 @@ import java.nio.file.NoSuchFileException
   * `createTempOutput`, `rename`, `deleteFile`) with an `IOException` naming the search replica: lucene-aspen fences
   * writes only through a held `write.lock`, so without the refusal an `IndexWriter` (or a store operation such as
   * `bootstrapNewHistory`, `trimUnsafeCommits` or `markStoreCorrupted`) on a replica could change the primary's live
-  * index. Before, Aspen refused such a writer at `write.lock`; now the directory does at its first write
+  * index. Before, Aspen refused such a writer at `write.lock`; now the directory does at its first write. A corruption
+  * marker is refused with Elasticsearch's `ImmutableDirectoryException`, so the corruption a replica found is what
+  * gets reported (see `createOutput`)
   *
   * @param aspen   the shard's `AspenDirectory`, possibly wrapped (tests wrap it), or the `AspenPendingDirectory`
   *                opening it
@@ -41,7 +43,15 @@ final class AspenShardDirectory(aspen: Directory, replica: Boolean = false) exte
     if replica then
       throw new IOException(s"$what refused: a search replica's directory never writes to its primary's Aspen index")
 
+  /** On a replica, refused; a corruption marker (`Store.markStoreCorrupted`'s) with Elasticsearch's
+    * `ImmutableDirectoryException`, which `markStoreCorrupted` expects of a directory that cannot write: it logs it at
+    * debug, the corruption suppressed in it, rather than at warn as a failure to mark the store, which would report the
+    * refusal in place of the corruption. The engine's failure still reports the corruption itself
+    */
   override def createOutput(name: String, context: IOContext): IndexOutput =
+    if replica && name.startsWith(Store.CORRUPTED_MARKER_NAME_PREFIX) then
+      throw new ImmutableDirectoryException(s"createOutput($name) refused: a search replica does not mark its " +
+        "primary's Aspen index corrupted; the primary's own engine reads the same files")
     refuseOnReplica(s"createOutput($name)")
     super.createOutput(name, context)
 
