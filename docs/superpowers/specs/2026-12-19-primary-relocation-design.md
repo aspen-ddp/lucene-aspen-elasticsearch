@@ -1,6 +1,6 @@
 # Stage 3, third part: copy-free primary relocation
 
-Date: 2026-12-19. Status: draft. Project-sized. Follows `2026-12-17-lucene-aspen-elasticsearch-design.md` (the master
+Date: 2026-12-19. Status: accepted (2026-12-19). Project-sized. Follows `2026-12-17-lucene-aspen-elasticsearch-design.md` (the master
 spec: fork change 3, the decisions on fork changes 5 and 6, the plugin's primary relocation handler) and `Todo.txt`
 item 3, the last part of stage 3. The second part (`2026-12-18-search-replicas-design.md`) is built.
 
