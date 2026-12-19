@@ -197,11 +197,11 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       for node <- replicas do foundOn(cluster, node, "aspen", "c") shouldBe 1
       succeed
 
-  atest("without an explicit refresh, a replica shows new documents within 3 refresh intervals"):
+  atest("without an explicit refresh, a replica shows new documents within 5 refresh intervals"):
     withAspenCluster(3): cluster =>
       // A replica shows a document after the primary's scheduled refresh published it and its own then polled: two
-      // intervals at most, and the third is slack for a loaded machine (with 1 s intervals, a whole test run's load
-      // stretched it to 3.9 s)
+      // intervals at most, and the other three are slack for the whole test run's parallel load (with 1 s intervals
+      // it stretched to 3.9 s; with 2 s intervals, to 8.1 s)
       val interval = 2.seconds
       create(cluster, "aspen", aspen(2, "index.refresh_interval" -> s"${interval.toSeconds}s"))
       val replicas = replicaNodes(cluster, "aspen")
@@ -209,7 +209,7 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       val start = System.nanoTime()
       for node <- replicas do
         withClue(s"${cluster.nodeName(node)}: "):
-          val left = (interval * 3 - (System.nanoTime() - start).nanos).max(Duration.Zero)
+          val left = (interval * 5 - (System.nanoTime() - start).nanos).max(Duration.Zero)
           eventually(left)(foundOn(cluster, node, "aspen", "a") == 1) shouldBe true
       succeed
 

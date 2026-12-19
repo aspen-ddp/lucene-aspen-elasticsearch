@@ -591,7 +591,7 @@ itself (the corruption marker refused without a warning), and that the replica n
 fails its engine for the fence. `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the
 routing table, recoveries that copy nothing, no `write.lock` or token on a replica's directory, searches on each replica
 after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
-three intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
+five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
 also on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, replica count
 changes, a plain index's `DEFAULT` replicas recovered by copying files, `auto_expand_replicas` still refused, replica
 moves by reroute, by an exclusion filter and by the balancer onto a new node (copying nothing), a replica's node lost,
