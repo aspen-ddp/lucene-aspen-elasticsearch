@@ -6,6 +6,7 @@ import io.github.aspen_ddp.lucene.elasticsearch.TransportAspenPrimaryRelocationA
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.bulk.BulkRequest
 import org.elasticsearch.action.index.IndexRequest
+import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.cluster.routing.allocation.command.CancelAllocationCommand
 import org.elasticsearch.common.settings.Settings
@@ -22,8 +23,10 @@ import scala.util.{Failure, Try}
 /** Primary relocations that fail, and failover meeting relocation: aborted before the engine swap (the source keeps its
   * writer), after it (the source fails the shard, the primary returns at a higher term), the hand-off's reply lost, the
   * relocation cancelled between the target's reply and `relocated`'s last check (a write queued meanwhile is retried),
-  * a failed release, the index closed or deleted mid-relocation, and the source's or the target's node lost. Each test
-  * drives `TransportAspenPrimaryRelocationAction`'s test hooks, reset after it
+  * a failed release, a target that never answers the hand-off (it times out), `_update` and realtime gets in the
+  * window between the hand-off and the target's start (retried, never stale), the index closed or deleted
+  * mid-relocation, and the source's or the target's node lost. Each test drives
+  * `TransportAspenPrimaryRelocationAction`'s test hooks, reset after it
   */
 class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
   private def timeout = TestCluster.timeValue(TestCluster.Timeout)
@@ -62,6 +65,7 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
     Relocation.onHandoffReceived = _ => ()
     Relocation.beforeTargetOpen = _ => ()
     Relocation.afterTargetActivated = _ => ()
+    Relocation.afterStartReply = _ => ()
 
   /** A hook running `action` for `index`'s shards only: hooks are JVM-wide, and other suites relocate primaries in
     * this JVM meanwhile
@@ -72,9 +76,9 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       if shardId.getIndex.getUUID == uuid then
         action
 
-  /** Runs `body` on a cluster of `nodes` nodes, the hooks reset after it */
-  private def withHooks[T](nodes: Int)(body: TestCluster => T) =
-    withAspenCluster(nodes): cluster =>
+  /** Runs `body` on a cluster of `nodes` nodes with `settings`, the hooks reset after it */
+  private def withHooks[T](nodes: Int, settings: Settings = Settings.EMPTY)(body: TestCluster => T) =
+    withAspenCluster(nodes, settings = settings): cluster =>
       try body(cluster)
       finally resetHooks()
 
@@ -103,11 +107,13 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
         all(TestAspenSystems.writeLockWaits(cluster.systemId.get, cluster.nodeName(n))) should be < 1.second
     succeed
 
-  /** Asserts the primary came back at `term` + 1 with every one of `docs` documents, and takes writes */
+  /** Asserts the primary came back at a term above `before` (one above, or more when it returns a round later) with
+    * every one of `docs` documents, and takes writes
+    */
   private def returnedAtHigherTerm(cluster: TestCluster, index: String, before: Long, docs: Int)
       : org.scalatest.Assertion =
     waitForSettled(cluster, index)
-    term(cluster, index) shouldBe before + 1
+    term(cluster, index) should be > before
     refreshedCount(cluster, index) shouldBe docs
     indexDocs(cluster, index, docs until docs + 5)
     count(cluster, index) shouldBe docs + 5
@@ -240,6 +246,76 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       closeDuring(cluster, "closing", 30, gate => Relocation.beforeHandoff = only(cluster, "closing")(gate.hold()))
       indexDocs(cluster, "closing", 30 until 40)
       count(cluster, "closing") shouldBe 40
+
+  atest("a target that never answers the hand-off: the source fails the shard once the hand-off times out"):
+    val settings = Settings.builder().put("indices.recovery.internal_action_timeout", "3s").build()
+    withHooks(2, settings): cluster =>
+      val (source, target) = setUp(cluster, "hung", 20)
+      val before = term(cluster, "hung")
+      val gate = Gate()
+      Relocation.onHandoffReceived = only(cluster, "hung")(gate.hold())
+      move(cluster, "hung", 0, source, target)
+      gate.awaitReached()
+      // The target is connected but never answers: the source must give up and fail the shard on its own
+      try
+        withClue("the primary never returned while the target held the hand-off: "):
+          eventually(30.seconds)(term(cluster, "hung") > before) shouldBe true
+      finally gate.release()
+      returnedAtHigherTerm(cluster, "hung", before, 20)
+
+  atest("between the hand-off and the target's start, _update and realtime gets are retried, never stale"):
+    withHooks(3): cluster =>
+      create(cluster, "window", aspenIndex(1, "index.number_of_replicas" -> "1"))
+      waitForSettled(cluster, "window")
+      indexDocs(cluster, "window", 0 until 5)
+      val source = cluster.nodeOf("window", 0)
+      val replica = shardsOf(cluster, "window").find(!_.primary).map(s =>
+        cluster.running.find(cluster.nodeId(_) == s.currentNodeId).get).get
+      val target = cluster.running.find(n => n != source && n != replica).get
+      val gate = Gate()
+      Relocation.afterStartReply = only(cluster, "window")(gate.hold())
+      move(cluster, "window", 0, source, target)
+      gate.awaitReached()
+      val client = cluster.client(cluster.master)
+      // The window: the source has handed off, and the cluster state still routes to it as the started primary
+      val withSearchEngine = shardOn(cluster, source, "window").withEngine[Engine](e => e)
+      withSearchEngine shouldBe a[AspenSearchEngine]
+      val routed = shardsOf(cluster, "window").find(_.primary).get
+      routed.currentNodeId shouldBe cluster.nodeId(source)
+      routed.relocating shouldBe true
+      // The source is out of primary mode, so writes wait for the target's start (stock behaviour), while an
+      // `_update` (which reads on the source without a permit) and realtime gets reach the source's engine
+      val written = CompletableFuture.supplyAsync(() =>
+        client.prepareIndex("window").setId("w").setSource("n", -1).get(timeout))
+      val updated = CompletableFuture.supplyAsync(() =>
+        client.prepareUpdate("window", "0").setDoc("n", 100).get(timeout))
+      def realtimeGet(preference: String) = CompletableFuture.supplyAsync(() =>
+        client.prepareGet("window", "0").setRealtime(true).setPreference(preference).get(timeout))
+      val onSource = realtimeGet(s"_prefer_nodes:${cluster.nodeId(source)}")
+      val viaReplica = realtimeGet(s"_only_nodes:${cluster.nodeId(replica)}")
+      Thread.sleep(1000)
+      // Each waits to be retried once the target starts, rather than failing or answering from the source
+      def state[T](f: CompletableFuture[T]) =
+        if f.isDone then Try(f.join()).toString else "pending"
+      withClue(s"write ${state(written)}, update ${state(updated)}, get on the source ${state(onSource)}, " +
+        s"get via the replica ${state(viaReplica)}: "):
+        Seq(written, updated, onSource, viaReplica).map(_.isDone) shouldBe Seq(false, false, false, false)
+      gate.release()
+      written.get(60, TimeUnit.SECONDS).getResult.name() shouldBe "CREATED"
+      updated.get(60, TimeUnit.SECONDS).getResult.name() shouldBe "UPDATED"
+      def n(response: org.elasticsearch.action.get.GetResponse): Any =
+        withClue(s"$response: "):
+          response.isExists shouldBe true
+        response.getSourceAsMap.get("n")
+      // Concurrent with the update: either value, from wherever the get was retried
+      Seq[Any](0, 100) should contain(n(onSource.get(60, TimeUnit.SECONDS)))
+      Seq[Any](0, 100) should contain(n(viaReplica.get(60, TimeUnit.SECONDS)))
+      waitForSettled(cluster, "window")
+      cluster.nodeOf("window", 0) shouldBe target
+      n(client.prepareGet("window", "0").setRealtime(true).get(timeout)) shouldBe (100: Any)
+      n(client.prepareGet("window", "0").setRealtime(true)
+        .setPreference(s"_only_nodes:${cluster.nodeId(replica)}").get(timeout)) shouldBe (100: Any)
+      n(client.prepareGet("window", "w").setRealtime(true).get(timeout)) shouldBe (-1: Any)
 
   private def aspenIndexExists(name: String): Boolean =
     Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds)) match

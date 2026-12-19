@@ -3,19 +3,21 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.AspenDirectory
 import org.elasticsearch.index.store.Store
 
-import java.util.{Collections, IdentityHashMap}
+import java.util.{Collections, WeakHashMap}
 
 /** The shards of this node whose primary is being handed off to a relocation target, by `Store`: once a shard's
   * store is marked, `AspenEngineFactory` gives it an `AspenSearchEngine`, so `IndexShard.resetEngine` swaps its
   * primary engine for one that never writes, closing its `IndexWriter` and releasing `write.lock` for the target.
   *
-  * Identity-keyed: an engine reset reuses the shard's store, and a new copy of the shard never shares it, so a mark
-  * never outlives its copy. JVM-wide and in memory only (crash-only: a crashed node's shard is gone with it). The
-  * plugin clears a shard's mark as it closes (`AspenPlugin.onIndexModule`), so nothing leaks
+  * Identity-keyed (`Store` keeps `Object`'s equality): an engine reset reuses the shard's store, and a new copy of the
+  * shard never shares it, so a mark never outlives its copy. JVM-wide and in memory only (crash-only: a crashed node's
+  * shard is gone with it). The plugin clears a shard's mark as it closes (`AspenPlugin.onIndexModule`); the set holds
+  * its stores weakly as well, so a mark made after that clear (a hand-off racing the close) never keeps a closed store
+  * alive
   */
 object AspenHandoffs:
   private val marked =
-    Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap[Store, java.lang.Boolean]()))
+    Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap[Store, java.lang.Boolean]()))
 
   /** Marks `store`'s shard as handed off: engines made for it from now on are search engines */
   def mark(store: Store): Unit = marked.add(store): Unit

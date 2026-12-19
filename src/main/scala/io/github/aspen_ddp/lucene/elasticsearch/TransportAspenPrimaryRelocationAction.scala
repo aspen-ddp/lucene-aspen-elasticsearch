@@ -7,8 +7,8 @@ import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
 import org.elasticsearch.index.seqno.{ReplicationTracker, RetentionLeaseNotFoundException, RetentionLeases}
 import org.elasticsearch.index.shard.{IndexShard, ShardId}
 import org.elasticsearch.indices.IndicesService
-import org.elasticsearch.indices.recovery.{PeerRecoveryTargetService, RecoveryClusterStateDelay, RecoveryState,
-  StatelessPrimaryRelocationAction}
+import org.elasticsearch.indices.recovery.{PeerRecoveryTargetService, RecoveryClusterStateDelay, RecoverySettings,
+  RecoveryState, StatelessPrimaryRelocationAction}
 import org.elasticsearch.injection.guice.Inject
 import org.elasticsearch.logging.LogManager
 import org.elasticsearch.tasks.{Task, TaskId}
@@ -43,13 +43,14 @@ import java.util.concurrent.atomic.AtomicBoolean
   *   1. The target runs its pre-recovery listeners, takes the leases, opens its engine (`AspenEngineFactory` sets the
   *      unchanged term as its token and takes the released `write.lock` at once) and activates the primary context;
   *      its reply completes the hand-off, and Elasticsearch takes the source out of primary mode. A failed reply fails
-  *      the source shard first.
+  *      the source shard first, and so does no reply within `indices.recovery.internal_action_timeout`.
   *   1. If `relocated` still fails after a successful hand-off (its last check finds the relocation cancelled or the
   *      shard closing, and it puts the source back in primary mode), the source, swapped, is failed before the
   *      failure is answered: a primary whose engine refuses every write must not stay in place.
   *
-  * The source keeps answering searches with its search engine until the cluster state removes it; writes reaching it
-  * later are retried on the target (its engine refuses them with `AlreadyClosedException`). Nothing is copied:
+  * The source keeps answering searches with its search engine until the cluster state removes it; writes, `_update`s
+  * and realtime gets reaching it later are retried (its engine refuses them with `AlreadyClosedException`), on the
+  * target once the cluster state names it. Nothing is copied:
   * `_recovery` shows 0 files and 0 bytes
   */
 final class TransportAspenPrimaryRelocationAction @Inject() (transportService: TransportService,
@@ -84,8 +85,9 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
       shard.ensureRecoveryNotCancelled()
       shard.prepareForIndexRecovery()
       transportService.sendChildRequest(target.sourceNode(), StartAction, request, task, TransportRequestOptions.EMPTY,
-        new ActionListenerResponseHandler[ActionResponse.Empty](l, (_: StreamInput) => ActionResponse.Empty.INSTANCE,
-          threadPool.generic())))
+        new ActionListenerResponseHandler[ActionResponse.Empty](l.map((r: ActionResponse.Empty) =>
+          afterStartReply(request.shardId)
+          r), (_: StreamInput) => ActionResponse.Empty.INSTANCE, threadPool.generic())))
 
   /** On the source: hands the primary over once this node has applied the target's cluster state */
   private def start(task: Task, request: StatelessPrimaryRelocationAction.Request,
@@ -138,8 +140,12 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         targetInSync(context, shard.routingEntry().allocationId().getId, request.targetAllocationId),
         clonedLeases(shard, request.targetNode.getId))
       log.debug("{}: handing the primary off to {}", request.shardId, request.targetNode.descriptionWithoutAttributes)
+      // Bounded: the source's writes are frozen until the reply, so a target that is connected but never answers
+      // must not hold them for good. A timeout fails the shard as any other failure after the swap
+      val timeout =
+        clusterService.getClusterSettings.get(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_TIMEOUT_SETTING)
       transportService.sendChildRequest(request.targetNode, HandoffAction, handoff, task,
-        TransportRequestOptions.EMPTY, new ActionListenerResponseHandler[ActionResponse.Empty](
+        TransportRequestOptions.timeout(timeout), new ActionListenerResponseHandler[ActionResponse.Empty](
           failing.map((_: ActionResponse.Empty) =>
             afterHandoffReply(request.shardId)
             (null: Void)), (_: StreamInput) => ActionResponse.Empty.INSTANCE,
@@ -205,6 +211,13 @@ object TransportAspenPrimaryRelocationAction:
     * fails the reply
     */
   @volatile private[elasticsearch] var afterTargetActivated: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the target once the source's reply to its start request arrives, before the recovery completes.
+    * Holding it holds the window in which the source has handed off but the cluster state still routes to it as the
+    * started primary (the target reports itself started only once its recovery is done); an exception fails the
+    * recovery
+    */
+  @volatile private[elasticsearch] var afterStartReply: ShardId => Unit = _ => ()
 
   private val log = LogManager.getLogger(classOf[TransportAspenPrimaryRelocationAction])
 

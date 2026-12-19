@@ -212,12 +212,13 @@ explains each in full.
   node, and the hop to the primary's node is the shard refresh, which carries the whole shard id (`AspenReplicaSuite`
   checks both, with a replica of shard 1 on another node than its primary). Realtime get and multi-get need nothing:
   Elasticsearch already reads them through the primary for a search replica. A primary being handed off to a
-  relocation target gets this engine too: its store marked in `AspenHandoffs` (in memory, by `Store` identity, cleared
-  as the shard closes), `AspenEngineFactory` opens a search engine for it, so `IndexShard.resetEngine` closes its
-  `IndexWriter` and releases `write.lock`, which `AspenHandoffs.confirmReleased` confirms by taking and releasing it
-  through the store's directory (lucene-aspen lets a directory retake a fence its own instance kept after a failed
-  release). It reads the primary's writer-mode directory as a replica reads its own, and refuses writes with
-  `AlreadyClosedException`, which Elasticsearch takes as the shard not being available and retries.
+  relocation target gets this engine too: its store marked in `AspenHandoffs` (in memory, by `Store` identity, held
+  weakly and cleared as the shard closes), `AspenEngineFactory` opens a search engine for it, so
+  `IndexShard.resetEngine` closes its `IndexWriter` and releases `write.lock`, which `AspenHandoffs.confirmReleased`
+  confirms by taking and releasing it through the store's directory (lucene-aspen lets a directory retake a fence its
+  own instance kept after a failed release). It reads the primary's writer-mode directory as a replica reads its own,
+  and refuses writes, `_update`'s read and realtime gets with `AlreadyClosedException`, which Elasticsearch takes as the
+  shard not being available and retries.
 - **Replica moves (implemented, stage 3).** A search replica moves like any shard (a reroute `move`, an exclusion
   filter, the balancer, a node replacement): its relocation target recovers through
   `TransportAspenReplicaRecoveryAction` as a first replica does, opening the index in place and copying nothing
@@ -252,21 +253,38 @@ explains each in full.
     a successful hand-off (its last check under the shard's mutex finds the relocation cancelled or the shard closing,
     and it puts the source back in primary mode), the plugin's outer listener fails the swapped source too, before
     replying; each source is failed once.
-  - The source answers searches from its search engine until the cluster state removes it; writes that reach it after
-    the swap are refused with `AlreadyClosedException`, which Elasticsearch retries on the primary the cluster state
-    then names. Search replicas need nothing: the primary context carries them into the target's replication group,
-    and they read what the target publishes. `_recovery` shows 0 files and 0 bytes for the target (`AspenMoveSuite`).
+  - The source answers searches from its search engine until the cluster state removes it. Search replicas need
+    nothing: the primary context carries them into the target's replication group, and they read what the target
+    publishes. `_recovery` shows 0 files and 0 bytes for the target (`AspenMoveSuite`).
+  - The window between the hand-off and the target's start: once `relocated` returns, the source is out of primary
+    mode but the cluster state still routes to it as the started primary, until the target's recovery is done and the
+    master starts it. Every operation reaching the source then gets a failure Elasticsearch retries (shard not
+    available), never a permanent one or an answer from the source's frozen point, which misses what the target
+    acknowledges as soon as coordinators route to it (a coordinator or the source's node may still be a cluster state
+    behind). Writes are refused by the permit check (`ShardNotInPrimaryModeException`) and retried at the next
+    cluster state. `_update` reads on the primary without a permit (`getForUpdate`), and a realtime get or multi-get
+    reads the primary's engine directly, or, through a search replica, from the primary's node
+    (`getFromTranslog`): the handed-off search engine refuses all three with `AlreadyClosedException`, so `_update`
+    is retried at the next cluster state, a get on the source moves on to another copy, and a replica's get from the
+    translog is retried at the next cluster state, reaching the target once it is started. A non-realtime get and
+    searches still answer from the source's point. Tested by holding the target's recovery once the source replied
+    (`AspenRelocationFailureSuite`): a write, an `_update` and realtime gets on the source and through a replica wait
+    in the window, then succeed with the latest values.
+  - The hand-off is bounded: the source's writes are frozen until the target replies, so the source sends it with
+    `indices.recovery.internal_action_timeout` (15 minutes by default, as for peer recovery's own internal requests).
+    A target that is connected but never answers then fails the source shard like any other failure after the swap,
+    and the primary returns at a higher term.
 - **Aborted relocations and failover (implemented, stage 3).** How a primary relocation ends when it fails
   (`AspenRelocationFailureSuite`):
   - Before the swap (the start refused, `prepareForHandoff` refusing): nothing was released. `relocated` aborts and
     releases the permits; the source keeps its `AspenPrimaryEngine` and its writer, at the same term, and goes on
     taking writes. Elasticsearch fails the target's recovery and may try the move again, as for any recovery.
-  - After the swap (the release failing, the target failing to open, the hand-off or its reply lost): the source fails
-    the shard before `relocated` hears of it, and Elasticsearch fails the relocation target with it. The primary
-    returns at a higher term (one higher when it is placed in the same allocation round), takes `write.lock` at once
-    from any holder at the old term, and replays the translog: every acknowledged document is there. A failed release
-    (`confirmReleased` throwing) fails the shard before any hand-off is sent, so the target never takes, nor waits
-    for, a lock the source may still hold. Failing rather than reopening a writer on the source is deliberate: the
+  - After the swap (the release failing, the target failing to open, the hand-off or its reply lost or timed out): the
+    source fails the shard before `relocated` hears of it, and Elasticsearch fails the relocation target with it. The
+    primary returns at a higher term (one higher when it is placed in the same allocation round), takes `write.lock` at
+    once from any holder at the old term, and replays the translog: every acknowledged document is there. A failed
+    release (`confirmReleased` throwing) fails the shard before any hand-off is sent, so the target never takes, nor
+    waits for, a lock the source may still hold. Failing rather than reopening a writer on the source is deliberate: the
     source would take `write.lock` at the same term, waiting the directory's `lockWait` under `engineMutex` if the
     target held it; failing costs a failover's few seconds, only on a hand-off aborted after the swap.
   - The late cancel: `relocated` checks the relocation once more under the shard's mutex after the hand-off succeeded
@@ -276,7 +294,10 @@ explains each in full.
     that the replication layer retries on the primary the next cluster state names, bulk items included; the outer
     listener then fails the shard, and the queued write is acknowledged by the primary returned at a higher term
     (tested with a bulk request queued during the hand-off and a reroute `cancel` in the gap). No fork change is
-    needed for this gap.
+    needed for this gap. One residual: a bulk `update` item in that gap reads through `getForUpdate`, whose
+    `AlreadyClosedException` `TransportShardBulkAction` turns into an item failure (`UpdateHelper.prepare`'s failures
+    are item failures) rather than a retry: the client sees a failed item, as from a stock primary failing under a
+    bulk. A single `_update` is retried.
   - Closing or deleting the index mid-relocation, before or after the swap, never hangs: a close waiting for the
     source's permits proceeds once the hand-off ends; the closed shards take `write.lock` without waiting; the
     reopened index has every document; a deleted index leaves no Aspen index.

@@ -325,16 +325,30 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   override protected def getReferenceManager(scope: Engine.SearcherScope)
     : ReferenceManager[ElasticsearchDirectoryReader] = readerManager
 
-  /** From the shown point, as `ReadOnlyEngine` answers: a get that follows the primary's refresh finds what it shows */
+  /** From the shown point, as `ReadOnlyEngine` answers: a get that follows the primary's refresh finds what it shows.
+    * A handed-off primary refuses a realtime get with `AlreadyClosedException`, so Elasticsearch retries it on another
+    * copy or at the next cluster state: its frozen point misses what the target has acknowledged since
+    */
   override def get(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
                    splitShardCountSummary: SplitShardCountSummary,
                    searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
+    if handedOff && get.realtime then
+      throw handedOffException("realtime gets")
     getFromSearcher(get, acquireSearcher("get", Engine.SearcherScope.EXTERNAL, splitShardCountSummary,
       searcherWrapper), false)
 
+  /** `_update` reads here without a permit: a handed-off primary refuses it as it refuses writes */
   override def getForUpdate(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
                             searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
-    throw new UnsupportedOperationException(NoOperations)
+    throw noOperations()
+
+  /** A search replica's realtime get (and multi-get) asks the primary's node: a handed-off primary refuses it with
+    * `AlreadyClosedException`, which the replica retries at the next cluster state; a replica is never asked
+    */
+  override def getFromTranslog(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
+                               searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
+    if handedOff then throw handedOffException("gets from the translog")
+    else throw new UnsupportedOperationException(NoOperations)
 
   override def getLastCommittedSegmentInfos: SegmentInfos = lastCommitted
 
@@ -359,8 +373,11 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     * never receives operations, `UnsupportedOperationException`
     */
   private def noOperations(): RuntimeException =
-    if handedOff then new AlreadyClosedException(s"$shardId was handed off to a relocation target: it takes no writes")
+    if handedOff then handedOffException("writes")
     else new UnsupportedOperationException(NoOperations)
+
+  private def handedOffException(what: String): AlreadyClosedException =
+    new AlreadyClosedException(s"$shardId was handed off to a relocation target: it takes no $what")
 
   override def isTranslogSyncNeeded: Boolean = false
 
