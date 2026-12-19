@@ -36,7 +36,7 @@ class AspenLostPrimarySuite extends AspenElasticsearchSuite:
       cluster.crashNode(node)
       cluster.waitForGreen("rejoin", 30.seconds)
       cluster.startNode(node)
-      cluster.waitForGreen("rejoin")
+      waitForSettled(cluster, "rejoin")
       val shards = shardsOf(cluster, "rejoin")
       shards.count(_.primary) shouldBe Shards
       shards.size shouldBe Shards

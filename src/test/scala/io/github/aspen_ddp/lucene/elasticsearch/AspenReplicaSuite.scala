@@ -279,26 +279,30 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
         .setRealtime(true).get()
       tv.isExists shouldBe true
 
-  atest("the balancer moves a replica to a new node, copying nothing, and the replica searches there"):
+  atest("the balancer moves a copy to a new node, copying nothing, and it searches there"):
     withAspenCluster(3): cluster =>
       cluster.stopNode(2)
       create(cluster, "aspen", aspenIndex(2, "index.number_of_replicas" -> "1"))
       indexDocs(cluster, "aspen", 0 until 20)
       shardsOf(cluster, "aspen").map(nodeOf(cluster, _)).toSet shouldBe Set(0, 1)
-      val primaries = shardsOf(cluster, "aspen").filter(_.primary).map(s => s.id -> nodeOf(cluster, s)).toMap
-      // Four copies on two nodes: the balancer gives the new node one. Aspen primaries do not move, so it is a replica
+      // Four copies on two nodes: the balancer gives the new node one, a replica or (primaries move too) a primary
       cluster.startNode(2)
       eventually(60.seconds)(shardsOf(cluster, "aspen").exists(s => s.started && nodeOf(cluster, s) == 2))
         .shouldBe(true)
       settled(cluster, "aspen")
       val moved = shardsOf(cluster, "aspen").filter(s => nodeOf(cluster, s) == 2)
-      moved.map(_.primary) shouldBe Seq(false)
-      moved.map(_.role) shouldBe Seq(ShardRouting.Role.SEARCH_ONLY)
-      shardsOf(cluster, "aspen").filter(_.primary).map(s => s.id -> nodeOf(cluster, s)).toMap shouldBe primaries
-      val shard = moved.head.id
-      recoveredCopyingNothing(cluster, "aspen", 2)
+      moved should have size 1
+      val copy = moved.head
+      copy.role shouldBe (if copy.primary then ShardRouting.Role.DEFAULT else ShardRouting.Role.SEARCH_ONLY)
+      val r = recoveries(cluster, "aspen").filter(r => r.getShardId.id == copy.id && r.getPrimary == copy.primary
+        && r.getTargetNode.getId == cluster.nodeId(2))
+      r should have size 1
+      withClue(s"${r.head.getShardId} on ${cluster.nodeName(2)}: "):
+        r.head.getStage shouldBe RecoveryState.Stage.DONE
+        r.head.getIndex.recoveredBytes shouldBe 0
+        r.head.getIndex.recoveredFileCount shouldBe 0
       val onMoved = cluster.client(cluster.master).prepareSearch("aspen")
-        .setPreference(s"_shards:$shard|_only_nodes:${cluster.nodeId(2)}").setSize(0).setTrackTotalHits(true).get()
+        .setPreference(s"_shards:${copy.id}|_only_nodes:${cluster.nodeId(2)}").setSize(0).setTrackTotalHits(true).get()
       onMoved.getHits.getTotalHits.value() should be > 0L
       onMoved.getTotalShards shouldBe 1
       val total = cluster.client(cluster.master).prepareSearch("aspen").setSize(0).setTrackTotalHits(true).get()

@@ -63,6 +63,12 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
       connecting = Future(blocking(node(connectWait)))(using AspenDirectoryFactory.openers)
     connecting
 
+  /** Every copy of a shard opens the same Aspen index, so a primary's relocation hands it over instead of copying it:
+    * the fork sends it to `StatelessPrimaryRelocationAction`, which the plugin handles
+    * (`TransportAspenPrimaryRelocationAction`)
+    */
+  override def sharesStoreAcrossCopies(): Boolean = true
+
   /** Elasticsearch creates every shard's directory with its routing; without one there is no shard to open */
   override def newDirectory(indexSettings: IndexSettings, shardPath: ShardPath): Directory =
     throw new UnsupportedOperationException(s"index.store.type ${AspenPlugin.StoreType} opens a shard's directory " +

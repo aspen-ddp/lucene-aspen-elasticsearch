@@ -72,6 +72,7 @@ class AspenApplierSuite extends AspenElasticsearchSuite:
       val failed = watchFailedAllocations(cluster, "retried")
       cluster.client(cluster.master).admin().indices().prepareCreate("retried").setSettings(aspenIndex(1)).get()
       cluster.waitForGreen("retried", 30.seconds)
+      waitForSettled(cluster, "retried")
       failed.asScala.toSeq should not be empty
       shardsOf(cluster, "retried").foreach(s => assert(s.started, s"$s"))
       indexDocs(cluster, "retried", 0 until 3)

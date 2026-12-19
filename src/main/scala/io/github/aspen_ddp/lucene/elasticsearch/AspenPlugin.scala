@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
-import org.elasticsearch.common.settings.{ClusterSettings, Setting, Settings}
+import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.env.{Environment, NodeEnvironment}
 import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, Metadata}
 import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings}
@@ -15,13 +15,12 @@ import org.elasticsearch.cluster.NamedDiff
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
-import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
 import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy
-import org.elasticsearch.indices.recovery.StatelessUnpromotableRelocationAction
+import org.elasticsearch.indices.recovery.{StatelessPrimaryRelocationAction, StatelessUnpromotableRelocationAction}
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
@@ -196,23 +195,20 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     Collections.singletonList[RestoredIndexMetadataValidator]((_, snapshot, restored) =>
       AspenStoreSettings.checkRestore(snapshot, restored))
 
-  /** Refuses moving started shards of Aspen indices until copy-free relocation (`AspenMoveDecider`) */
-  override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
-      : java.util.Collection[AllocationDecider] =
-    Collections.singletonList(AspenMoveDecider())
-
   /** `SEARCH_ONLY` replicas for Aspen indices, `DEFAULT` copies for every other index (`AspenRoleStrategy`).
     * Elasticsearch refuses to start with two plugins' strategies
     */
   override def getShardRoutingRoleStrategy: ShardRoutingRoleStrategy = AspenRoleStrategy
 
-  /** The recovery of a search replica, an open (`TransportAspenReplicaRecoveryAction`), and making documents
-    * searchable on replicas for realtime term vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch
-    * sends both actions but registers handlers for them only in stateless mode
+  /** The recovery of a search replica, an open (`TransportAspenReplicaRecoveryAction`), the relocation of a primary, a
+    * hand-off (`TransportAspenPrimaryRelocationAction`), and making documents searchable on replicas for realtime term
+    * vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch sends these actions but registers handlers for
+    * them only in stateless mode
     */
   override def getActions: java.util.List[ActionHandler] =
     java.util.List.of(
       new ActionHandler(StatelessUnpromotableRelocationAction.TYPE, classOf[TransportAspenReplicaRecoveryAction]),
+      new ActionHandler(StatelessPrimaryRelocationAction.TYPE, classOf[TransportAspenPrimaryRelocationAction]),
       new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]))
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */

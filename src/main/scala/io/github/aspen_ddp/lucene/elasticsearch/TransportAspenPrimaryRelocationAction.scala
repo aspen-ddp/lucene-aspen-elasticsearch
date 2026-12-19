@@ -1,0 +1,213 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import org.elasticsearch.action.{ActionListener, ActionListenerResponseHandler, ActionResponse}
+import org.elasticsearch.action.support.{ActionFilters, ChannelActionListener, ThreadedActionListener, TransportAction}
+import org.elasticsearch.cluster.service.ClusterService
+import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
+import org.elasticsearch.index.seqno.{ReplicationTracker, RetentionLeaseNotFoundException, RetentionLeases}
+import org.elasticsearch.index.shard.{IndexShard, ShardId}
+import org.elasticsearch.indices.IndicesService
+import org.elasticsearch.indices.recovery.{PeerRecoveryTargetService, RecoveryClusterStateDelay, RecoveryState,
+  StatelessPrimaryRelocationAction}
+import org.elasticsearch.injection.guice.Inject
+import org.elasticsearch.logging.LogManager
+import org.elasticsearch.tasks.{Task, TaskId}
+import org.elasticsearch.threadpool.ThreadPool
+import org.elasticsearch.transport.{AbstractTransportRequest, TransportRequestOptions, TransportService}
+
+/** Relocates the primary of an Aspen index copy-free: the source hands its Aspen index over to the target, which opens
+  * it in place, at the same primary term. The fork sends a primary relocation on a store declaring
+  * `sharesStoreAcrossCopies` (`AspenDirectoryFactory`) to `StatelessPrimaryRelocationAction`, run on the target node;
+  * Elasticsearch registers a handler for it only in stateless mode, so the plugin registers this one.
+  *
+  * On the target (`doExecute`, holding the recovery): checks the request is for the shard's current allocation,
+  * `prepareForIndexRecovery`, then sends `StartAction` to the source, a child of the recovery's task. Its reply ends
+  * the recovery, which peer recovery then marks done.
+  *
+  * On the source (`StartAction`, generic pool), once its cluster state is at least the target's: the shard must still
+  * be a primary relocating to the target's node. `IndexShard.relocated` blocks every operation, then runs the hand-off
+  * with every permit held:
+  *   1. `AspenPrimaryEngine.prepareForHandoff`: flush and refresh, and the refresh's point published to Aspen. A
+  *      refusal aborts the relocation before anything was released: the source keeps its writer and stays primary.
+  *   1. The swap: the store is marked in `AspenHandoffs`, `IndexShard.resetEngine` replaces the primary engine by an
+  *      `AspenSearchEngine` (closing the `IndexWriter` and releasing `write.lock`), and `AspenHandoffs.confirmReleased`
+  *      confirms the release. From the mark on, any failure fails the source shard (`failShard`) before it reaches
+  *      `relocated`: the source can no longer tell whether the target has taken the lock, so the cluster reallocates
+  *      the primary at a higher term, which takes the lock from either.
+  *   1. The primary context, with the target's checkpoint entry replaced by a copy of the source's own (the target
+  *      opens exactly the source's flushed commit, and nothing else would mark it in sync), and the retention leases,
+  *      after the target node's peer-recovery retention lease is replaced by a clone of the source's, are sent to the
+  *      target (`HandoffAction`).
+  *   1. The target runs its pre-recovery listeners, takes the leases, opens its engine (`AspenEngineFactory` sets the
+  *      unchanged term as its token and takes the released `write.lock` at once) and activates the primary context;
+  *      its reply completes the hand-off, and Elasticsearch takes the source out of primary mode. A failed reply fails
+  *      the source shard first.
+  *
+  * The source keeps answering searches with its search engine until the cluster state removes it; writes reaching it
+  * later are retried on the target (its engine refuses them with `AlreadyClosedException`). Nothing is copied:
+  * `_recovery` shows 0 files and 0 bytes
+  */
+final class TransportAspenPrimaryRelocationAction @Inject() (transportService: TransportService,
+                                                             actionFilters: ActionFilters,
+                                                             indicesService: IndicesService,
+                                                             clusterService: ClusterService,
+                                                             peerRecoveryTargetService: PeerRecoveryTargetService,
+                                                             threadPool: ThreadPool)
+    extends TransportAction[StatelessPrimaryRelocationAction.Request, ActionResponse.Empty](
+      StatelessPrimaryRelocationAction.TYPE.name(), actionFilters, transportService.getTaskManager,
+      threadPool.generic()):
+  import TransportAspenPrimaryRelocationAction.*
+
+  transportService.registerRequestHandler[StatelessPrimaryRelocationAction.Request](StartAction, threadPool.generic(),
+    false, false, (in: StreamInput) => new StatelessPrimaryRelocationAction.Request(in),
+    (request, channel, task) => start(task, request, new ChannelActionListener[ActionResponse.Empty](channel)))
+
+  transportService.registerRequestHandler[AspenHandoffRequest](HandoffAction, threadPool.generic(), false, false,
+    (in: StreamInput) => AspenHandoffRequest.read(in),
+    (request, channel, _) => receiveHandoff(request, new ChannelActionListener[ActionResponse.Empty](channel)))
+
+  /** On the target: asks the source to hand the primary over */
+  override protected def doExecute(task: Task, request: StatelessPrimaryRelocationAction.Request,
+                                   listener: ActionListener[ActionResponse.Empty]): Unit =
+    val recoveryRef = peerRecoveryTargetService.getRecoveryRef(request.recoveryId, request.shardId)
+    // Held until the source replies, so the target is not closed under the hand-off
+    val done = ActionListener.runBefore(listener, () => recoveryRef.close())
+    ActionListener.run(done, (l: ActionListener[ActionResponse.Empty]) =>
+      val target = recoveryRef.target()
+      val shard = target.indexShard()
+      checkAllocation(shard, request.shardId, request.targetAllocationId)
+      shard.ensureRecoveryNotCancelled()
+      shard.prepareForIndexRecovery()
+      transportService.sendChildRequest(target.sourceNode(), StartAction, request, task, TransportRequestOptions.EMPTY,
+        new ActionListenerResponseHandler[ActionResponse.Empty](l, (_: StreamInput) => ActionResponse.Empty.INSTANCE,
+          threadPool.generic())))
+
+  /** On the source: hands the primary over once this node has applied the target's cluster state */
+  private def start(task: Task, request: StatelessPrimaryRelocationAction.Request,
+                    listener: ActionListener[ActionResponse.Empty]): Unit =
+    RecoveryClusterStateDelay.ensureClusterStateVersion[ActionResponse.Empty](request.clusterStateVersion,
+      clusterService, threadPool.generic(), threadPool.getThreadContext, listener,
+      (l: ActionListener[ActionResponse.Empty]) => ActionListener.run(l, (ll: ActionListener[ActionResponse.Empty]) =>
+        val shard = indicesService.indexServiceSafe(request.shardId.getIndex).getShard(request.shardId.id)
+        val routing = shard.routingEntry()
+        if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
+          throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
+            s"${request.targetNode.descriptionWithoutAttributes}: $routing")
+        shard.relocated(request.targetNode.getId, request.targetAllocationId,
+          (context: ReplicationTracker.PrimaryContext, handedOff: ActionListener[Void]) =>
+            handOff(task, request, shard, context, handedOff),
+          ll.map((_: Void) => ActionResponse.Empty.INSTANCE))))
+
+  /** On the source, with every operation permit held: prepares, swaps the engine, then sends the hand-off */
+  private def handOff(task: Task, request: StatelessPrimaryRelocationAction.Request, shard: IndexShard,
+                      context: ReplicationTracker.PrimaryContext, listener: ActionListener[Void]): Unit =
+    // Before the swap: a failure here aborts the relocation, and the source keeps its writer
+    shard.withEngine[Unit]:
+      case primary: AspenPrimaryEngine => primary.prepareForHandoff()
+      case other => throw new IllegalStateException(s"${shard.shardId}: cannot hand off a primary whose engine is " +
+        s"${other.getClass.getName}, not an AspenPrimaryEngine")
+    // From the mark on, the source may have released write.lock: any failure fails the shard before `relocated` hears
+    val failing = new ActionListener[Void]:
+      override def onResponse(v: Void): Unit = listener.onResponse(v)
+      override def onFailure(e: Exception): Unit =
+        try shard.failShard("the primary hand-off failed after the engine swap", e)
+        catch case inner: Exception => e.addSuppressed(inner)
+        listener.onFailure(e)
+    try
+      val store = shard.store()
+      AspenHandoffs.mark(store)
+      shard.resetEngine(_ => ())
+      AspenHandoffs.confirmReleased(store)
+      val handoff = AspenHandoffRequest(request.recoveryId, request.shardId,
+        targetInSync(context, shard.routingEntry().allocationId().getId, request.targetAllocationId),
+        clonedLeases(shard, request.targetNode.getId))
+      log.debug("{}: handing the primary off to {}", request.shardId, request.targetNode.descriptionWithoutAttributes)
+      transportService.sendChildRequest(request.targetNode, HandoffAction, handoff, task,
+        TransportRequestOptions.EMPTY, new ActionListenerResponseHandler[ActionResponse.Empty](
+          failing.map((_: ActionResponse.Empty) => (null: Void)), (_: StreamInput) => ActionResponse.Empty.INSTANCE,
+          threadPool.generic()))
+    catch case e: Exception => failing.onFailure(e)
+
+  /** On the target: opens the handed-over primary and activates its context */
+  private def receiveHandoff(request: AspenHandoffRequest, listener: ActionListener[ActionResponse.Empty]): Unit =
+    ActionListener.run(listener, (l: ActionListener[ActionResponse.Empty]) =>
+      val recoveryRef = peerRecoveryTargetService.getRecoveryRef(request.recoveryId, request.shardId)
+      val done = ActionListener.runBefore(l, () => recoveryRef.close())
+      ActionListener.run(done, (d: ActionListener[ActionResponse.Empty]) =>
+        val target = recoveryRef.target()
+        val shard = target.indexShard()
+        shard.ensureRecoveryNotCancelled()
+        shard.preRecovery(new ThreadedActionListener[Void](threadPool.generic(), d.map((_: Void) =>
+          shard.ensureRecoveryNotCancelled()
+          shard.updateRetentionLeasesOnReplica(request.retentionLeases)
+          // Nothing to copy or verify: on to the translog stage, at which the engine opens, finding nothing to replay
+          val state = target.state()
+          state.setStage(RecoveryState.Stage.VERIFY_INDEX)
+          state.setStage(RecoveryState.Stage.TRANSLOG)
+          shard.openEngineAndSkipTranslogRecovery()
+          state.getIndex.setFileDetailsComplete()
+          state.setStage(RecoveryState.Stage.FINALIZE)
+          shard.activateWithPrimaryContext(request.primaryContext)
+          ActionResponse.Empty.INSTANCE)))))
+
+object TransportAspenPrimaryRelocationAction:
+  /** Handled on the source: hand the primary over to the request's target */
+  val StartAction = "internal:index/shard/recovery/aspen_primary_relocation/start"
+
+  /** Handled on the target: the source has released the primary; open it with the given context */
+  val HandoffAction = "internal:index/shard/recovery/aspen_primary_relocation/handoff"
+
+  private val log = LogManager.getLogger(classOf[TransportAspenPrimaryRelocationAction])
+
+  private def checkAllocation(shard: IndexShard, shardId: ShardId, requested: String): Unit =
+    val allocationId = shard.routingEntry().allocationId().getId
+    if allocationId != requested then
+      throw new IllegalStateException(s"$shardId: recovery for allocation [$requested], but the shard's allocation " +
+        s"is [$allocationId]")
+
+  /** `context` with the target's checkpoint entry replaced by a copy of the source's own. As `relocated` hands it out,
+    * the target's entry is the initializing one (not in sync, no local checkpoint): a peer recovery would mark it in
+    * sync from its own phases, which this hand-off skips. The target opens exactly the source's flushed commit, so the
+    * source's state is the target's
+    */
+  private def targetInSync(context: ReplicationTracker.PrimaryContext, sourceAllocationId: String,
+                           targetAllocationId: String): ReplicationTracker.PrimaryContext =
+    val checkpoints = new java.util.HashMap(context.getCheckpointStates)
+    val source = Option(checkpoints.get(sourceAllocationId)).getOrElse(throw new IllegalStateException(
+      s"the primary context has no checkpoint state for the source [$sourceAllocationId]: $context"))
+    checkpoints.put(targetAllocationId, source.copy())
+    new ReplicationTracker.PrimaryContext(context.clusterStateVersion, checkpoints, context.getRoutingTable)
+
+  /** Replaces the target node's peer-recovery retention lease by a clone of the source's, so the target's copy is
+    * retained from the source's position, and returns the shard's retention leases, which the primary context does not
+    * carry
+    */
+  private def clonedLeases(shard: IndexShard, targetNodeId: String): RetentionLeases =
+    try shard.removePeerRecoveryRetentionLease(targetNodeId, ActionListener.noop())
+    catch case _: RetentionLeaseNotFoundException => ()
+    shard.cloneLocalPeerRecoveryRetentionLease(targetNodeId, ActionListener.noop())
+    shard.getRetentionLeases
+
+/** The hand-off of a primary from its relocation source to its target: the recovery it completes, the primary context
+  * and the retention leases
+  */
+final class AspenHandoffRequest(val recoveryId: Long, val shardId: ShardId,
+                                val primaryContext: ReplicationTracker.PrimaryContext,
+                                val retentionLeases: RetentionLeases) extends AbstractTransportRequest:
+  override def writeTo(out: StreamOutput): Unit =
+    super.writeTo(out)
+    out.writeVLong(recoveryId)
+    shardId.writeTo(out)
+    primaryContext.writeTo(out)
+    retentionLeases.writeTo(out)
+
+  override def toString: String = s"AspenHandoffRequest{shardId=$shardId, recoveryId=$recoveryId}"
+
+object AspenHandoffRequest:
+  def read(in: StreamInput): AspenHandoffRequest =
+    // AbstractTransportRequest's own fields first, as its stream constructor reads them
+    val parent = TaskId.readFromStream(in)
+    val request = new AspenHandoffRequest(in.readVLong(), new ShardId(in), new ReplicationTracker.PrimaryContext(in),
+      new RetentionLeases(in))
+    request.setParentTask(parent)
+    request
