@@ -122,15 +122,18 @@ explains each in full.
   user data (`CheckpointUserData`, keys as in lucene-aspen-opensearch) carries the processed local checkpoint captured
   before the refresh (also given as the max sequence number) and the primary term; every commit carries the primary term
   too (`getCommitExtraUserData`), so whichever of the two a replica shows has its term. A `WriterFenced` publish
-  (another writer took `write.lock`) fails the engine and the refresh: lucene-aspen throws `WriterFenced` for any failed
-  publish once the writer's fence has moved on, so an old primary that only refreshes after a takeover, whose retried
-  publish fails on a file the new writer deleted, fails its engine too, rather than warning at each refresh; any other
-  publish failure is logged and the next refresh publishes again, `refreshNeeded` staying true until it has, so a quiet
-  primary's scheduled refresh still runs and retries; failures once the engine is closing are logged at debug. Close,
-  `flushAndClose` and `failEngine` close the publisher, but nothing depends on it: its holds are in the writer and
-  vanish with it. The primary never skips a scheduled refresh for search idleness (`allowSearchIdleOptimization` is
-  false, as for the stateless indexing engine): its idleness counts only searches on the primary, while its replicas
-  show only what it publishes, so an idle primary would leave them behind for good.
+  (another writer took `write.lock`, or its lease is lost) fails the engine and the refresh: lucene-aspen throws
+  `WriterFenced` for any failed publish once the writer's fence has moved on or its lease is lost (so a quiet primary
+  that outlives its lease expiry through an Aspen outage fails its engine at its next refresh, as Lucene's
+  `LockValidatingDirectoryWrapper` would fail a writer whose lock is no longer valid), so an old primary that only
+  refreshes after a takeover, whose retried publish fails on a file the new writer deleted, fails its engine too, rather
+  than warning at each refresh; any other publish failure is logged and the next refresh publishes again,
+  `refreshNeeded` staying true until it has, so a quiet primary's scheduled refresh still runs and retries; failures
+  once the engine is closing are logged at debug. Close, `flushAndClose` and `failEngine` close the publisher, but
+  nothing depends on it: its holds are in the writer and vanish with it. The primary never skips a scheduled refresh for
+  search idleness (`allowSearchIdleOptimization` is false, as for the stateless indexing engine): its idleness counts
+  only searches on the primary, while its replicas show only what it publishes, so an idle primary would leave them
+  behind for good.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -142,11 +145,13 @@ explains each in full.
   they are shown, with the config's internal and external refresh listeners wired. `refreshNeeded` is always true, so
   the scheduled refresh polls Aspen; `maybeRefresh` does not block, `refresh` does. Sequence-number stats come from the
   shown point's user data (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint (the data is
-  durable in Aspen). A refresh polls Aspen first and tells the reader manager's listeners only of a poll that reached
-  the newest point (lucene-aspen's `lastRefreshKeptBehind` false): one that fails, or keeps its reader behind a newer
-  point it cannot show yet (a second gone file; later, mirror mode's point not yet local), runs no listener, so it
-  completes no `wait_for` location listener or term listener, and is retried while term listeners wait. There is no
-  translog (empty stats); writes and `getForUpdate` are refused, and flushes and history operations answered as
+  durable in Aspen). A refresh polls Aspen first, then wraps (reading the soft deletes, through Aspen) and warms the
+  reader it found, and tells the reader manager's listeners only of a poll that reached the newest point (lucene-aspen's
+  `lastRefreshKeptBehind` false) and a reader made ready: one that fails, at either step, or keeps its reader behind a
+  newer point it cannot show yet (a second gone file; later, mirror mode's point not yet local), runs no listener (the
+  reader manager's own refresh, which Lucene would tell them of even when it fails, then cannot fail), so it completes
+  no `wait_for` location listener or term listener, and is retried while term listeners added before it wait. There is
+  no translog (empty stats); writes and `getForUpdate` are refused, and flushes and history operations answered as
   `ReadOnlyEngine` answers them. A force merge is a no-op, as in the stateless search engine and
   lucene-aspen-opensearch's `AspenReplicaEngine`: `_forcemerge` runs on every copy, the primary merges the index the
   replica reads, and the replica shows the merged segments at its next refresh. A get is answered from the shown point,
@@ -501,30 +506,31 @@ a real node the two never meet: the transport module and the plugin have their o
 
 The translog and engine suites drive Elasticsearch's own classes without its test bases: the translog suites drive
 `AspenTranslog` directly, as `TranslogTests` drives `Translog`, and `EngineFixture` builds `InternalEngine` through
-`AspenEngineFactory` the way `EngineTestCase.config` does (a mapper service, a codec, a thread pool, the provider on
-its `EngineConfig`). They cover crash and replay, takeovers by term (including one during the old engine's flush, and
-an engine waiting for a live writer's lease), acknowledgements waiting for durability, batched bulks replayed and read
-by row, generation rolls and trims at flush, and no file under the shard's translog path. `AspenSearchEngineSuite`
-runs a primary engine and a search engine over two directories of one Aspen index: what the replica shows and when,
-the term-and-generation listener's ordering (a refresh held in flight by the warmer cannot complete a listener added
-after it began), a listener for a term not yet shown completing once it is published, listeners added during a
-refresh queueing at most one more and no retry once every listener has completed, Aspen failing a refresh, a refresh
-that fails or keeps its reader behind completing neither a term listener nor Elasticsearch's own `RefreshListeners`
-(a `wait_for` location), a shown point's state failing to read, force merges as no-ops, a corruption failing the
-replica's engine reported as itself (the corruption marker refused without a warning), and that the replica never
-locks, sets a token or writes. `AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new
-writer took the index over, which fails its engine for the fence.
-`AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the routing table, recoveries that copy
-nothing, no `write.lock` or token on a replica's directory, searches on each replica after `_refresh`, `refresh=true`
-and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within three intervals without one,
-realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors also on a replica of shard 1
-whose primary is on another node), a search-idle replica's next search, replica count changes, a plain index's `DEFAULT`
-replicas recovered by copying files, `auto_expand_replicas` still refused, replica moves by reroute, by an exclusion
-filter and by the balancer onto a new node (copying nothing), a replica's node lost, the primary's node lost (a higher
-term, no document lost, an explicit refresh reaching the reallocated replica), Aspen unreachable from a replica's node
-(through the search engine's refresh hook: the replica keeps serving and catches up) and at a replica's open on one node
-(the test plugin's per-node `failOpensOn`: the allocation is retried), closing and reopening, deleting, restoring a
-snapshot with a replica, and `_forcemerge` to one segment failing no copy, the replicas then showing one segment.
+`AspenEngineFactory` the way `EngineTestCase.config` does (a mapper service, a codec, a thread pool, the provider on its
+`EngineConfig`). They cover crash and replay, takeovers by term (including one during the old engine's flush, and an
+engine waiting for a live writer's lease), acknowledgements waiting for durability, batched bulks replayed and read by
+row, generation rolls and trims at flush, and no file under the shard's translog path. `AspenSearchEngineSuite` runs a
+primary engine and a search engine over two directories of one Aspen index: what the replica shows and when, the
+term-and-generation listener's ordering (a refresh held in flight by the warmer cannot complete a listener added after
+it began), a listener for a term not yet shown completing once it is published, listeners added during a refresh
+queueing at most one more and no retry once every listener has completed, Aspen failing a refresh, a refresh that fails
+(in Aspen's poll, or wrapping the reader it found) or keeps its reader behind completing neither a term listener nor
+Elasticsearch's own `RefreshListeners` (a `wait_for` location), nor scheduling a retry for listeners added while it ran,
+a shown point's state failing to read, force merges as no-ops, a corruption failing the replica's engine reported as
+itself (the corruption marker refused without a warning), and that the replica never locks, sets a token or writes.
+`AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new writer took the index over, which
+fails its engine for the fence. `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the
+routing table, recoveries that copy nothing, no `write.lock` or token on a replica's directory, searches on each replica
+after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
+three intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
+also on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, replica count
+changes, a plain index's `DEFAULT` replicas recovered by copying files, `auto_expand_replicas` still refused, replica
+moves by reroute, by an exclusion filter and by the balancer onto a new node (copying nothing), a replica's node lost,
+the primary's node lost (a higher term, no document lost, an explicit refresh reaching the reallocated replica), Aspen
+unreachable from a replica's node (through the search engine's refresh hook: the replica keeps serving and catches up)
+and at a replica's open on one node (the test plugin's per-node `failOpensOn`: the allocation is retried), closing and
+reopening, deleting, restoring a snapshot with a replica, and `_forcemerge` to one segment failing no copy, the replicas
+then showing one segment.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting

@@ -69,6 +69,9 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   /** Tests: runs as each refresh begins to read Aspen; an exception fails that refresh */
   @volatile private[elasticsearch] var beforeAspenRefresh: () => Unit = () => ()
 
+  /** Called as a refresh wraps the reader it found, before it shows it: tests make that stage fail */
+  @volatile private[elasticsearch] var beforeWrap: () => Unit = () => ()
+
   /** Tests: runs as the state of a newly shown point is read; an exception fails that read, as malformed user data
     * would
     */
@@ -195,6 +198,12 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   private def hasWaiting: Boolean = listenersLock.synchronized(waiting.nonEmpty)
 
+  /** After refresh `ticket` showed nothing new: a retry if listeners added before it began wait. Those added since
+    * need none: each found a refresh queued after it began, or queued one
+    */
+  private def retryForListenersBefore(ticket: Long): Unit =
+    if listenersLock.synchronized(waiting.exists(_.after < ticket)) then retryLater()
+
   /** Runs a refresh while the engine is open (a close waits for it): blocking, or skipped if one is in flight. See
     * `poll`
     */
@@ -227,18 +236,21 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       aspenManager.maybeRefreshBlocking()
       if keptBehind() then
         logger.debug(s"Refreshing $shardId ($source) kept the shown reader behind a newer point; retrying")
-        retryLater()
+        retryForListenersBefore(ticket)
       else
+        readerManager.prepare()
         showingLocation = location
         showingThread = Thread.currentThread()
         try readerManager.maybeRefreshBlocking()
-        finally showingThread = null
+        finally
+          showingThread = null
+          readerManager.discardPrepared()
         completeListeners(ticket)
     catch
       case e: AlreadyClosedException if isClosed.get => throw e
       case NonFatal(e) =>
         logger.warn(s"Refreshing $shardId ($source) failed; the shown reader stays", e)
-        retryLater()
+        retryForListenersBefore(ticket)
 
   /** A blocking refresh for waiting listeners, on the refresh pool, unless one is queued and has not yet begun: that
     * one begins after every listener added so far, so it covers them. At most one is queued per shard, so listeners
@@ -499,8 +511,8 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   /** The readers Elasticsearch searches: each reader of `inner`, its soft deletes applied, wrapped in an
     * `ElasticsearchDirectoryReader`, as `ReadOnlyEngine` wraps its reader. A refresh shows `inner`'s reader (which
-    * `poll` has refreshed) if it changed, wrapped and warmed first. Each wrapper owns one reference to the reader of
-    * `inner` it wraps, released when it closes. Closing closes `inner`
+    * `poll` has refreshed) if it changed, wrapped and warmed first, by `prepare`, before the refresh begins. Each
+    * wrapper owns one reference to the reader of `inner` it wraps, released when it closes. Closing closes `inner`
     */
   private final class SearchReaderManager(inner: AspenNrtReaderManager)
       extends ReferenceManager[ElasticsearchDirectoryReader]:
@@ -519,15 +531,43 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     private def unwrap(reader: ElasticsearchDirectoryReader): DirectoryReader =
       reader.getDelegate.asInstanceOf[FilterDirectoryReader].getDelegate
 
-    override protected def refreshIfNeeded(old: ElasticsearchDirectoryReader): ElasticsearchDirectoryReader =
+    /** The reader the next refresh shows, made by `prepare`; only the refresh thread, under `refreshLock`, uses it */
+    private var prepared: ElasticsearchDirectoryReader = null
+
+    /** Makes the reader the next refresh shows, if `inner`'s differs from the shown one: wrapped (which reads the soft
+      * deletes, through Aspen) and warmed. Everything that can fail happens here, before the refresh, so a failure
+      * reaches no refresh listener (Lucene would run them even for a failed refresh, and Elasticsearch's
+      * `RefreshListeners` would complete the locations they wait for)
+      */
+    def prepare(): Unit =
+      discardPrepared()
       val next = inner.acquire()
-      if next.eq(unwrap(old)) then
-        inner.release(next)
-        null
+      val old = acquire()
+      val same =
+        try next.eq(unwrap(old))
+        finally release(old)
+      if same then inner.release(next)
       else
+        try beforeWrap()
+        catch
+          case e: Throwable =>
+            inner.release(next)
+            throw e
         val wrapped = wrap(next)
         warm(wrapped)
-        wrapped
+        prepared = wrapped
+
+    /** Releases a prepared reader no refresh took (its refresh did not run) */
+    def discardPrepared(): Unit =
+      val p = prepared
+      prepared = null
+      if p != null then p.decRef()
+
+    /** The reader `prepare` made, or null: cannot fail */
+    override protected def refreshIfNeeded(old: ElasticsearchDirectoryReader): ElasticsearchDirectoryReader =
+      val p = prepared
+      prepared = null
+      p
 
     override protected def decRef(reference: ElasticsearchDirectoryReader): Unit = reference.decRef()
 

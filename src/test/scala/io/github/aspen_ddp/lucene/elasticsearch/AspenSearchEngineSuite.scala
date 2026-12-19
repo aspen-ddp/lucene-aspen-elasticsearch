@@ -295,6 +295,42 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         finally search.close()
       finally primary.close()
 
+  atest("a refresh that keeps its reader behind schedules no retry for listeners added while it ran"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        val gate = new Semaphore(0)
+        @volatile var gating = true
+        try
+          val begun = new AtomicInteger()
+          engine.beforeAspenRefresh = () =>
+            begun.incrementAndGet()
+            if gating then gate.acquire()
+          engine.keptBehind = () => begun.get == 1
+          val held = Future(blocking(search.refresh("held")))(using ExecutionContext.global)
+          waitUntil(30.seconds)(gate.hasQueuedThreads)
+          // Added while the first refresh runs, it queues its own refresh, which covers it
+          val waiting = listen(search, 1L)
+          gate.release()
+          Await.result(held, 30.seconds)
+          // The listener's refresh is held past the retry delay (with a margin of 500 ms): a retry scheduled by the
+          // first refresh would queue a third
+          waitUntil(30.seconds)(begun.get >= 2 && gate.hasQueuedThreads)
+          Thread.sleep(AspenSearchEngine.RetryDelay.millis + 500)
+          gating = false
+          gate.release()
+          waiting.get(30, TimeUnit.SECONDS)
+          Thread.sleep(AspenSearchEngine.RetryDelay.millis + 500)
+          begun.get shouldBe 2
+        finally
+          gating = false
+          gate.release(100)
+          search.close()
+      finally primary.close()
+
   atest("a refresh that keeps its reader behind a newer point completes no term listener, and is retried"):
     onPair: p =>
       val primary = p.primary.openEngine()
@@ -348,6 +384,35 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           fired.isDone shouldBe false
           count(search) shouldBe 1
           engine.keptBehind = real
+          maybeRefresh(search)
+          fired.get(30, TimeUnit.SECONDS) shouldBe false
+          count(search) shouldBe 2
+        finally search.close()
+      finally primary.close()
+
+  atest("a refresh whose reader fails to be wrapped, after Aspen's poll succeeded, completes no wait_for location " +
+      "listener"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val listeners = new RefreshListeners(() => 1000, () => (),
+          LogManager.getLogger(classOf[AspenSearchEngineSuite]), new ThreadContext(Settings.EMPTY), new MeanMetric())
+        val search = p.replica.newSearchEngine(refreshListeners = Seq(listeners))
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          listeners.setCurrentRefreshLocationSupplier(() => search.getTranslogLastWriteLocation)
+          listeners.setCurrentProcessedCheckpointSupplier(() => search.getProcessedLocalCheckpoint)
+          listeners.setMaxIssuedSeqNoSupplier(() => search.getMaxSeqNo)
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          val fired = new CompletableFuture[java.lang.Boolean]()
+          listeners.addOrNotify(search.getTranslogLastWriteLocation, b => fired.complete(b): Unit) shouldBe false
+          // As reading the new point's soft deletes from Aspen would, once the poll found it
+          engine.beforeWrap = () => throw new IOException("Aspen unreachable")
+          maybeRefresh(search)
+          fired.isDone shouldBe false
+          count(search) shouldBe 1
+          engine.beforeWrap = () => ()
           maybeRefresh(search)
           fired.get(30, TimeUnit.SECONDS) shouldBe false
           count(search) shouldBe 2
