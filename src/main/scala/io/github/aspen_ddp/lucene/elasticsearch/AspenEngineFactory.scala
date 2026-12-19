@@ -15,15 +15,18 @@ import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
   * docs/superpowers/specs/2026-12-18-translog-design.md
   *
   * A search replica's config (not promotable to primary) gets an `AspenSearchEngine`, which reads the primary's index
-  * in place: it neither sets a lock token nor takes `write.lock`, so it never fences the primary
+  * in place: it neither sets a lock token nor takes `write.lock`, so it never fences the primary. So does a primary
+  * being handed off to a relocation target (its store marked in `AspenHandoffs`): `IndexShard.resetEngine` swaps its
+  * primary engine for that search engine, whose writer-mode directory it never writes through
   */
 final class AspenEngineFactory extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
-    * replica's engine is opened as is
+    * replica's engine, or a handed-off primary's, is opened as is
     */
   override def newReadWriteEngine(config: EngineConfig): Engine =
-    if config.isPromotableToPrimary then newPrimaryEngine(config) else new AspenSearchEngine(config)
+    if AspenHandoffs.isMarked(config.getStore) || !config.isPromotableToPrimary then new AspenSearchEngine(config)
+    else newPrimaryEngine(config)
 
   private def newPrimaryEngine(config: EngineConfig): Engine =
     val dir = AspenTranslogProvider.aspenDirectoryOf(config.getStore)

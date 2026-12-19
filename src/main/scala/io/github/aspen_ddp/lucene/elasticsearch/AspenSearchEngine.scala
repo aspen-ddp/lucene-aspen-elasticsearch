@@ -33,6 +33,11 @@ import scala.util.control.NonFatal
   * onto Elasticsearch's `Engine`, answering each operation it cannot perform as `ReadOnlyEngine` does, but for force
   * merges, which are no-ops: the primary merges, and the replica shows the merged segments at its next refresh.
   *
+  * A primary handed off to a relocation target (its store marked in `AspenHandoffs`) gets this engine too, through
+  * `IndexShard.resetEngine`, and keeps serving searches until it is removed. It runs on the primary's writer-mode
+  * directory, which it only reads, as on a replica's. It refuses writes with `AlreadyClosedException`, so
+  * Elasticsearch retries them on the new primary, where a replica refuses them with `UnsupportedOperationException`.
+  *
   * Readers are wrapped as `ReadOnlyEngine` wraps them (soft deletes applied, then `ElasticsearchDirectoryReader`), by a
   * `ReferenceManager` over the Aspen manager that both searcher scopes use, warmed with the config's warmer before they
   * are shown, and on which the config's internal and external refresh listeners are wired. `refresh` refreshes it
@@ -65,6 +70,9 @@ import scala.util.control.NonFatal
   */
 final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   import AspenSearchEngine.*
+
+  /** Whether the engine is a handed-off primary's (its store marked in `AspenHandoffs` as it was opened) */
+  private val handedOff = AspenHandoffs.isMarked(config.getStore)
 
   /** Tests: runs as each refresh begins to read Aspen; an exception fails that refresh */
   @volatile private[elasticsearch] var beforeAspenRefresh: () => Unit = () => ()
@@ -340,12 +348,19 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
   override def trimOperationsFromTranslog(belowTerm: Long, aboveSeqNo: Long): Unit = ()
 
-  override def index(index: Engine.Index): Engine.IndexResult = throw new UnsupportedOperationException(NoOperations)
+  override def index(index: Engine.Index): Engine.IndexResult = throw noOperations()
 
-  override def delete(delete: Engine.Delete): Engine.DeleteResult =
-    throw new UnsupportedOperationException(NoOperations)
+  override def delete(delete: Engine.Delete): Engine.DeleteResult = throw noOperations()
 
-  override def noOp(noOp: Engine.NoOp): Engine.NoOpResult = throw new UnsupportedOperationException(NoOperations)
+  override def noOp(noOp: Engine.NoOp): Engine.NoOpResult = throw noOperations()
+
+  /** What a write is refused with: on a handed-off primary, `AlreadyClosedException`, which Elasticsearch takes as the
+    * shard not being available and retries on the primary its cluster state then names; on a search replica, which
+    * never receives operations, `UnsupportedOperationException`
+    */
+  private def noOperations(): RuntimeException =
+    if handedOff then new AlreadyClosedException(s"$shardId was handed off to a relocation target: it takes no writes")
+    else new UnsupportedOperationException(NoOperations)
 
   override def isTranslogSyncNeeded: Boolean = false
 

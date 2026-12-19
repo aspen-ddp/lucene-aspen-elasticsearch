@@ -81,6 +81,11 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
     /** Whether a failed publish waits for the next refresh to publish again */
     def retryPending: Boolean = retry && !stopping
 
+    /** Whether the last refresh published the writer's point: publishing has not stopped, the publisher is built, and
+      * no publish failed since (no retry pending)
+      */
+    def published: Boolean = !stopping && !retry && synchronized(publisher != null)
+
     /** Built at the first refresh once translog recovery is done; null until then. Guarded by `this` */
     private var publisher: AspenNrtPublisher = null
 
@@ -145,6 +150,20 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
   override def failEngine(reason: String, failure: Exception): Unit =
     closePublisher()
     super.failEngine(reason, failure)
+
+  /** Readies the engine for `IndexShard.resetEngine` to swap it for an `AspenSearchEngine`, as the primary is
+    * handed off to a relocation target (`AspenHandoffs`): flushes, which commits the writer, and refreshes, which
+    * publishes its point, so the commit and the published point hold every operation and the target starts with
+    * nothing to replay. Fails `IllegalStateException` if a publish failed and waits to be retried, or nothing is
+    * published yet (translog recovery pending): the search engine would then show less than the writer holds. Runs
+    * with operations blocked
+    */
+  override def prepareForEngineReset(): Unit =
+    flush(true, true)
+    refresh("prepare-for-engine-reset")
+    if publishing == null || !publishing.published then
+      throw new IllegalStateException(
+        s"cannot hand off: the last refresh of $shardId did not publish its point to Aspen; retry once it has")
 
   /** `InternalEngine`'s, or a failed publish waits to be retried: a primary with nothing new to show would otherwise
     * skip its scheduled refreshes, and its replicas would lag until the next write

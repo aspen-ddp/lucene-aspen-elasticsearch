@@ -77,10 +77,12 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     AspenStoreSettings.check(settings)
     if AspenStoreSettings.Enabled.get(settings) then
       // A shard closed while its directory's open is pending (its recovery holding the store open): the open must not
-      // create the shard's Aspen index, and the recovery should end now (`AspenPendingDirectory.abandon`)
+      // create the shard's Aspen index, and the recovery should end now (`AspenPendingDirectory.abandon`). A closing
+      // shard's hand-off mark is forgotten (`AspenHandoffs`)
       indexModule.addIndexEventListener(new IndexEventListener:
         override def beforeIndexShardClosed(shardId: ShardId, shard: IndexShard, settings: Settings): Unit =
           Option(shard).foreach: s =>
+            AspenHandoffs.clear(s.store())
             FilterDirectory.unwrap(s.store().directory()) match
               case pending: AspenPendingDirectory => pending.abandon()
               case _ => ())

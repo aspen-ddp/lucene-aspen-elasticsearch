@@ -135,7 +135,9 @@ explains each in full.
   nothing depends on it: its holds are in the writer and vanish with it. The primary never skips a scheduled refresh for
   search idleness (`allowSearchIdleOptimization` is false, as for the stateless indexing engine): its idleness counts
   only searches on the primary, while its replicas show only what it publishes, so an idle primary would leave them
-  behind for good.
+  behind for good. For a primary relocation's hand-off, `prepareForEngineReset` flushes and refreshes, and refuses
+  (`IllegalStateException`) while a publish waits to be retried or nothing is published yet, so the source never
+  swaps its engine with a refresh its replicas and the target cannot see.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -199,7 +201,13 @@ explains each in full.
   over the network, where it would refresh shard 0; Elasticsearch's callers run it through the node client on their own
   node, and the hop to the primary's node is the shard refresh, which carries the whole shard id (`AspenReplicaSuite`
   checks both, with a replica of shard 1 on another node than its primary). Realtime get and multi-get need nothing:
-  Elasticsearch already reads them through the primary for a search replica.
+  Elasticsearch already reads them through the primary for a search replica. A primary being handed off to a
+  relocation target gets this engine too: its store marked in `AspenHandoffs` (in memory, by `Store` identity, cleared
+  as the shard closes), `AspenEngineFactory` opens a search engine for it, so `IndexShard.resetEngine` closes its
+  `IndexWriter` and releases `write.lock`, which `AspenHandoffs.confirmReleased` confirms by taking and releasing it
+  through the store's directory (lucene-aspen lets a directory retake a fence its own instance kept after a failed
+  release). It reads the primary's writer-mode directory as a replica reads its own, and refuses writes with
+  `AlreadyClosedException`, which Elasticsearch takes as the shard not being available and retries.
 - **Replica moves (implemented, stage 3).** A search replica moves like any shard (a reroute `move`, an exclusion
   filter, the balancer, a node replacement): its relocation target recovers through
   `TransportAspenReplicaRecoveryAction` as a first replica does, opening the index in place and copying nothing
