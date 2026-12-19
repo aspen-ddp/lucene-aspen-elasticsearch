@@ -266,14 +266,21 @@ explains each in full.
     reads the primary's engine directly, or, through a search replica, from the primary's node
     (`getFromTranslog`): the handed-off search engine refuses all three with `AlreadyClosedException`, so `_update`
     is retried at the next cluster state, a get on the source moves on to another copy, and a replica's get from the
-    translog is retried at the next cluster state, reaching the target once it is started. A non-realtime get and
-    searches still answer from the source's point. Tested by holding the target's recovery once the source replied
-    (`AspenRelocationFailureSuite`): a write, an `_update` and realtime gets on the source and through a replica wait
-    in the window, then succeed with the latest values.
+    translog is retried at the next cluster state, reaching the target once it is started. A realtime get pinned to
+    the source (`preference=_only_nodes:<source>`) has no other copy to move on to: it fails with
+    `NoShardAvailableActionException` in the window, which the client sees (Elasticsearch does not retry it), the one
+    exception to the rule above. A non-realtime get and searches still answer from the source's point. Tested by
+    holding the target's recovery once the source replied (`AspenRelocationFailureSuite`): a write, an `_update` and
+    realtime gets on the source and through a replica wait in the window, then succeed with the latest values.
   - The hand-off is bounded: the source's writes are frozen until the target replies, so the source sends it with
     `indices.recovery.internal_action_timeout` (15 minutes by default, as for peer recovery's own internal requests).
     A target that is connected but never answers then fails the source shard like any other failure after the swap,
-    and the primary returns at a higher term.
+    and the primary returns at a higher term. The bound starts once `relocated` holds every permit: before that,
+    `relocated` waits for the operations in flight to release theirs (up to 30 minutes, after which Elasticsearch
+    fails the shard). A stock peer recovery runs that wait inside its `CancellableThreads`, so cancelling the recovery
+    interrupts it; the hand-off's start handler is not on such a thread, so a cancel does not cut the wait short. It
+    matters only when an operation in flight is itself stuck (a write waiting on an unreachable Aspen, say): the
+    relocation waits for it, as it would for any in-flight operation.
 - **Aborted relocations and failover (implemented, stage 3).** How a primary relocation ends when it fails
   (`AspenRelocationFailureSuite`):
   - Before the swap (the start refused, `prepareForHandoff` refusing): nothing was released. `relocated` aborts and
@@ -283,8 +290,11 @@ explains each in full.
     source fails the shard before `relocated` hears of it, and Elasticsearch fails the relocation target with it. The
     primary returns at a higher term (one higher when it is placed in the same allocation round), takes `write.lock` at
     once from any holder at the old term, and replays the translog: every acknowledged document is there. A failed
-    release (`confirmReleased` throwing) fails the shard before any hand-off is sent, so the target never takes, nor
-    waits for, a lock the source may still hold. Failing rather than reopening a writer on the source is deliberate: the
+    release of the writer's lock as the old engine closes is only logged (by `InternalEngine`): `confirmReleased` then
+    takes the fence the source's directory left unreleased again at once (lucene-aspen lets an instance retake its own
+    fence when it holds no live lock of that name) and releases it, and the move goes on. A failed release in
+    `confirmReleased` itself fails the shard before any hand-off is sent, so the target never takes, nor waits for, a
+    lock the source may still hold. Failing rather than reopening a writer on the source is deliberate: the
     source would take `write.lock` at the same term, waiting the directory's `lockWait` under `engineMutex` if the
     target held it; failing costs a failover's few seconds, only on a hand-off aborted after the swap.
   - The late cancel: `relocated` checks the relocation once more under the shard's mutex after the hand-off succeeded

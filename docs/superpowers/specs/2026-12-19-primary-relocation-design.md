@@ -257,8 +257,10 @@ In-process cluster suites (`TestCluster`), against the in-memory Aspen system:
 - Closing or deleting the index during a relocation, before and after the swap: no lock left held, no hang.
 - The relocation cancelled between the target's success and `relocated`'s final check: the source fails the shard,
   and a write queued during the hand-off is retried and acknowledged, not failed.
-- A failed release on the source (a test hook making the old engine's lock release fail): the source fails the shard
-  without sending the hand-off, and the target never waits for the lock.
+- A failed release on the source (lucene-aspen's release hook, leaving the real state of a release that never reached
+  Aspen): when the old engine's release fails, `confirmReleased` retakes and releases the lock and the move goes on;
+  when `confirmReleased`'s own release fails too, the source fails the shard without sending the hand-off, and the
+  target never waits for the lock.
 - Failover meets relocation (see "Failover").
 - A non-Aspen index on the same cluster still relocates by peer recovery, copying files.
 
