@@ -241,7 +241,10 @@ explains each in full.
     primary mode and releases its permits, and peer recovery marks the target's recovery done.
   - From the mark on, any failure on the source (the swap, the release, the hand-off refused or lost) fails the source
     shard (`failShard`) before `relocated` hears of it: the source cannot tell whether the target took the lock, so the
-    cluster reallocates the primary at a higher term, which takes it from either.
+    cluster reallocates the primary at a higher term, which takes it from either. Should `relocated` itself fail after
+    a successful hand-off (its last check under the shard's mutex finds the relocation cancelled or the shard closing,
+    and it puts the source back in primary mode), the plugin's outer listener fails the swapped source too, before
+    replying; each source is failed once.
   - The source answers searches from its search engine until the cluster state removes it; writes that reach it after
     the swap are refused with `AlreadyClosedException`, which Elasticsearch retries on the primary the cluster state
     then names. Search replicas need nothing: the primary context carries them into the target's replication group,

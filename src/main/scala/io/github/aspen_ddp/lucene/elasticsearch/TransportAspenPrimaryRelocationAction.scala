@@ -15,6 +15,8 @@ import org.elasticsearch.tasks.{Task, TaskId}
 import org.elasticsearch.threadpool.ThreadPool
 import org.elasticsearch.transport.{AbstractTransportRequest, TransportRequestOptions, TransportService}
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 /** Relocates the primary of an Aspen index copy-free: the source hands its Aspen index over to the target, which opens
   * it in place, at the same primary term. The fork sends a primary relocation on a store declaring
   * `sharesStoreAcrossCopies` (`AspenDirectoryFactory`) to `StatelessPrimaryRelocationAction`, run on the target node;
@@ -42,6 +44,9 @@ import org.elasticsearch.transport.{AbstractTransportRequest, TransportRequestOp
   *      unchanged term as its token and takes the released `write.lock` at once) and activates the primary context;
   *      its reply completes the hand-off, and Elasticsearch takes the source out of primary mode. A failed reply fails
   *      the source shard first.
+  *   1. If `relocated` still fails after a successful hand-off (its last check finds the relocation cancelled or the
+  *      shard closing, and it puts the source back in primary mode), the source, swapped, is failed before the
+  *      failure is answered: a primary whose engine refuses every write must not stay in place.
   *
   * The source keeps answering searches with its search engine until the cluster state removes it; writes reaching it
   * later are retried on the target (its engine refuses them with `AlreadyClosedException`). Nothing is copied:
@@ -93,14 +98,24 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
           throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
             s"${request.targetNode.descriptionWithoutAttributes}: $routing")
+        val failed = new AtomicBoolean()
+        // `relocated` can still fail after the hand-off succeeded: its last check under the shard's mutex finds the
+        // relocation cancelled or the shard closing, puts the source back in primary mode and releases the permits.
+        // A swapped source (its store marked) then has a search engine and may have lost write.lock to the target, so
+        // it is failed here, before the reply; once only, as the hand-off's own failures already fail it
+        val outer = ll.delegateResponse((l2: ActionListener[ActionResponse.Empty], e: Exception) =>
+          if AspenHandoffs.isMarked(shard.store()) then
+            failOnce(shard, failed, "the primary relocation failed after the engine swap", e)
+          l2.onFailure(e))
         shard.relocated(request.targetNode.getId, request.targetAllocationId,
           (context: ReplicationTracker.PrimaryContext, handedOff: ActionListener[Void]) =>
-            handOff(task, request, shard, context, handedOff),
-          ll.map((_: Void) => ActionResponse.Empty.INSTANCE))))
+            handOff(task, request, shard, failed, context, handedOff),
+          outer.map((_: Void) => ActionResponse.Empty.INSTANCE))))
 
   /** On the source, with every operation permit held: prepares, swaps the engine, then sends the hand-off */
   private def handOff(task: Task, request: StatelessPrimaryRelocationAction.Request, shard: IndexShard,
-                      context: ReplicationTracker.PrimaryContext, listener: ActionListener[Void]): Unit =
+                      failed: AtomicBoolean, context: ReplicationTracker.PrimaryContext,
+                      listener: ActionListener[Void]): Unit =
     // Before the swap: a failure here aborts the relocation, and the source keeps its writer
     shard.withEngine[Unit]:
       case primary: AspenPrimaryEngine => primary.prepareForHandoff()
@@ -110,8 +125,7 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
     val failing = new ActionListener[Void]:
       override def onResponse(v: Void): Unit = listener.onResponse(v)
       override def onFailure(e: Exception): Unit =
-        try shard.failShard("the primary hand-off failed after the engine swap", e)
-        catch case inner: Exception => e.addSuppressed(inner)
+        failOnce(shard, failed, "the primary hand-off failed after the engine swap", e)
         listener.onFailure(e)
     try
       val store = shard.store()
@@ -158,6 +172,12 @@ object TransportAspenPrimaryRelocationAction:
   val HandoffAction = "internal:index/shard/recovery/aspen_primary_relocation/handoff"
 
   private val log = LogManager.getLogger(classOf[TransportAspenPrimaryRelocationAction])
+
+  /** Fails `shard` for `e` unless `failed` says it already was; a failure to fail it is added to `e` */
+  private def failOnce(shard: IndexShard, failed: AtomicBoolean, reason: String, e: Exception): Unit =
+    if failed.compareAndSet(false, true) then
+      try shard.failShard(reason, e)
+      catch case inner: Exception => e.addSuppressed(inner)
 
   private def checkAllocation(shard: IndexShard, shardId: ShardId, requested: String): Unit =
     val allocationId = shard.routingEntry().allocationId().getId
