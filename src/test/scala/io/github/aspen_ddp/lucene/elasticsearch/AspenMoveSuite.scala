@@ -100,8 +100,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
 
   atest("the same with a search replica: the replica finds every document, wait_for reaches it"):
     withAspenCluster(3): cluster =>
-      // The replica polls Aspen once a refresh interval, so wait_for returns within one: 200 ms rather than 1 s
-      create(cluster, "moved", aspenIndex(1, "index.number_of_replicas" -> "1", "index.refresh_interval" -> "200ms"))
+      create(cluster, "moved", aspenIndex(1, "index.number_of_replicas" -> "1"))
       val source = cluster.nodeOf("moved", 0)
       val replica = shardsOf(cluster, "moved").find(!_.primary).map(s =>
         cluster.running.find(cluster.nodeId(_) == s.currentNodeId).get).get

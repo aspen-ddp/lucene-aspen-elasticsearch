@@ -115,6 +115,7 @@ object AspenClusterOps:
   /** Indexes one document after another (ids `w0`, `w1`, ...) into `index` through node `node`'s client (no refresh)
     * until stopped, recording each acknowledged id and each failure. With `stopOnFailure` it stops at the first
     * failure, which the test reports; without, it goes on (a failover may fail a write: only acknowledged ones count).
+    * One write at a time, 10 ms apart.
     * Run by `indexing`, which stops it
     */
   final class Indexer(cluster: TestCluster, index: String, node: Int, stopOnFailure: Boolean):
@@ -133,7 +134,9 @@ object AspenClusterOps:
             .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE).get(TestCluster.timeValue(TestCluster.Timeout))
           acked.add(id)
         catch case e: Exception => failures.add(e)
-        i += 1): Runnable, s"indexer-$index")
+        i += 1
+        // Paced, so that it does not starve the rest of the test run's parallel suites of CPU
+        Thread.sleep(10)): Runnable, s"indexer-$index")
     thread.start()
 
     /** Waits until at least `n` more documents are acknowledged */
