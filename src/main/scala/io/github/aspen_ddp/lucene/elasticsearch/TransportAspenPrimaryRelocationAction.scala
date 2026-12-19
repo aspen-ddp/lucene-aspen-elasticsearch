@@ -98,6 +98,7 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
           throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
             s"${request.targetNode.descriptionWithoutAttributes}: $routing")
+        beforeRelocated(request.shardId)
         val failed = new AtomicBoolean()
         // `relocated` can still fail after the hand-off succeeded: its last check under the shard's mutex finds the
         // relocation cancelled or the shard closing, puts the source back in primary mode and releases the permits.
@@ -132,19 +133,23 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
       AspenHandoffs.mark(store)
       shard.resetEngine(_ => ())
       AspenHandoffs.confirmReleased(store)
+      beforeHandoff(request.shardId)
       val handoff = AspenHandoffRequest(request.recoveryId, request.shardId,
         targetInSync(context, shard.routingEntry().allocationId().getId, request.targetAllocationId),
         clonedLeases(shard, request.targetNode.getId))
       log.debug("{}: handing the primary off to {}", request.shardId, request.targetNode.descriptionWithoutAttributes)
       transportService.sendChildRequest(request.targetNode, HandoffAction, handoff, task,
         TransportRequestOptions.EMPTY, new ActionListenerResponseHandler[ActionResponse.Empty](
-          failing.map((_: ActionResponse.Empty) => (null: Void)), (_: StreamInput) => ActionResponse.Empty.INSTANCE,
+          failing.map((_: ActionResponse.Empty) =>
+            afterHandoffReply(request.shardId)
+            (null: Void)), (_: StreamInput) => ActionResponse.Empty.INSTANCE,
           threadPool.generic()))
     catch case e: Exception => failing.onFailure(e)
 
   /** On the target: opens the handed-over primary and activates its context */
   private def receiveHandoff(request: AspenHandoffRequest, listener: ActionListener[ActionResponse.Empty]): Unit =
     ActionListener.run(listener, (l: ActionListener[ActionResponse.Empty]) =>
+      onHandoffReceived(request.shardId)
       val recoveryRef = peerRecoveryTargetService.getRecoveryRef(request.recoveryId, request.shardId)
       val done = ActionListener.runBefore(l, () => recoveryRef.close())
       ActionListener.run(done, (d: ActionListener[ActionResponse.Empty]) =>
@@ -158,10 +163,12 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
           val state = target.state()
           state.setStage(RecoveryState.Stage.VERIFY_INDEX)
           state.setStage(RecoveryState.Stage.TRANSLOG)
+          beforeTargetOpen(request.shardId)
           shard.openEngineAndSkipTranslogRecovery()
           state.getIndex.setFileDetailsComplete()
           state.setStage(RecoveryState.Stage.FINALIZE)
           shard.activateWithPrimaryContext(request.primaryContext)
+          afterTargetActivated(request.shardId)
           ActionResponse.Empty.INSTANCE)))))
 
 object TransportAspenPrimaryRelocationAction:
@@ -170,6 +177,34 @@ object TransportAspenPrimaryRelocationAction:
 
   /** Handled on the target: the source has released the primary; open it with the given context */
   val HandoffAction = "internal:index/shard/recovery/aspen_primary_relocation/handoff"
+
+  // Hooks are JVM-wide, and suites run in parallel in one JVM: each gets the shard, so a test acts on its own only
+
+  /** Tests: runs on the source as a start request is accepted, before `IndexShard.relocated`; an exception aborts the
+    * relocation before anything was blocked or released
+    */
+  @volatile private[elasticsearch] var beforeRelocated: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the source once the release is confirmed, before the hand-off is sent; an exception fails the
+    * hand-off after the swap
+    */
+  @volatile private[elasticsearch] var beforeHandoff: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the source once the target's reply arrives, before the hand-off's listener completes; an
+    * exception fails the hand-off after the swap
+    */
+  @volatile private[elasticsearch] var afterHandoffReply: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the target as a hand-off request arrives; an exception fails it */
+  @volatile private[elasticsearch] var onHandoffReceived: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the target before it opens the handed-over engine; an exception fails the hand-off */
+  @volatile private[elasticsearch] var beforeTargetOpen: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the target once its engine is open and the primary context active, before it replies; an exception
+    * fails the reply
+    */
+  @volatile private[elasticsearch] var afterTargetActivated: ShardId => Unit = _ => ()
 
   private val log = LogManager.getLogger(classOf[TransportAspenPrimaryRelocationAction])
 

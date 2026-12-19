@@ -249,6 +249,33 @@ explains each in full.
     the swap are refused with `AlreadyClosedException`, which Elasticsearch retries on the primary the cluster state
     then names. Search replicas need nothing: the primary context carries them into the target's replication group,
     and they read what the target publishes. `_recovery` shows 0 files and 0 bytes for the target (`AspenMoveSuite`).
+- **Aborted relocations and failover (implemented, stage 3).** How a primary relocation ends when it fails
+  (`AspenRelocationFailureSuite`):
+  - Before the swap (the start refused, `prepareForHandoff` refusing): nothing was released. `relocated` aborts and
+    releases the permits; the source keeps its `AspenPrimaryEngine` and its writer, at the same term, and goes on
+    taking writes. Elasticsearch fails the target's recovery and may try the move again, as for any recovery.
+  - After the swap (the release failing, the target failing to open, the hand-off or its reply lost): the source fails
+    the shard before `relocated` hears of it, and Elasticsearch fails the relocation target with it. The primary
+    returns at a higher term (one higher when it is placed in the same allocation round), takes `write.lock` at once
+    from any holder at the old term, and replays the translog: every acknowledged document is there. A failed release
+    (`confirmReleased` throwing) fails the shard before any hand-off is sent, so the target never takes, nor waits
+    for, a lock the source may still hold. Failing rather than reopening a writer on the source is deliberate: the
+    source would take `write.lock` at the same term, waiting the directory's `lockWait` under `engineMutex` if the
+    target held it; failing costs a failover's few seconds, only on a hand-off aborted after the swap.
+  - The late cancel: `relocated` checks the relocation once more under the shard's mutex after the hand-off succeeded
+    (`verifyRelocatingState`). If the relocation was cancelled meanwhile, it puts the source back in primary mode and
+    releases the permits before the plugin's outer listener can fail the shard, so writes queued during the hand-off
+    run on the source's search engine. It refuses each with `AlreadyClosedException`, a shard-not-available failure
+    that the replication layer retries on the primary the next cluster state names, bulk items included; the outer
+    listener then fails the shard, and the queued write is acknowledged by the primary returned at a higher term
+    (tested with a bulk request queued during the hand-off and a reroute `cancel` in the gap). No fork change is
+    needed for this gap.
+  - Closing or deleting the index mid-relocation, before or after the swap, never hangs: a close waiting for the
+    source's permits proceeds once the hand-off ends; the closed shards take `write.lock` without waiting; the
+    reopened index has every document; a deleted index leaves no Aspen index.
+  - Failover meets relocation: the target's node lost right after the move fails over from the target, the source's
+    node lost mid-relocation (after the swap) fails both; either way the primary returns at a higher term with every
+    acknowledged document.
 - **Allocation (implemented, stage 2; moves since stage 3).** The `aspen` existing-shards allocator, which declines
   every shard so the balancer places it on any eligible node at once. No decider of the plugin's: Elasticsearch's own
   keep their rules (a primary being snapshotted stays, the throttling deciders bound concurrent relocations, the disk
@@ -581,11 +608,13 @@ failing, nothing released). They cover the settings and refusals, creation, inde
 crashed: no failed allocation and no `write.lock` wait), lost primaries, primary moves (`AspenMoveSuite`: a reroute
 `move` while a client indexes, with a search replica, an exclusion filter, rebalancing, a node replacement, twice in a
 row, `refresh_interval` -1, a realtime get after the move, searches during the hand-off, and a plain index still
-copying files), closed indices, deletion (unassigned shards, closed indices, master failover, a straggler's lease;
-and, in unit suites over the in-memory system, the cleaner's deletion steps: unforced retries, the forced delete,
-backoff, stopping on losing mastership), an empty primary forced while the crashed holder's lease lives, snapshots
-and restores, and no Aspen call on the cluster applier thread (`AspenApplierSuite`, through a recorder on every
-directory call and open of the test system).
+copying files), aborted relocations and failover meeting relocation (`AspenRelocationFailureSuite`, through test hooks
+on `TransportAspenPrimaryRelocationAction` and a failing `write.lock` release in the test plugin's directories),
+closed indices, deletion (unassigned shards, closed indices, master failover, a straggler's lease; and, in unit suites
+over the in-memory system, the cleaner's deletion steps: unforced retries, the forced delete, backoff, stopping on
+losing mastership), an empty primary forced while the crashed holder's lease lives, snapshots and restores, and no
+Aspen call on the cluster applier thread (`AspenApplierSuite`, through a recorder on every directory call and open of
+the test system).
 
 ## Key trade-offs
 

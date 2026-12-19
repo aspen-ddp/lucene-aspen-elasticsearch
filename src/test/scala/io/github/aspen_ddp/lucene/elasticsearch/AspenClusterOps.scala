@@ -1,14 +1,19 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.index.IndexRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.cluster.routing.ShardRouting
+import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.shard.IndexShard
+import org.elasticsearch.indices.IndicesService
 import org.scalatest.Assertions.*
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** Operations the cluster suites share, on an Aspen index of `shards` shards and no replicas */
@@ -73,3 +78,28 @@ object AspenClusterOps:
   /** The `write.lock` waits node `i` has had so far */
   def lockWaits(cluster: TestCluster, i: Int): Int =
     TestAspenSystems.writeLockWaits(cluster.systemId.get, cluster.nodeName(i)).size
+
+  /** `index`'s primary term of shard `shard` */
+  def term(cluster: TestCluster, index: String, shard: Int = 0): Long =
+    cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).primaryTerm(shard)
+
+  /** Moves `index`'s shard `shard` from node `from` to node `to` by a reroute `move` */
+  def move(cluster: TestCluster, index: String, shard: Int, from: Int, to: Int): Unit =
+    val timeout = TestCluster.timeValue(TestCluster.Timeout)
+    val request = new ClusterRerouteRequest(timeout, timeout)
+      .add(new MoveAllocationCommand(index, shard, cluster.nodeName(from), cluster.nodeName(to)))
+    cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
+
+  /** Polls `condition` until it holds or `within` passes; whether it held */
+  def eventually(within: FiniteDuration)(condition: => Boolean): Boolean =
+    val deadline = System.nanoTime() + within.toNanos
+    var held = condition
+    while !held && System.nanoTime() < deadline do
+      Thread.sleep(50)
+      held = condition
+    held
+
+  /** Node `node`'s copy of `index`'s shard `shard` */
+  def shardOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): IndexShard =
+    cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
+      cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(shard)

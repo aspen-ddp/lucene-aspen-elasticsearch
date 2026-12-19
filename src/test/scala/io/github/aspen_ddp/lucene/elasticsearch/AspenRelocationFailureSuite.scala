@@ -1,0 +1,282 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
+import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
+import io.github.aspen_ddp.lucene.elasticsearch.TransportAspenPrimaryRelocationAction as Relocation
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
+import org.elasticsearch.action.bulk.BulkRequest
+import org.elasticsearch.action.index.IndexRequest
+import org.elasticsearch.cluster.metadata.ProjectId
+import org.elasticsearch.cluster.routing.allocation.command.CancelAllocationCommand
+import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.engine.Engine
+import org.elasticsearch.index.shard.ShardId
+
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.Await
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.{Failure, Try}
+
+/** Primary relocations that fail, and failover meeting relocation: aborted before the engine swap (the source keeps its
+  * writer), after it (the source fails the shard, the primary returns at a higher term), the hand-off's reply lost, the
+  * relocation cancelled between the target's reply and `relocated`'s last check (a write queued meanwhile is retried),
+  * a failed release, the index closed or deleted mid-relocation, and the source's or the target's node lost. Each test
+  * drives `TransportAspenPrimaryRelocationAction`'s test hooks, reset after it
+  */
+class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
+  private def timeout = TestCluster.timeValue(TestCluster.Timeout)
+
+  /** Holds the first thread that calls `hold` until `release` (at most a minute: a failing test never leaves a node's
+    * thread blocked for good; an interrupted or expired hold throws, failing the step it holds)
+    */
+  private final class Gate:
+    private val first = new AtomicBoolean()
+    private val reached = new CountDownLatch(1)
+    private val released = new CountDownLatch(1)
+
+    def hold(): Unit =
+      if first.compareAndSet(false, true) then
+        reached.countDown()
+        if !released.await(60, TimeUnit.SECONDS) then
+          throw new IllegalStateException("test: the gate was never released")
+
+    def release(): Unit = released.countDown()
+
+    def awaitReached(): Unit =
+      withClue("the gate was never reached: "):
+        reached.await(30, TimeUnit.SECONDS) shouldBe true
+
+  /** A hook that throws once, then does nothing; `calls` counts its calls */
+  private final class FailOnce(what: String):
+    val calls = new AtomicInteger()
+    def apply(): Unit =
+      if calls.incrementAndGet() == 1 then
+        throw new IllegalStateException(s"test: $what")
+
+  private def resetHooks(): Unit =
+    Relocation.beforeRelocated = _ => ()
+    Relocation.beforeHandoff = _ => ()
+    Relocation.afterHandoffReply = _ => ()
+    Relocation.onHandoffReceived = _ => ()
+    Relocation.beforeTargetOpen = _ => ()
+    Relocation.afterTargetActivated = _ => ()
+
+  /** A hook running `action` for `index`'s shards only: hooks are JVM-wide, and other suites relocate primaries in
+    * this JVM meanwhile
+    */
+  private def only(cluster: TestCluster, index: String)(action: => Unit): ShardId => Unit =
+    val uuid = cluster.indexUUID(index)
+    shardId =>
+      if shardId.getIndex.getUUID == uuid then
+        action
+
+  /** Runs `body` on a cluster of `nodes` nodes, the hooks reset after it */
+  private def withHooks[T](nodes: Int)(body: TestCluster => T) =
+    withAspenCluster(nodes): cluster =>
+      try body(cluster)
+      finally resetHooks()
+
+  private def refreshedCount(cluster: TestCluster, index: String): Long =
+    cluster.client(cluster.master).admin().indices().prepareRefresh(index).get()
+    count(cluster, index)
+
+  /** Creates `index` with one shard and documents 0 until `docs`; its primary's node and another, neither the master
+    * when `offMaster` (so that either may be crashed)
+    */
+  private def setUp(cluster: TestCluster, index: String, docs: Int, offMaster: Boolean = false): (Int, Int) =
+    create(cluster, index, aspenIndex(1))
+    waitForSettled(cluster, index)
+    indexDocs(cluster, index, 0 until docs)
+    if offMaster && cluster.nodeOf(index, 0) == cluster.master then
+      move(cluster, index, 0, cluster.master, cluster.running.find(_ != cluster.master).get)
+      waitForSettled(cluster, index)
+    val source = cluster.nodeOf(index, 0)
+    val target = cluster.running.find(n => n != source && (!offMaster || n != cluster.master)).get
+    (source, target)
+
+  /** Asserts no node waited for `write.lock` (each obtain took under a second, far below the 4 s `lockWait`) */
+  private def noLockWaits(cluster: TestCluster): org.scalatest.Assertion =
+    for n <- cluster.running do
+      withClue(s"${cluster.nodeName(n)}: "):
+        all(TestAspenSystems.writeLockWaits(cluster.systemId.get, cluster.nodeName(n))) should be < 1.second
+    succeed
+
+  /** Asserts the primary came back at `term` + 1 with every one of `docs` documents, and takes writes */
+  private def returnedAtHigherTerm(cluster: TestCluster, index: String, before: Long, docs: Int)
+      : org.scalatest.Assertion =
+    waitForSettled(cluster, index)
+    term(cluster, index) shouldBe before + 1
+    refreshedCount(cluster, index) shouldBe docs
+    indexDocs(cluster, index, docs until docs + 5)
+    count(cluster, index) shouldBe docs + 5
+
+  atest("aborted before the swap: the source stays primary and keeps writing"):
+    withHooks(2): cluster =>
+      val (source, target) = setUp(cluster, "aborted", 20)
+      val before = term(cluster, "aborted")
+      val refusals = new AtomicInteger()
+      Relocation.beforeRelocated = only(cluster, "aborted"):
+        refusals.incrementAndGet()
+        throw new IllegalStateException("test: relocation refused")
+      move(cluster, "aborted", 0, source, target)
+      eventually(30.seconds)(refusals.get >= 1) shouldBe true
+      waitForSettled(cluster, "aborted")
+      cluster.nodeOf("aborted", 0) shouldBe source
+      indexDocs(cluster, "aborted", 20 until 30)
+      count(cluster, "aborted") shouldBe 30
+      term(cluster, "aborted") shouldBe before
+      shardOn(cluster, source, "aborted").withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
+      AspenHandoffs.isMarked(shardOn(cluster, source, "aborted").store()) shouldBe false
+
+  atest("aborted after the swap: the source fails the shard, the primary returns at a higher term with every document"):
+    withHooks(2): cluster =>
+      val (source, target) = setUp(cluster, "swapped", 20)
+      val before = term(cluster, "swapped")
+      val refusal = FailOnce("the target refuses to open")
+      Relocation.beforeTargetOpen = only(cluster, "swapped")(refusal())
+      move(cluster, "swapped", 0, source, target)
+      eventually(30.seconds)(refusal.calls.get >= 1) shouldBe true
+      returnedAtHigherTerm(cluster, "swapped", before, 20)
+
+  atest("a hand-off reply that fails after the target opened"):
+    withHooks(2): cluster =>
+      val (source, target) = setUp(cluster, "unanswered", 20)
+      val before = term(cluster, "unanswered")
+      val handoffs = new AtomicInteger()
+      Relocation.beforeHandoff = only(cluster, "unanswered")(handoffs.incrementAndGet(): Unit)
+      val lost = FailOnce("the target's reply is lost")
+      Relocation.afterTargetActivated = only(cluster, "unanswered")(lost())
+      move(cluster, "unanswered", 0, source, target)
+      eventually(30.seconds)(lost.calls.get >= 1) shouldBe true
+      returnedAtHigherTerm(cluster, "unanswered", before, 20)
+      handoffs.get should be >= 1
+      noLockWaits(cluster)
+
+  atest("a write queued during a hand-off cancelled at the last moment is retried, not failed"):
+    withHooks(3): cluster =>
+      val (source, target) = setUp(cluster, "cancelled", 20)
+      val before = term(cluster, "cancelled")
+      val gate = Gate()
+      Relocation.afterHandoffReply = only(cluster, "cancelled")(gate.hold())
+      move(cluster, "cancelled", 0, source, target)
+      // The target has opened the primary and replied; the source still holds every permit
+      gate.awaitReached()
+      val queued = CompletableFuture.supplyAsync(() =>
+        cluster.client(source).bulk(new BulkRequest()
+          .add(new IndexRequest("cancelled").id("queued").source(Map[String, Any]("n" -> -1).asJava))).get())
+      Thread.sleep(500)
+      queued.isDone shouldBe false
+      // Kept off the target first, or the balancer would start the move again as the cancel fails the target,
+      // leaving the source relocating
+      cluster.client(cluster.master).admin().indices().prepareUpdateSettings("cancelled").setSettings(
+        Settings.builder().put("index.routing.allocation.exclude._name", cluster.nodeName(target))).get(timeout)
+      cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, new ClusterRerouteRequest(timeout,
+        timeout).add(new CancelAllocationCommand("cancelled", 0, cluster.nodeName(target), false,
+          ProjectId.DEFAULT))).get()
+      eventually(30.seconds)(!shardOn(cluster, source, "cancelled").routingEntry().relocating) shouldBe true
+      // `relocated`'s last check now finds the relocation cancelled
+      gate.release()
+      val response = queued.get(60, TimeUnit.SECONDS)
+      withClue(s"${response.buildFailureMessage()}: "):
+        response.hasFailures shouldBe false
+      returnedAtHigherTerm(cluster, "cancelled", before, 21)
+      cluster.client(cluster.master).prepareGet("cancelled", "queued").get(timeout).isExists shouldBe true
+
+  atest("a failed release fails the shard before any hand-off is sent"):
+    withHooks(2): cluster =>
+      val (source, target) = setUp(cluster, "unreleased", 20)
+      val before = term(cluster, "unreleased")
+      val received = new AtomicInteger()
+      Relocation.onHandoffReceived = only(cluster, "unreleased")(received.incrementAndGet(): Unit)
+      val failures = watchFailedAllocations(cluster, "unreleased")
+      TestAspenSystems.failNextWriteLockRelease(cluster.systemId.get, cluster.nodeName(source))
+      move(cluster, "unreleased", 0, source, target)
+      eventually(30.seconds)(!failures.isEmpty) shouldBe true
+      // Read as the master sees the source failed: the balancer may move the returned primary again later
+      received.get shouldBe 0
+      returnedAtHigherTerm(cluster, "unreleased", before, 20)
+      noLockWaits(cluster)
+
+  /** Closes `index` while a relocation of its primary is held at `gate`, which `hold` installs, then reopens it */
+  private def closeDuring(cluster: TestCluster, index: String, docs: Int, hold: Gate => Unit): Unit =
+    val source = cluster.nodeOf(index, 0)
+    val target = cluster.running.find(_ != source).get
+    val gate = Gate()
+    hold(gate)
+    move(cluster, index, 0, source, target)
+    gate.awaitReached()
+    val closed = cluster.client(cluster.master).admin().indices().prepareClose(index).execute()
+    Thread.sleep(1000)
+    gate.release()
+    closed.get(60, TimeUnit.SECONDS).isAcknowledged shouldBe true
+    cluster.waitForGreen(index)
+    resetHooks()
+    cluster.client(cluster.master).admin().indices().prepareOpen(index).get(timeout).isAcknowledged shouldBe true
+    waitForSettled(cluster, index)
+    refreshedCount(cluster, index) shouldBe docs
+    noLockWaits(cluster)
+
+  atest("closing the index mid-relocation, before and after the swap, then reopening it"):
+    withHooks(2): cluster =>
+      setUp(cluster, "closing", 20)
+      closeDuring(cluster, "closing", 20, gate => Relocation.beforeRelocated = only(cluster, "closing")(gate.hold()))
+      indexDocs(cluster, "closing", 20 until 30)
+      closeDuring(cluster, "closing", 30, gate => Relocation.beforeHandoff = only(cluster, "closing")(gate.hold()))
+      indexDocs(cluster, "closing", 30 until 40)
+      count(cluster, "closing") shouldBe 40
+
+  private def aspenIndexExists(name: String): Boolean =
+    Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds)) match
+      case Failure(_: NoSuchIndex) => false
+      case Failure(e) => throw e
+      case _ => true
+
+  atest("deleting the index mid-relocation leaves no Aspen index"):
+    withHooks(2): cluster =>
+      val (source, target) = setUp(cluster, "deleted", 20)
+      val name = AspenDirectoryFactory.indexName(cluster.indexUUID("deleted"), 0)
+      aspenIndexExists(name) shouldBe true
+      val gate = Gate()
+      Relocation.beforeHandoff = only(cluster, "deleted")(gate.hold())
+      move(cluster, "deleted", 0, source, target)
+      gate.awaitReached()
+      val deleted = cluster.client(cluster.master).admin().indices().prepareDelete("deleted").execute()
+      Thread.sleep(1000)
+      gate.release()
+      deleted.get(60, TimeUnit.SECONDS).isAcknowledged shouldBe true
+      eventually(30.seconds)(!aspenIndexExists(name) &&
+        AspenDeletions.get(cluster.state().metadata.getProject(ProjectId.DEFAULT)).pending.isEmpty) shouldBe true
+
+  atest("the target's node lost right after the move: failover from the target"):
+    withHooks(3): cluster =>
+      val (source, target) = setUp(cluster, "target-lost", 20, offMaster = true)
+      val before = term(cluster, "target-lost")
+      move(cluster, "target-lost", 0, source, target)
+      waitForSettled(cluster, "target-lost")
+      cluster.nodeOf("target-lost", 0) shouldBe target
+      indexDocs(cluster, "target-lost", 20 until 30)
+      cluster.crashNode(target)
+      waitForSettled(cluster, "target-lost")
+      term(cluster, "target-lost") should be > before
+      refreshedCount(cluster, "target-lost") shouldBe 30
+      indexDocs(cluster, "target-lost", 30 until 35)
+      count(cluster, "target-lost") shouldBe 35
+
+  atest("the source's node lost mid-relocation"):
+    withHooks(3): cluster =>
+      val (source, target) = setUp(cluster, "source-lost", 20, offMaster = true)
+      val before = term(cluster, "source-lost")
+      // Held after the swap: the source has released write.lock, the target has not taken it
+      val gate = Gate()
+      Relocation.beforeHandoff = only(cluster, "source-lost")(gate.hold())
+      move(cluster, "source-lost", 0, source, target)
+      gate.awaitReached()
+      try cluster.crashNode(source)
+      finally gate.release()
+      waitForSettled(cluster, "source-lost")
+      term(cluster, "source-lost") should be > before
+      refreshedCount(cluster, "source-lost") shouldBe 20
+      indexDocs(cluster, "source-lost", 20 until 25)
+      count(cluster, "source-lost") shouldBe 25

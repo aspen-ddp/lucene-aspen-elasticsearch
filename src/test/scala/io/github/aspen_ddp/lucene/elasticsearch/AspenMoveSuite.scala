@@ -5,13 +5,10 @@ import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, Tr
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.{ClusterState, ClusterStateTaskListener, SimpleBatchedExecutor}
 import org.elasticsearch.cluster.metadata.{Metadata, NodesShutdownMetadata, ProjectId, SingleNodeShutdownMetadata}
-import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.Tuple
 import org.elasticsearch.index.query.QueryBuilders
-import org.elasticsearch.index.shard.IndexShard
-import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, TimeUnit}
@@ -29,24 +26,6 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
 
   private def placement(cluster: TestCluster, index: String, shards: Int): Seq[Int] =
     (0 until shards).map(cluster.nodeOf(index, _))
-
-  private def term(cluster: TestCluster, index: String, shard: Int = 0): Long =
-    cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).primaryTerm(shard)
-
-  /** Moves `index`'s shard `shard` from node `from` to node `to` by a reroute `move` */
-  private def move(cluster: TestCluster, index: String, shard: Int, from: Int, to: Int): Unit =
-    val request = new ClusterRerouteRequest(timeout, timeout)
-      .add(new MoveAllocationCommand(index, shard, cluster.nodeName(from), cluster.nodeName(to)))
-    cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
-
-  /** Polls `condition` until it holds or `within` passes; whether it held */
-  private def eventually(within: FiniteDuration)(condition: => Boolean): Boolean =
-    val deadline = System.nanoTime() + within.toNanos
-    var held = condition
-    while !held && System.nanoTime() < deadline do
-      Thread.sleep(50)
-      held = condition
-    held
 
   /** The recoveries of `index`'s primaries whose target is node `node` */
   private def primaryRecoveriesOn(cluster: TestCluster, index: String, node: Int): Seq[RecoveryState] =
@@ -68,11 +47,6 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
   private def refreshedCount(cluster: TestCluster, index: String): Long =
     cluster.client(cluster.master).admin().indices().prepareRefresh(index).get()
     count(cluster, index)
-
-  /** Node `node`'s copy of `index`'s shard `shard` */
-  private def shardOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): IndexShard =
-    cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
-      cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(shard)
 
   /** Indexes one document after another into `index` through node `node`'s client (no refresh) until stopped or a
     * write fails, recording each acknowledged id and the failure. Run by `indexing`, which stops it

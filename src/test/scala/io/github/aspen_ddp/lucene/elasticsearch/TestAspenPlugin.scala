@@ -88,6 +88,7 @@ object TestAspenSystems:
     directories.keySet.removeIf(_._1 == id)
     lockWaits.keySet.removeIf(_._1 == id)
     gates.keySet.removeIf(_._1 == id)
+    failedReleases.removeIf(_._1 == id)
     applierCalls.remove(id)
     openGates.remove(id)
     openFailures.remove(id)
@@ -218,6 +219,15 @@ object TestAspenSystems:
     gates.put((systemId, nodeName), gate)
     gate
 
+  /** Nodes whose next `write.lock` release is to fail, by system id and node name */
+  private val failedReleases = ConcurrentHashMap.newKeySet[(String, String)]()
+
+  /** Makes the next release of a `write.lock` obtained through node `nodeName`'s directories throw an `IOException`
+    * without releasing it: the lock stays held by its `AspenDirectory`, as a release that never reached Aspen leaves it
+    */
+  def failNextWriteLockRelease(systemId: String, nodeName: String): Unit =
+    failedReleases.add((systemId, nodeName)): Unit
+
   /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
     @volatile private var crashed = false
@@ -264,6 +274,8 @@ object TestAspenSystems:
       gate.filter(_.afterObtain).foreach(_.hold())
       new Lock:
         override def close(): Unit =
+          if name == AspenDirectory.WriteLock && failedReleases.remove(key) then
+            throw new IOException(s"simulated failure releasing $name of ${aspen.index.name}")
           if !crashed then
             lock.close()
 
