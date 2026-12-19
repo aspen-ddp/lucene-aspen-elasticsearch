@@ -134,11 +134,12 @@ Each is its own commit, published with `publishToMavenLocal localDistro`, and ge
   primary is active), and it never sets a lock token. The engine never obtains `write.lock`.
 - **Publishing on the primary.** `AspenPrimaryEngine extends InternalEngine`: `createWriter` keeps the writer;
   `createInternalReaderManager` wraps the manager so that each internal refresh publishes the writer's point through
-  `AspenNrtPublisher`, after translog recovery is done, as `AspenPrimaryEngine` does in the OpenSearch plugin (port
-  its publish logic: a `WriterFenced` publish fails the engine and the refresh). Every point carries user data the
-  replica needs: the primary term, the local checkpoint and maximum sequence number, the commit generation the
-  primary's reader reports (`CheckpointUserData`, ported). Every external refresh goes through an internal one, so
-  each refresh a caller sees has published before it returns.
+  `AspenNrtPublisher`, after translog recovery is done, as `AspenPrimaryEngine` does in the OpenSearch plugin (port its
+  publish logic: a `WriterFenced` publish fails the engine and the refresh; lucene-aspen reports any failed publish of a
+  writer whose fence moved on as `WriterFenced`, so a primary that only refreshes after a takeover fails too). Every
+  point carries user data the replica needs: the primary term, the local checkpoint and maximum sequence number, the
+  commit generation the primary's reader reports (`CheckpointUserData`, ported). Every external refresh goes through an
+  internal one, so each refresh a caller sees has published before it returns.
 - **Search engine.** `AspenSearchEngine extends Engine`, chosen by `AspenEngineFactory` when
   `EngineConfig.isPromotableToPrimary()` is false. Ported from the OpenSearch `AspenReplicaEngine`:
   - an `AspenNrtReaderManager` over the shard's directory; readers wrapped as `ReadOnlyEngine` wraps them; the
@@ -161,10 +162,16 @@ Each is its own commit, published with `publishToMavenLocal localDistro`, and ge
     refresh at once (on the refresh pool, not the caller's thread) rather than waiting for the next scheduled one; a
     refresh already in flight cannot complete it with an older point. Listeners still waiting when the engine closes
     fail. The builder pins the ordering with tests: an explicit refresh, `refresh=true` and a realtime get on a
-    replica each see a document indexed just before;
+    replica each see a document indexed just before. A refresh that keeps its reader behind a newer point it cannot
+    show yet (lucene-aspen's `lastRefreshKeptBehind`: a second gone file; later, mirror mode's point not yet local)
+    does not count: it completes no listener, location listeners included, and is retried (amended with the deferred
+    minors);
   - `getLastUnsafeSegmentGenerationForGets` is not needed on a replica (only the primary's is asked);
   - `segments()` through `Engine.getSegmentInfo` (fork change 3).
-  A failed poll logs at warn and keeps what is shown: Aspen being unreachable never fails the engine.
+  A failed poll logs at warn and keeps what is shown: Aspen being unreachable never fails the engine. A corruption a
+  replica finds is reported as itself: its directory refuses `Store.markStoreCorrupted`'s marker with Elasticsearch's
+  `ImmutableDirectoryException`, which the store expects of a directory that cannot write (amended with the deferred
+  minors).
 - **Replica recovery.** A transport action registered for `StatelessUnpromotableRelocationAction.TYPE`. On the target
   node, for the request's shard (checked against its allocation id and the cluster-state version, as the request
   carries them): `preRecovery`, then `prepareForIndexRecovery` (amended during implementation), then

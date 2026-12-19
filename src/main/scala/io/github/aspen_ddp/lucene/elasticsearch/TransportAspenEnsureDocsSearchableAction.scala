@@ -21,10 +21,20 @@ import org.elasticsearch.transport.TransportService
   * Elasticsearch only in stateless mode) on the replica's node before reading the documents from the replica's
   * searcher, which shows only what the primary has published.
   *
-  * It runs where it is called, with the shard number the caller set (the request does not carry it over the wire),
-  * and runs Elasticsearch's shard refresh for that shard: the primary refreshes, publishing its point to Aspen, then
-  * sends the unpromotable refresh to every search replica, which replies once it shows that point. The documents asked
-  * for are not looked up: a refresh makes every document indexed before it searchable, theirs included
+  * It runs where it is called, with the shard number the caller set, and runs Elasticsearch's shard refresh for that
+  * shard: the primary refreshes, publishing its point to Aspen, then sends the unpromotable refresh to every search
+  * replica, which replies once it shows that point. The documents asked for are not looked up: a refresh makes every
+  * document indexed before it searchable, theirs included.
+  *
+  * Local by design. `EnsureDocsSearchableRequest` does not serialize its shard number (it arrives as 0), so a handler
+  * reached over the network would refresh shard 0. This one cannot be: it is a plain `TransportAction`, which
+  * registers no transport handler, and Elasticsearch's callers (`TransportTermVectorsAction`,
+  * `TransportShardMultiTermsVectorAction`) execute it on their own node through the node client. The hop that crosses
+  * the network is the shard refresh, a replication request that carries the whole `ShardId` to the primary's node and
+  * on to the replicas. A remote call, should Elasticsearch ever make one, fails for want of a handler rather than
+  * refreshing another shard. (Stateless's handler is a single-shard action whose shard-level request carries the
+  * `ShardId`; a Scala subclass cannot call into that base class's protected request wrapper, and it would gain nothing
+  * here)
   */
 final class TransportAspenEnsureDocsSearchableAction @Inject() (transportService: TransportService,
                                                                 actionFilters: ActionFilters,

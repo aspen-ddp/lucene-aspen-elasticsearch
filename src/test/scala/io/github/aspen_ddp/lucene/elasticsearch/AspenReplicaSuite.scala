@@ -4,13 +4,19 @@ import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest
 import org.elasticsearch.action.support.WriteRequest
-import org.elasticsearch.action.termvectors.TermVectorsRequest
+import org.elasticsearch.action.termvectors.{EnsureDocsSearchableAction, TermVectorsRequest}
 import org.elasticsearch.cluster.metadata.ProjectId
-import org.elasticsearch.cluster.routing.ShardRouting
+import org.elasticsearch.cluster.routing.{IndexRouting, ShardRouting}
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
+import org.apache.lucene.index.Term
+import org.apache.lucene.search.TermQuery
+import org.elasticsearch.index.engine.Engine
+import org.elasticsearch.index.mapper.{IdFieldMapper, Uid}
 import org.elasticsearch.index.query.QueryBuilders
+import org.elasticsearch.index.shard.IndexShard
+import org.elasticsearch.transport.TransportService
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
@@ -98,6 +104,19 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       .setWaitForEvents(Priority.LANGUID).get()
     withClue(s"$index: ${health.getStatus}, ${health.getRelocatingShards} relocating: "):
       health.isTimedOut shouldBe false
+
+  /** Node `node`'s copy of `index`'s shard `shard` */
+  private def shardOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): IndexShard =
+    cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
+      cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(shard)
+
+  /** Whether the reader of node `node`'s engine of `index`'s shard 0 shows document `id`, read without a search (which
+    * would mark the shard searched, or wait for a refresh)
+    */
+  private def shownByEngine(cluster: TestCluster, node: Int, index: String, id: String): Boolean =
+    val engine = shardOn(cluster, node, index).getEngineOrNull
+    Using.resource(engine.acquireSearcher("test", Engine.SearcherScope.EXTERNAL)): searcher =>
+      searcher.count(new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId(id)))) == 1
 
   /** The search engine of node `node`'s replica of `index`'s shard 0 */
   private def searchEngineOn(cluster: TestCluster, node: Int, index: String): AspenSearchEngine =
@@ -218,19 +237,90 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       mtv.getResponses()(0).getFailure shouldBe null
       mtv.getResponses()(0).getResponse.isExists shouldBe true
 
+  atest("a refresh=wait_for write that forces no refresh returns once each replica's search sees it"):
+    withAspenCluster(3): cluster =>
+      // The scheduled refresh is what the write waits for: the primary's, then the replicas told of it (fork change 13)
+      create(cluster, "aspen", aspen(2, "index.refresh_interval" -> "1s"))
+      val replicas = replicaNodes(cluster, "aspen")
+      replicas should have size 2
+      for i <- 0 until 3 do
+        val id = s"w$i"
+        val response = cluster.client(cluster.master).prepareIndex("aspen").setId(id).setSource("body", s"hello $id")
+          .setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL).get(timeout)
+        response.forcedRefresh() shouldBe false
+        for node <- replicas do
+          withClue(s"$id on ${cluster.nodeName(node)}: "):
+            foundOn(cluster, node, "aspen", id) shouldBe 1
+      succeed
+
+  atest("realtime term vectors on a replica of shard 1 make the document searchable through that shard's primary, " +
+      "on another node"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspenIndex(2, "index.number_of_replicas" -> "1", "index.refresh_interval" -> "-1"))
+      // The request loses its shard number on the wire: no node takes it over the network, so none can refresh shard 0
+      // in its place. The hop to the primary's node is the shard refresh, which carries the whole shard id
+      for node <- cluster.running do
+        withClue(s"${cluster.nodeName(node)}: "):
+          cluster.node(node).injector().getInstance(classOf[TransportService])
+            .getRequestHandler(EnsureDocsSearchableAction.TYPE.name()) shouldBe null
+      val routing = IndexRouting.fromIndexMetadata(
+        cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen"))
+      val id = Iterator.from(0).map(i => s"tv-$i").find(routing.getShard(_, null) == 1).get
+      val copies = shardsOf(cluster, "aspen").filter(_.id == 1)
+      val replica = nodeOf(cluster, copies.find(!_.primary).get)
+      nodeOf(cluster, copies.find(_.primary).get) should not be replica
+      put(cluster, "aspen", id)
+      val client = cluster.client(cluster.master)
+      val unrefreshed = client.prepareSearch("aspen").setPreference(s"_shards:1|_only_nodes:${cluster.nodeId(replica)}")
+        .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).get()
+      unrefreshed.getHits.getTotalHits.value() shouldBe 0
+      // The request runs on the replica's node, which sends the refresh of shard 1 (not shard 0) to its primary
+      val tv = client.prepareTermVectors("aspen", id).setPreference(s"_only_nodes:${cluster.nodeId(replica)}")
+        .setRealtime(true).get()
+      tv.isExists shouldBe true
+
+  atest("the balancer moves a replica to a new node, copying nothing, and the replica searches there"):
+    withAspenCluster(3): cluster =>
+      cluster.stopNode(2)
+      create(cluster, "aspen", aspenIndex(2, "index.number_of_replicas" -> "1"))
+      indexDocs(cluster, "aspen", 0 until 20)
+      shardsOf(cluster, "aspen").map(nodeOf(cluster, _)).toSet shouldBe Set(0, 1)
+      val primaries = shardsOf(cluster, "aspen").filter(_.primary).map(s => s.id -> nodeOf(cluster, s)).toMap
+      // Four copies on two nodes: the balancer gives the new node one. Aspen primaries do not move, so it is a replica
+      cluster.startNode(2)
+      eventually(60.seconds)(shardsOf(cluster, "aspen").exists(s => s.started && nodeOf(cluster, s) == 2))
+        .shouldBe(true)
+      settled(cluster, "aspen")
+      val moved = shardsOf(cluster, "aspen").filter(s => nodeOf(cluster, s) == 2)
+      moved.map(_.primary) shouldBe Seq(false)
+      moved.map(_.role) shouldBe Seq(ShardRouting.Role.SEARCH_ONLY)
+      shardsOf(cluster, "aspen").filter(_.primary).map(s => s.id -> nodeOf(cluster, s)).toMap shouldBe primaries
+      val shard = moved.head.id
+      recoveredCopyingNothing(cluster, "aspen", 2)
+      val onMoved = cluster.client(cluster.master).prepareSearch("aspen")
+        .setPreference(s"_shards:$shard|_only_nodes:${cluster.nodeId(2)}").setSize(0).setTrackTotalHits(true).get()
+      onMoved.getHits.getTotalHits.value() should be > 0L
+      onMoved.getTotalShards shouldBe 1
+      val total = cluster.client(cluster.master).prepareSearch("aspen").setSize(0).setTrackTotalHits(true).get()
+      total.getHits.getTotalHits.value() shouldBe 20
+
   atest("Review Focus 4: a search-idle replica shows documents indexed meanwhile on its next search"):
     withAspenCluster(3): cluster =>
       create(cluster, "aspen", aspen(1, "index.search.idle.after" -> "1s"))
       val node = replicaNodes(cluster, "aspen").head
       foundOn(cluster, node, "aspen", "a") shouldBe 0
-      // Every copy goes search-idle: nothing searches either for well over a second. The replica's scheduled refreshes
+      // Every copy goes search-idle: nothing searches either for over a second. The replica's scheduled refreshes
       // (polls) are skipped from then on, so only its next search makes it poll. Searches go to the replica only, so
       // the primary is search-idle too: it must still refresh on schedule, publishing, or no replica could ever show
       // the document
-      Thread.sleep(2500)
+      val primary = primaryNode(cluster, "aspen")
+      eventually(30.seconds)(shardOn(cluster, node, "aspen").isSearchIdle
+        && shardOn(cluster, primary, "aspen").isSearchIdle) shouldBe true
       put(cluster, "aspen", "a")
-      // Past the primary's scheduled refresh (the default interval, 1 s); the replica, idle, has not polled since
-      Thread.sleep(2500)
+      // Until the primary's scheduled refresh (the default interval, 1 s) has shown it, so published it: read from its
+      // engine, which neither counts as a search nor refreshes. The replica, idle, has not polled since
+      eventually(30.seconds)(shownByEngine(cluster, primary, "aspen", "a")) shouldBe true
+      shardOn(cluster, node, "aspen").isSearchIdle shouldBe true
       foundOn(cluster, node, "aspen", "a") shouldBe 1
 
   atest("_forcemerge to 1 segment on an Aspen index with replicas fails no shard; the replicas show 1 segment"):

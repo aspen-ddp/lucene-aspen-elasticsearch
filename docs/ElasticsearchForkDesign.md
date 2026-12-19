@@ -384,12 +384,13 @@ ordinary `DEFAULT` copies that hold their own data and can become primaries. The
 IndexMetadata)`, `newReplicaRole(IndexMetadata)` and `newRestoredRole(int, IndexMetadata)`, each delegating to the
 method without it. Every call site that creates a copy of a known index now calls the new form:
 `IndexRoutingTable.Builder` for new, recovered, reopened, dangling and restored indices (`initializeEmpty` and
-`initializeAsRestore`), and `RoutingTable.Builder.updateNumberOfReplicas` for replicas added by a replica count
-change. That method gains an overload taking `Function<String, IndexMetadata>` (an index's metadata by name); its two
-callers pass the project's `index` lookup: `MetadataUpdateSettingsService` (the update-settings API) and
-`AllocationService` (auto-expanded replicas and its own `updateNumberOfReplicas`). The overloads without the lookup
-stay, deprecated, and give new replicas `newReplicaRole()`, as before. `ClusterModule` still accepts at most one plugin
-strategy.
+`initializeAsRestore`), and `RoutingTable.Builder.updateNumberOfReplicas` for replicas added by a replica count change.
+That method gains an overload taking `Function<String, IndexMetadata>` (an index's metadata by name, as it was before
+the change, so its number of replicas is still the old count, as the javadoc of the overload and of
+`newReplicaRole(IndexMetadata)` says); its two callers pass the project's `index` lookup:
+`MetadataUpdateSettingsService` (the update-settings API) and `AllocationService` (auto-expanded replicas and its own
+`updateNumberOfReplicas`). The overloads without the lookup stay, deprecated, and give new replicas `newReplicaRole()`,
+as before. `ClusterModule` still accepts at most one plugin strategy.
 
 ### Why it is built this way
 
@@ -462,7 +463,11 @@ on those copies fail. No wire format change.
 
 `TransportTermVectorsActionTests`: `testRealtimeOnUnpromotableShardGoesThroughPrimaryWithoutStateless`,
 `testRealtimeOnPromotableShardStaysLocal` (primary and `DEFAULT` replica) and `testStatelessModeIsUnchanged`. The
-multi action shares the method, so its decision is covered by these.
+multi action shares the method, so its decision is covered by these. End to end, outside stateless mode,
+`ShardRoutingRoleIT.testRealtimeTermVectorsOnUnpromotableShardEnsureDocsSearchable`: its test plugin registers a
+recording `EnsureDocsSearchableAction` handler, and realtime `_termvectors` and `_mtermvectors` requests, which can
+only read a `SEARCH_ONLY` copy there, each send one request from that copy's node, for the document's shard and id;
+requests that are not realtime send none.
 
 ## 12. Segment reporting for engine subclasses
 
