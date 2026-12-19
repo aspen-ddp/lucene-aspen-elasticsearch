@@ -199,19 +199,33 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       returnedAtHigherTerm(cluster, "unreleased", before, 20)
       noLockWaits(cluster)
 
-  /** Closes `index` while a relocation of its primary is held at `gate`, which `hold` installs, then reopens it */
+  /** Closes `index` while a relocation of its primary is held at `gate`, which `hold` installs, then reopens it.
+    * Once closed, no `write.lock` of the shard is left held but the closed shard's own: every lock obtained before the
+    * close (the source's writer) is released, and of those obtained since (a target's writer, if the hand-off went on,
+    * and the closed shard's `NoOpEngine`) only one is held, on the closed shard's node. Lock waits alone could not show
+    * it: closing and reopening raise the term, which fences an old holder at once
+    */
   private def closeDuring(cluster: TestCluster, index: String, docs: Int, hold: Gate => Unit): Unit =
     val source = cluster.nodeOf(index, 0)
     val target = cluster.running.find(_ != source).get
+    val name = AspenDirectoryFactory.indexName(cluster.indexUUID(index), 0)
     val gate = Gate()
     hold(gate)
     move(cluster, index, 0, source, target)
     gate.awaitReached()
+    val mark = TestAspenSystems.nextLockSeq
     val closed = cluster.client(cluster.master).admin().indices().prepareClose(index).execute()
     Thread.sleep(1000)
     gate.release()
     closed.get(60, TimeUnit.SECONDS).isAcknowledged shouldBe true
-    cluster.waitForGreen(index)
+    waitForSettled(cluster, index)
+    val locks = TestAspenSystems.writeLocksOf(cluster.systemId.get, name)
+    withClue(s"$locks: "):
+      locks.filter(_.seq < mark) should not be empty
+      locks.filter(l => l.seq < mark && l.held) shouldBe empty
+      val held = locks.filter(_.held)
+      held should have size 1
+      held.head.nodeName shouldBe cluster.nodeName(cluster.nodeOf(index, 0))
     resetHooks()
     cluster.client(cluster.master).admin().indices().prepareOpen(index).get(timeout).isAcknowledged shouldBe true
     waitForSettled(cluster, index)

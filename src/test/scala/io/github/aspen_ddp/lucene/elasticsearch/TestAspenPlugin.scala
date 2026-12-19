@@ -89,6 +89,7 @@ object TestAspenSystems:
     lockWaits.keySet.removeIf(_._1 == id)
     gates.keySet.removeIf(_._1 == id)
     failedReleases.removeIf(_._1 == id)
+    writeLocks.remove(id)
     applierCalls.remove(id)
     openGates.remove(id)
     openFailures.remove(id)
@@ -219,6 +220,27 @@ object TestAspenSystems:
     gates.put((systemId, nodeName), gate)
     gate
 
+  /** A `write.lock` obtained through a node's directory: `seq` orders it among the system's obtains. Held until it is
+    * released through its `Lock` or its directory closes (which releases a lock still held)
+    */
+  final class TrackedLock(val nodeName: String, val indexName: String, val seq: Long,
+                          directory: CrashableDirectory):
+    @volatile private[TestAspenSystems] var released = false
+    def held: Boolean = !released && !directory.isClosed
+    override def toString: String = s"write.lock #$seq of $indexName on $nodeName" + (if held then " (held)" else "")
+
+  private val lockSeq = new java.util.concurrent.atomic.AtomicLong()
+
+  /** Every `write.lock` obtained through a system's directories, by system id, oldest first */
+  private val writeLocks = new ConcurrentHashMap[String, ConcurrentLinkedQueue[TrackedLock]]()
+
+  /** Every `write.lock` of Aspen index `indexName` obtained so far through system `systemId`'s directories */
+  def writeLocksOf(systemId: String, indexName: String): Seq[TrackedLock] =
+    Option(writeLocks.get(systemId)).map(_.asScala.toSeq.filter(_.indexName == indexName)).getOrElse(Seq.empty)
+
+  /** The sequence number the next `write.lock` obtained in any system gets: a test's mark between obtains */
+  def nextLockSeq: Long = lockSeq.get() + 1
+
   /** Nodes whose next `write.lock` release is to fail, by system id and node name */
   private val failedReleases = ConcurrentHashMap.newKeySet[(String, String)]()
 
@@ -231,6 +253,11 @@ object TestAspenSystems:
   /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
     @volatile private var crashed = false
+
+    @volatile private var closed = false
+
+    /** Whether the directory was closed (not merely crashed) */
+    def isClosed: Boolean = closed
 
     /** Whether `write.lock` was ever asked for through this directory (obtained or not) */
     @volatile var obtainedWriteLock = false
@@ -271,6 +298,10 @@ object TestAspenSystems:
       if name == AspenDirectory.WriteLock then
         val waited = (java.lang.System.nanoTime() - start).nanos
         lockWaits.computeIfAbsent(key, _ => new ConcurrentLinkedQueue()).add(waited)
+      val tracked = Option.when(name == AspenDirectory.WriteLock):
+        val t = TrackedLock(key._2, aspen.index.name, lockSeq.incrementAndGet(), this)
+        writeLocks.computeIfAbsent(key._1, _ => new ConcurrentLinkedQueue()).add(t)
+        t
       gate.filter(_.afterObtain).foreach(_.hold())
       new Lock:
         override def close(): Unit =
@@ -278,6 +309,7 @@ object TestAspenSystems:
             throw new IOException(s"simulated failure releasing $name of ${aspen.index.name}")
           if !crashed then
             lock.close()
+            tracked.foreach(_.released = true)
 
         override def ensureValid(): Unit = lock.ensureValid()
 
@@ -317,3 +349,4 @@ object TestAspenSystems:
       if !crashed then
         Option(directories.get(key)).foreach(_.remove(this))
         in.close()
+        closed = true
