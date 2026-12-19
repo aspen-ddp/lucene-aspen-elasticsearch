@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
+import io.github.aspen_ddp.lucene.elasticsearch.RelocationHooks.{Gate, Point}
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.{ClusterState, ClusterStateTaskListener, SimpleBatchedExecutor}
@@ -8,6 +9,7 @@ import org.elasticsearch.cluster.metadata.{Metadata, NodesShutdownMetadata, Proj
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.Tuple
+import org.elasticsearch.index.engine.Engine
 import org.elasticsearch.index.query.QueryBuilders
 import org.elasticsearch.indices.recovery.RecoveryState
 
@@ -48,49 +50,6 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
     cluster.client(cluster.master).admin().indices().prepareRefresh(index).get()
     count(cluster, index)
 
-  /** Indexes one document after another into `index` through node `node`'s client (no refresh) until stopped or a
-    * write fails, recording each acknowledged id and the failure. Run by `indexing`, which stops it
-    */
-  private final class Indexer(cluster: TestCluster, index: String, node: Int):
-    val acked = ConcurrentLinkedQueue[String]()
-    val failures = ConcurrentLinkedQueue[Throwable]()
-    @volatile private var running = true
-    private val thread = new Thread((() =>
-      var i = 0
-      // Stops at the first failure, which the test reports
-      while running && failures.isEmpty do
-        val id = s"w$i"
-        try
-          cluster.client(node).prepareIndex(index).setId(id).setSource("n", i)
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE).get(timeout)
-          acked.add(id)
-        catch case e: Exception => failures.add(e)
-        i += 1): Runnable, s"indexer-$index")
-    thread.start()
-
-    /** Waits until at least `n` more documents are acknowledged */
-    def await(n: Int): Unit =
-      val target = acked.size + n
-      eventually(30.seconds)(acked.size >= target || !failures.isEmpty) shouldBe true
-
-    def stop(): Unit =
-      running = false
-      thread.join(TestCluster.Timeout.toMillis)
-
-    /** Stops, and asserts nothing failed and every acknowledged document is found */
-    def verify(): Unit =
-      stop()
-      withClue(s"${failures.asScala.headOption.map(e => e.toString).getOrElse("")}: "):
-        failures.size shouldBe 0
-      acked.size should be > 0
-      refreshedCount(cluster, index) shouldBe acked.size
-
-  /** Runs `body` with an `Indexer` of `index` through node `node`'s client, stopped when `body` ends */
-  private def indexing[T](cluster: TestCluster, index: String, node: Int)(body: Indexer => T): T =
-    val indexer = Indexer(cluster, index, node)
-    try body(indexer)
-    finally indexer.stop()
-
   /** Runs `body`, the documents of `index` counted all along by searches through node `node`'s client: none of them
     * may fail or find fewer than `atLeast` documents. The number of searches run
     */
@@ -121,26 +80,28 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       val source = cluster.nodeOf("moved", 0)
       val target = cluster.running.find(_ != source).get
       val before = term(cluster, "moved")
-      val acked = indexing(cluster, "moved", cluster.master): indexer =>
+      indexing(cluster, "moved", cluster.master): indexer =>
         indexer.await(20)
         move(cluster, "moved", 0, source, target)
         waitForSettled(cluster, "moved")
         indexer.await(20)
         indexer.verify()
-        indexer.acked.size
       cluster.nodeOf("moved", 0) shouldBe target
       relocatedCopyingNothing(cluster, "moved", target)
       term(cluster, "moved") shouldBe before
-      shardOn(cluster, target, "moved").getEngineOrNull shouldBe a[AspenPrimaryEngine]
+      shardOn(cluster, target, "moved").withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
       // The source released write.lock before the hand-off: the target took it at once, never waiting out the
-      // directory's lockWait (4 s here)
+      // directory's lockWait (4 s here). That the source wrote nothing once the target held it is not checked here: it
+      // holds by construction, as the source's engine was swapped, before the release, for an `AspenSearchEngine`,
+      // which opens no `IndexWriter` and refuses every write (`AspenEngineSwapSuite`)
       val waits = TestAspenSystems.writeLockWaits(cluster.systemId.get, cluster.nodeName(target))
       waits should not be empty
       all(waits) should be < 1.second
 
   atest("the same with a search replica: the replica finds every document, wait_for reaches it"):
     withAspenCluster(3): cluster =>
-      create(cluster, "moved", aspenIndex(1, "index.number_of_replicas" -> "1"))
+      // The replica polls Aspen once a refresh interval, so wait_for returns within one: 200 ms rather than 1 s
+      create(cluster, "moved", aspenIndex(1, "index.number_of_replicas" -> "1", "index.refresh_interval" -> "200ms"))
       val source = cluster.nodeOf("moved", 0)
       val replica = shardsOf(cluster, "moved").find(!_.primary).map(s =>
         cluster.running.find(cluster.nodeId(_) == s.currentNodeId).get).get
@@ -152,7 +113,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
         waitForSettled(cluster, "moved")
         indexer.await(20)
         indexer.verify()
-        indexer.acked.size
+        indexer.acked.size.toLong
       cluster.nodeOf("moved", 0) shouldBe target
       relocatedCopyingNothing(cluster, "moved", target)
       term(cluster, "moved") shouldBe before
@@ -187,17 +148,17 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
   atest("rebalancing spreads crowded Aspen primaries after a node joins"):
     withAspenCluster(3): cluster =>
       cluster.stopNode(2)
-      val first = cluster.nodeName(cluster.running.head)
-      create(cluster, "crowded", aspenIndex(6, "index.routing.allocation.require._name" -> first))
+      val first = cluster.running.head
+      create(cluster, "crowded", aspenIndex(6, "index.routing.allocation.require._name" -> cluster.nodeName(first)))
       indexDocs(cluster, "crowded", 0 until 60)
-      placement(cluster, "crowded", 6).distinct shouldBe Seq(cluster.running.head)
+      placement(cluster, "crowded", 6).distinct shouldBe Seq(first)
       cluster.client(cluster.master).admin().indices().prepareUpdateSettings("crowded")
         .setSettings(Settings.builder().putNull("index.routing.allocation.require._name")).get()
       cluster.startNode(2)
       eventually(60.seconds)(placement(cluster, "crowded", 6).groupBy(identity).values.map(_.size).toSet ==
         Set(2)).shouldBe(true)
       waitForSettled(cluster, "crowded")
-      for node <- cluster.running if node != 0 do
+      for node <- cluster.running if node != first do
         relocatedCopyingNothing(cluster, "crowded", node)
       refreshedCount(cluster, "crowded") shouldBe 60
       indexDocs(cluster, "crowded", 60 until 70)
@@ -235,7 +196,11 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       cluster.nodeOf("twice", 0) shouldBe first
       val shard = shardOn(cluster, first, "twice")
       AspenHandoffs.isMarked(shard.store()) shouldBe false
-      shard.getEngineOrNull shouldBe a[AspenPrimaryEngine]
+      // Each move's source was marked, then closed: no mark is left on any store of the shard (the one copy left, the
+      // primary on `first`, is a new copy, unmarked)
+      withClue("marks left: "):
+        eventually(10.seconds)(!AspenHandoffs.markedShards.contains(shard.shardId)) shouldBe true
+      shard.withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
       indexDocs(cluster, "twice", 20 until 30)
       count(cluster, "twice") shouldBe 30
       term(cluster, "twice") shouldBe before
@@ -261,26 +226,47 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       move(cluster, "fresh", 0, source, target)
       waitForSettled(cluster, "fresh")
       cluster.client(source).prepareIndex("fresh").setId("after").setSource("n", 2).get(timeout)
-      for id <- Seq("before", "after") do
-        withClue(s"$id: "):
-          cluster.client(source).prepareGet("fresh", id).setRealtime(true).get(timeout).isExists shouldBe true
-      succeed
+      Seq("before", "after").filterNot(id =>
+        cluster.client(source).prepareGet("fresh", id).setRealtime(true).get(timeout).isExists) shouldBe empty
 
   atest("searches keep answering on the source during the hand-off"):
     withAspenCluster(2): cluster =>
-      create(cluster, "searched", aspenIndex(1))
-      val source = cluster.nodeOf("searched", 0)
-      val target = cluster.running.find(_ != source).get
-      indexDocs(cluster, "searched", 0 until 25)
-      val searches = searchingThroughout(cluster, "searched", source, 25):
-        Thread.sleep(200)
-        move(cluster, "searched", 0, source, target)
-        waitForSettled(cluster, "searched")
-        Thread.sleep(200)
-      searches should be > 0L
-      cluster.nodeOf("searched", 0) shouldBe target
-      relocatedCopyingNothing(cluster, "searched", target)
-      succeed
+      val hooks = RelocationHooks.Registrations()
+      try
+        create(cluster, "searched", aspenIndex(1))
+        val source = cluster.nodeOf("searched", 0)
+        val target = cluster.running.find(_ != source).get
+        indexDocs(cluster, "searched", 0 until 25)
+        def onSource(): Long =
+          val r = cluster.client(cluster.master).prepareSearch("searched")
+            .setPreference(s"_only_nodes:${cluster.nodeId(source)}").setSize(0).setTrackTotalHits(true).get(timeout)
+          r.getFailedShards shouldBe 0
+          r.getHits.getTotalHits.value()
+        def sourceEngine = shardOn(cluster, source, "searched").withEngine[Engine](e => e)
+        val swapped = Gate()
+        val handedOff = Gate()
+        hooks.on(Point.BeforeHandoff, cluster, "searched")(swapped.hold())
+        hooks.on(Point.AfterStartReply, cluster, "searched")(handedOff.hold())
+        val searches = searchingThroughout(cluster, "searched", source, 25):
+          move(cluster, "searched", 0, source, target)
+          // Swapped, the hand-off not sent yet: the source holds every permit, and its engine is a search engine
+          swapped.awaitReached()
+          try
+            sourceEngine shouldBe a[AspenSearchEngine]
+            onSource() shouldBe 25
+          finally swapped.release()
+          // Handed off: the target has the primary, and the cluster state still routes to the source
+          handedOff.awaitReached()
+          try
+            sourceEngine shouldBe a[AspenSearchEngine]
+            shardsOf(cluster, "searched").find(_.primary).get.currentNodeId shouldBe cluster.nodeId(source)
+            onSource() shouldBe 25
+          finally handedOff.release()
+          waitForSettled(cluster, "searched")
+        relocatedCopyingNothing(cluster, "searched", target)
+        searches should be > 0L
+        cluster.nodeOf("searched", 0) shouldBe target
+      finally hooks.reset()
 
   atest("a non-Aspen index on the same cluster still relocates by copying files"):
     withAspenCluster(2): cluster =>

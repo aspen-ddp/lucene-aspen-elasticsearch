@@ -8,11 +8,13 @@ import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.query.QueryBuilders
 import org.elasticsearch.index.shard.IndexShard
 import org.elasticsearch.indices.IndicesService
-import org.scalatest.Assertions.*
+import org.scalatest.matchers.should.Matchers.*
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -87,7 +89,7 @@ object AspenClusterOps:
   def move(cluster: TestCluster, index: String, shard: Int, from: Int, to: Int): Unit =
     val timeout = TestCluster.timeValue(TestCluster.Timeout)
     val request = new ClusterRerouteRequest(timeout, timeout)
-      .add(new MoveAllocationCommand(index, shard, cluster.nodeName(from), cluster.nodeName(to)))
+      .add(new MoveAllocationCommand(index, shard, cluster.nodeName(from), cluster.nodeName(to), ProjectId.DEFAULT))
     cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
 
   /** Polls `condition` until it holds or `within` passes; whether it held */
@@ -103,3 +105,67 @@ object AspenClusterOps:
   def shardOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): IndexShard =
     cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
       cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(shard)
+
+  /** How many of `ids` `index` holds, after a refresh */
+  def countIds(cluster: TestCluster, index: String, ids: Iterable[String]): Long =
+    cluster.client(cluster.master).admin().indices().prepareRefresh(index).get()
+    cluster.client(cluster.master).prepareSearch(index).setQuery(QueryBuilders.idsQuery().addIds(ids.toSeq*))
+      .setSize(0).setTrackTotalHits(true).get().getHits.getTotalHits.value()
+
+  /** Indexes one document after another (ids `w0`, `w1`, ...) into `index` through node `node`'s client (no refresh)
+    * until stopped, recording each acknowledged id and each failure. With `stopOnFailure` it stops at the first
+    * failure, which the test reports; without, it goes on (a failover may fail a write: only acknowledged ones count).
+    * Run by `indexing`, which stops it
+    */
+  final class Indexer(cluster: TestCluster, index: String, node: Int, stopOnFailure: Boolean):
+    val acked = ConcurrentLinkedQueue[String]()
+    val failures = ConcurrentLinkedQueue[Throwable]()
+    /** How many writes were sent so far, acknowledged or not */
+    val sent = AtomicLong()
+    @volatile private var running = true
+    private val thread = new Thread((() =>
+      var i = 0
+      while running && (!stopOnFailure || failures.isEmpty) do
+        val id = s"w$i"
+        sent.incrementAndGet()
+        try
+          cluster.client(node).prepareIndex(index).setId(id).setSource("n", i)
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE).get(TestCluster.timeValue(TestCluster.Timeout))
+          acked.add(id)
+        catch case e: Exception => failures.add(e)
+        i += 1): Runnable, s"indexer-$index")
+    thread.start()
+
+    /** Waits until at least `n` more documents are acknowledged */
+    def await(n: Int): Unit =
+      val target = acked.size + n
+      eventually(TestCluster.Timeout)(acked.size >= target || (stopOnFailure && !failures.isEmpty)) shouldBe true
+
+    /** Waits until a write is in flight: sent, not yet answered (whatever holds it) */
+    def awaitInFlight(): Unit =
+      eventually(TestCluster.Timeout)(sent.get > acked.size + failures.size) shouldBe true
+
+    def stop(): Unit =
+      running = false
+      thread.join(TestCluster.Timeout.toMillis * 2)
+
+    /** Stops, and asserts some documents were acknowledged and every one is found; with `stopOnFailure`, that nothing
+      * failed and `index` holds `others` documents besides
+      */
+    def verify(others: Long = 0): Unit =
+      stop()
+      if stopOnFailure then
+        withClue(s"${failures.asScala.headOption.map(e => e.toString).getOrElse("")}: "):
+          failures.size shouldBe 0
+      acked.size should be > 0
+      countIds(cluster, index, acked.asScala) shouldBe acked.size
+      if stopOnFailure then
+        cluster.client(cluster.master).prepareSearch(index).setSize(0).setTrackTotalHits(true).get()
+          .getHits.getTotalHits.value() shouldBe acked.size + others
+
+  /** Runs `body` with an `Indexer` of `index` through node `node`'s client, stopped when `body` ends */
+  def indexing[T](cluster: TestCluster, index: String, node: Int, stopOnFailure: Boolean = true)
+                 (body: Indexer => T): T =
+    val indexer = Indexer(cluster, index, node, stopOnFailure)
+    try body(indexer)
+    finally indexer.stop()

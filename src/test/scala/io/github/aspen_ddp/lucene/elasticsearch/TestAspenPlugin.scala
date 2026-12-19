@@ -88,7 +88,7 @@ object TestAspenSystems:
     directories.keySet.removeIf(_._1 == id)
     lockWaits.keySet.removeIf(_._1 == id)
     gates.keySet.removeIf(_._1 == id)
-    failedReleases.removeIf(_._1 == id)
+    failedReleases.keySet.removeIf(_._1 == id)
     writeLocks.remove(id)
     applierCalls.remove(id)
     openGates.remove(id)
@@ -220,14 +220,17 @@ object TestAspenSystems:
     gates.put((systemId, nodeName), gate)
     gate
 
-  /** A `write.lock` obtained through a node's directory: `seq` orders it among the system's obtains. Held until it is
-    * released through its `Lock` or its directory closes (which releases a lock still held)
+  /** A `write.lock` obtained through a node's directory: `seq` orders it among the system's obtains, `token` is the
+    * lock token it was taken with, `waited` how long the obtain took. Held until it is released through its `Lock` or
+    * its directory closes (which releases a lock still held)
     */
-  final class TrackedLock(val nodeName: String, val indexName: String, val seq: Long,
-                          directory: CrashableDirectory):
+  final class TrackedLock(val nodeName: String, val indexName: String, val seq: Long, val token: Long,
+                          val waited: FiniteDuration, directory: CrashableDirectory):
     @volatile private[TestAspenSystems] var released = false
     def held: Boolean = !released && !directory.isClosed
-    override def toString: String = s"write.lock #$seq of $indexName on $nodeName" + (if held then " (held)" else "")
+    override def toString: String =
+      s"write.lock #$seq of $indexName on $nodeName at token $token, after ${waited.toMillis} ms" +
+        (if held then " (held)" else "")
 
   private val lockSeq = new java.util.concurrent.atomic.AtomicLong()
 
@@ -241,14 +244,16 @@ object TestAspenSystems:
   /** The sequence number the next `write.lock` obtained in any system gets: a test's mark between obtains */
   def nextLockSeq: Long = lockSeq.get() + 1
 
-  /** Nodes whose next `write.lock` release is to fail, by system id and node name */
-  private val failedReleases = ConcurrentHashMap.newKeySet[(String, String)]()
+  /** How many more `write.lock` releases are to fail, by system id and node name */
+  private val failedReleases = new ConcurrentHashMap[(String, String), java.util.concurrent.atomic.AtomicInteger]()
 
-  /** Makes the next release of a `write.lock` obtained through node `nodeName`'s directories throw an `IOException`
-    * without releasing it: the lock stays held by its `AspenDirectory`, as a release that never reached Aspen leaves it
+  /** Makes the next `times` releases of a `write.lock` obtained through node `nodeName`'s directories fail with an
+    * `IOException`, through lucene-aspen's own hook (`AspenDirectory.beforeLockRelease`), so each leaves what a release
+    * that never reached Aspen leaves: the directory no longer holds the lock, and its fence stays owned, unreleased,
+    * by the directory's instance (which may take it again at once; others wait out its lease)
     */
-  def failNextWriteLockRelease(systemId: String, nodeName: String): Unit =
-    failedReleases.add((systemId, nodeName)): Unit
+  def failWriteLockReleases(systemId: String, nodeName: String, times: Int): Unit =
+    failedReleases.put((systemId, nodeName), new java.util.concurrent.atomic.AtomicInteger(times)): Unit
 
   /** A node's directory: the `AspenDirectory` until `crash`, then a dead process's (see `TestAspenSystems.crash`) */
   final class CrashableDirectory(aspen: AspenDirectory, key: (String, String)) extends FilterDirectory(aspen):
@@ -292,22 +297,27 @@ object TestAspenSystems:
       val gate = if name == AspenDirectory.WriteLock then Option(gates.remove(key)) else None
       gate.filterNot(_.afterObtain).foreach(_.hold())
       val start = java.lang.System.nanoTime()
+      val token = aspen.lockToken
       if name == AspenDirectory.WriteLock then
         obtainedWriteLock = true
       val lock = in.obtainLock(name)
+      val waited = (java.lang.System.nanoTime() - start).nanos
       if name == AspenDirectory.WriteLock then
-        val waited = (java.lang.System.nanoTime() - start).nanos
         lockWaits.computeIfAbsent(key, _ => new ConcurrentLinkedQueue()).add(waited)
       val tracked = Option.when(name == AspenDirectory.WriteLock):
-        val t = TrackedLock(key._2, aspen.index.name, lockSeq.incrementAndGet(), this)
+        val t = TrackedLock(key._2, aspen.index.name, lockSeq.incrementAndGet(), token, waited, this)
         writeLocks.computeIfAbsent(key._1, _ => new ConcurrentLinkedQueue()).add(t)
         t
       gate.filter(_.afterObtain).foreach(_.hold())
       new Lock:
         override def close(): Unit =
-          if name == AspenDirectory.WriteLock && failedReleases.remove(key) then
-            throw new IOException(s"simulated failure releasing $name of ${aspen.index.name}")
           if !crashed then
+            val failing = Option(failedReleases.get(key))
+            if name == AspenDirectory.WriteLock && failing.exists(_.getAndDecrement() > 0) then
+              // One release only: lucene-aspen runs the hook before each release of this directory's locks
+              aspen.beforeLockRelease = () =>
+                aspen.beforeLockRelease = () => ()
+                throw new IOException(s"simulated failure releasing $name of ${aspen.index.name}")
             lock.close()
             tracked.foreach(_.released = true)
 

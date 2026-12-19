@@ -279,13 +279,16 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
         .setRealtime(true).get()
       tv.isExists shouldBe true
 
-  atest("the balancer moves a copy to a new node, copying nothing, and it searches there"):
-    withAspenCluster(3): cluster =>
+  atest("the balancer moves a replica to a new node, copying nothing, and it searches there"):
+    // Only replicas may be rebalanced, so the new node's share is a replica: the balancer moving a primary is
+    // `AspenMoveSuite`'s
+    val replicasOnly = Settings.builder().put("cluster.routing.rebalance.enable", "replicas").build()
+    withAspenCluster(3, settings = replicasOnly): cluster =>
       cluster.stopNode(2)
       create(cluster, "aspen", aspenIndex(2, "index.number_of_replicas" -> "1"))
       indexDocs(cluster, "aspen", 0 until 20)
       shardsOf(cluster, "aspen").map(nodeOf(cluster, _)).toSet shouldBe Set(0, 1)
-      // Four copies on two nodes: the balancer gives the new node one, a replica or (primaries move too) a primary
+      // Four copies on two nodes: the balancer gives the new node one of the replicas
       cluster.startNode(2)
       eventually(60.seconds)(shardsOf(cluster, "aspen").exists(s => s.started && nodeOf(cluster, s) == 2))
         .shouldBe(true)
@@ -293,7 +296,8 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       val moved = shardsOf(cluster, "aspen").filter(s => nodeOf(cluster, s) == 2)
       moved should have size 1
       val copy = moved.head
-      copy.role shouldBe (if copy.primary then ShardRouting.Role.DEFAULT else ShardRouting.Role.SEARCH_ONLY)
+      copy.primary shouldBe false
+      copy.role shouldBe ShardRouting.Role.SEARCH_ONLY
       val r = recoveries(cluster, "aspen").filter(r => r.getShardId.id == copy.id && r.getPrimary == copy.primary
         && r.getTargetNode.getId == cluster.nodeId(2))
       r should have size 1
