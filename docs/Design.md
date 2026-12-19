@@ -149,10 +149,10 @@ explains each in full.
   reader it found, and tells the reader manager's listeners only of a poll that reached the newest point (lucene-aspen's
   `lastRefreshKeptBehind` false) and a reader made ready: one that fails, at either step, or keeps its reader behind a
   newer point it cannot show yet (a second gone file; later, mirror mode's point not yet local), runs no listener (the
-  reader manager's own refresh, which Lucene would tell them of even when it fails, then cannot fail), so it completes
-  no `wait_for` location listener or term listener, and is retried while term listeners added before it wait. There is
-  no translog (empty stats); writes and `getForUpdate` are refused, and flushes and history operations answered as
-  `ReadOnlyEngine` answers them. A force merge is a no-op, as in the stateless search engine and
+  reader manager's own refresh, which Lucene would tell them of even when it fails, then cannot fail while the engine is
+  open), so it completes no `wait_for` location listener or term listener, and is retried while term listeners added
+  before it wait. There is no translog (empty stats); writes and `getForUpdate` are refused, and flushes and history
+  operations answered as `ReadOnlyEngine` answers them. A force merge is a no-op, as in the stateless search engine and
   lucene-aspen-opensearch's `AspenReplicaEngine`: `_forcemerge` runs on every copy, the primary merges the index the
   replica reads, and the replica shows the merged segments at its next refresh. A get is answered from the shown point,
   as `ReadOnlyEngine` answers it: realtime term vectors and gets that end on a replica do so after the primary made the

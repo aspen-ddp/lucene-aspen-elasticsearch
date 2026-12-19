@@ -69,7 +69,7 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   /** Tests: runs as each refresh begins to read Aspen; an exception fails that refresh */
   @volatile private[elasticsearch] var beforeAspenRefresh: () => Unit = () => ()
 
-  /** Called as a refresh wraps the reader it found, before it shows it: tests make that stage fail */
+  /** Tests: runs as a refresh wraps the reader it found, before it shows it; an exception fails that refresh */
   @volatile private[elasticsearch] var beforeWrap: () => Unit = () => ()
 
   /** Tests: runs as the state of a newly shown point is read; an exception fails that read, as malformed user data
@@ -541,10 +541,12 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       */
     def prepare(): Unit =
       discardPrepared()
-      val next = inner.acquire()
+      // The shown reader first: acquiring it fails on a closed manager, which must not strand `inner`'s reference
       val old = acquire()
-      val same =
-        try next.eq(unwrap(old))
+      val (next, same) =
+        try
+          val n = inner.acquire()
+          (n, n.eq(unwrap(old)))
         finally release(old)
       if same then inner.release(next)
       else
