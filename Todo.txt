@@ -48,24 +48,19 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    (totalDiskSpace), which says nothing of Aspen's space.
    Needs from lucene-aspen: nothing new expected.
 
-3. Copy-free primary relocation and failover (rest of stage 3)
+3. Copy-free primary relocation and failover (rest of stage 3) -- DONE
+   (docs/superpowers/specs/2026-12-19-primary-relocation-design.md, plan
+   docs/superpowers/plans/2026-12-19-primary-relocation.md)
    Done: copy-free search replicas (docs/superpowers/specs/2026-12-18-search-replicas-design.md, plan
-   docs/superpowers/plans/2026-12-18-search-replicas.md): the fork's per-index shard roles, realtime term vectors
-   keyed on role, Engine.getSegmentInfo protected and wait_for reaching search copies (fork guide, sections 10-13); the
-   plugin's AspenRoleStrategy, the primary engine publishing each refresh, the search engine, the replica recovery
-   handler, the EnsureDocsSearchableAction handler, replica moves, replica failure cases and closed indices'
-   replicas; scripts/check-plugin-aspen.sh runs a replica on a real Aspen system. number_of_replicas above 0 is
-   accepted; auto_expand_replicas stays refused (a non-goal), and the provider's replica default stays 0.
-   Left: only copy-free primary relocation.
-   Gap: a primary relocation would copy the shard, so AspenMoveDecider still refuses primaries.
-   Fix: in the fork, copy-free relocation of a searchable primary (PeerRecoveryTargetService); in the plugin, a
-   handler for StatelessPrimaryRelocationAction, writer failover by primary term, and their tests; then lift the
-   decider's primary refusal (rebalancing, exclusion filters, reroute moves, node replacement). The stage's spec
-   also decides search replicas kept serving while a lost primary is reallocated, and a non-blocking engine reset.
-   Check, from stage 1's review: an engine reset (IndexShard.resetEngine) hands sync locations from the old translog
-   to the new one, so a location from a translog broken by a fenced writer must not map to a position the new
-   writer reuses.
-   Needs from lucene-aspen: nothing new expected.
+   docs/superpowers/plans/2026-12-18-search-replicas.md) and copy-free primary relocation: the fork's change 14
+   (a directory factory's sharesStoreAcrossCopies sends a searchable primary's relocation to
+   StatelessPrimaryRelocationAction), the plugin's handler for it, its hand-off of write.lock, aborted relocations and
+   failover tests, and AspenMoveDecider deleted, so every kind of move works for Aspen shards.
+   scripts/check-plugin-aspen.sh runs a replica and a primary move on a real Aspen system. auto_expand_replicas stays
+   refused (a non-goal), and the provider's replica default stays 0.
+   Dropped: fork change 5, search replicas kept serving while a lost primary is reallocated (the outage is documented
+   in docs/Design.md; Backlog.txt item 1 holds the possible change), and fork change 6, a non-blocking engine reset
+   (not needed: a hand-off aborted after the swap fails the shard instead of reopening a writer).
 
 4. Caches and warming (stage 4)
    Fix: aspen.cache.* (an off-heap block cache with an optional disk tier under the data path), and warming new

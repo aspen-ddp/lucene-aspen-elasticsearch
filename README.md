@@ -12,14 +12,14 @@ enhancement that anyone can use, and runs on a fork of Elasticsearch whose chang
 points, meant to be proposed upstream. [The fork's design guide](docs/ElasticsearchForkDesign.md) explains each of them
 for reviewers; [the design document](docs/Design.md) describes what is built, its constraints and packaging.
 
-**Status:** stage 2 of 5. An index created with `index.aspen.enabled: true` keeps each shard's Lucene index and
+**Status:** stage 3 of 5. An index created with `index.aspen.enabled: true` keeps each shard's Lucene index and
 translog in Aspen, with no local shard files: the `aspen` store, one Aspen client per node, restarts and lost nodes
 recovered from Aspen at once, deletion of the Aspen indexes with their index, snapshots and restores, tested in
 process and against a real Aspen system (`scripts/check-plugin-aspen.sh`). Stage 3's copy-free search replicas are
-built: each replica opens its primary's Aspen index in place, copying nothing, and moves the same way. **For now
-primaries of Aspen indices cannot be moved:** moves are refused until copy-free primary relocation (the rest of
-stage 3), which comes next. The stages still to come, in order: primary relocation and failover; caches and warming;
-hot and warm tiers
+built: each replica opens its primary's Aspen index in place, copying nothing, and moves the same way. So are
+copy-free primary relocations: a primary moves (a reroute, an exclusion, a rebalance) by handing its writer role to
+the target, which opens the same Aspen index and copies nothing. The stages still to come, in order: caches and
+warming; hot and warm tiers
 ([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages build, the same as
 lucene-aspen-opensearch offers on OpenSearch today.
 

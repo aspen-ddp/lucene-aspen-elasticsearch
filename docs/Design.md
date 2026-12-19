@@ -6,10 +6,15 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stages 0 to 2 of 5 are implemented, and stage 3's copy-free search replicas
+**Status:** stages 0 to 3 of 5 are implemented. Stage 3's copy-free search replicas
 (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the search
-engine, replica recovery, moves and failures, all implemented, and checked against a real Aspen system by
-`scripts/check-plugin-aspen.sh`); only its copy-free primary relocation is still to come. Stage 0
+engine, replica recovery, moves and failures) and its copy-free primary relocation
+(`docs/superpowers/specs/2026-12-19-primary-relocation-design.md`: fork change 14, the relocation handler and the
+lifting of the move refusal) are implemented, and checked against a real Aspen system by
+`scripts/check-plugin-aspen.sh`. Two fork changes the master spec planned for stage 3 are not built: search replicas
+kept serving while a lost primary is reallocated (dropped: those searches fail for the seconds of the failover, as
+documented under "Failures with replicas"; `Backlog.txt` item 1 holds the possible change), and a non-blocking engine
+reset (not needed: a hand-off aborted after the swap fails the shard instead of reopening a writer). Stage 0
 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build, a plugin zip that installs and loads in the fork's
 distribution with entitlements enforced, and an in-process test cluster. Stage 1
 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog over an
@@ -99,8 +104,10 @@ explains each in full.
 - **Segment reporting for engine subclasses (implemented, stage 3).** `Engine.getSegmentInfo` is `protected final`.
 - **wait_for refresh reaching search copies (implemented, stage 3).** `refresh=wait_for` on a searchable primary with
   unpromotable (search-only) copies now sends them the refresh request after the primary's refresh.
-- **Search replicas kept serving while a lost primary is reallocated (planned, stage 3, conditional).**
-- **Non-blocking engine reset (planned, stage 3, probably unneeded).**
+- **Search replicas kept serving while a lost primary is reallocated (dropped, stage 3).** Not built: the outage is
+  documented, and `Backlog.txt` item 1 holds the possible change.
+- **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
+  reopening a writer, so no engine reset is involved.
 
 ## The plugin
 
@@ -362,8 +369,8 @@ section differ, this section is current.
 
 ## The store (implemented, stage 2)
 
-Stage 2 makes an Aspen index usable on its own, with no moves until stage 3 brings copy-free relocation; stage 3's
-copy-free search replicas lifted its replica refusal, and its replicas move copy-free. Spec:
+Stage 2 makes an Aspen index usable on its own, with no moves until stage 3 brought copy-free relocation; stage 3's
+copy-free search replicas lifted its replica refusal, and its replicas and primaries move copy-free. Spec:
 `docs/superpowers/specs/2026-12-18-store-design.md`.
 
 - **Settings and defaults.** `index.aspen.enabled` (boolean, index scope, final, and `UnmodifiableOnRestore`, a fork

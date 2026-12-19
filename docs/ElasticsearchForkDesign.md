@@ -54,6 +54,7 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
    plugin cannot keep one index in Aspen and the rest local.
 2. **A stateless primary does not search.** Copy-free primary relocation is chosen for a primary that is not
    searchable, so a plugin cannot keep a searchable primary and relocate it without copying.
+   [Section 14](#14-copy-free-relocation-of-a-searchable-primary) is the change that lifts this.
 3. **The translog is local files.** `InternalEngine` writes the concrete, file-based `Translog`, and shard-level code
    reads and creates translog files outside the engine. Stateless keeps local scratch files and replicates them; a
    store that must never need a local file to recover, and must not write every operation twice, needs the translog
