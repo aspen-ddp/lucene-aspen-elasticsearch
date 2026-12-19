@@ -88,7 +88,9 @@ explains each in full.
   methods without the index, and every copy created for a known index (new, recovered, restored, replicas added by a
   replica count change) asks those, so one strategy can give an Aspen index `SEARCH_ONLY` replicas and every other
   index `DEFAULT` copies.
-- **Copy-free relocation for a searchable primary (planned, stage 3).**
+- **Copy-free relocation for a searchable primary (implemented, stage 3).** A directory factory may declare
+  `sharesStoreAcrossCopies()`; a primary relocation on such a store goes to `StatelessPrimaryRelocationAction` though
+  the primary is searchable. The plugin must register a handler for that action (the next spec).
 - **Realtime term vectors keyed on shard role (implemented, stage 3).** A realtime term-vectors request on a copy that
   is not promotable to primary goes through the primary first, as in stateless mode, instead of reading locally.
   Realtime multi term vectors does the same. Outside stateless mode the plugin must register a handler for

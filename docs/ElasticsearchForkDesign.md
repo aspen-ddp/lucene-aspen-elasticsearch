@@ -32,9 +32,10 @@ builds them.
 11. [Realtime term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role)
 12. [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses)
 13. [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies)
-14. [New public API at a glance](#14-new-public-api-at-a-glance)
-15. [Compatibility](#15-compatibility)
-16. [Reviewing tips](#16-reviewing-tips)
+14. [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary)
+15. [New public API at a glance](#15-new-public-api-at-a-glance)
+16. [Compatibility](#16-compatibility)
+17. [Reviewing tips](#17-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -91,7 +92,7 @@ extension points.
 | [Realtime multi term vectors keyed on shard role](#11-realtime-term-vectors-keyed-on-shard-role) | implemented (`Key realtime multi term vectors on role`, stage 3) | `TransportShardMultiTermsVectorAction` |
 | [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies) | implemented (`Refresh search copies after wait_for writes`, stage 3) | `PostWriteRefresh` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
-| Copy-free relocation of a searchable primary | planned, stage 3 | `PeerRecoveryTargetService` |
+| [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary) | implemented (`Relocate shared-store primaries copy-free`, stage 3) | `IndexStorePlugin.DirectoryFactory`, `Store`, `IndexService`, `PeerRecoveryTargetService` |
 | Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
 | Non-blocking engine reset | planned, stage 3, probably unneeded | `IndexShard` |
 
@@ -539,7 +540,44 @@ primary's operation term and its reader's commit generation), `testWaitUntilWith
 `false`) and `testWaitUntilWithNullLocationAndUnpromotablesSendsNothing`; the non-searchable-primary test
 (`testPrimaryWithUnpromotables`) is unchanged.
 
-## 14. New public API at a glance
+## 14. Copy-free relocation of a searchable primary
+
+### The problem
+
+`PeerRecoveryTargetService` sends a primary relocation to `StatelessPrimaryRelocationAction` only when the target copy
+is not searchable (`routingEntry().isSearchable() == false && recoveryState.getPrimary()`). An Aspen primary is a
+searchable `DEFAULT` copy, so its relocation would be a peer recovery that copies files, though every copy of an
+Aspen shard opens the one index in Aspen and there is nothing to copy.
+
+### The change
+
+`IndexStorePlugin.DirectoryFactory` gains `default boolean sharesStoreAcrossCopies()`, false unless a plugin overrides
+it. `IndexService` passes the answer from the index's directory factory to the shard's `Store`, through a new
+constructor overload; `Store#sharesStoreAcrossCopies()` reports it. A primary relocation now goes to
+`StatelessPrimaryRelocationAction` when the copy is not searchable (as before) or its store declares that it is
+shared. Declaring it commits the plugin to handling that action, and a relocation target finds the source's data in
+its store.
+
+### Why it is built this way
+
+Only the plugin that owns a store type can know that its copies share one store, so the declaration lives on the
+factory: no user-visible setting or index metadata appears. The store carries it because `PeerRecoveryTargetService`
+already holds the shard and its store; `IndexService.getDirectoryFactory()` is package-private. Existing `Store`
+constructors pass false, so no other caller changes.
+
+### Compatibility
+
+False by default, so every existing store type and stateless mode behave exactly as before. Nothing is serialized, so
+there is no transport version.
+
+### Tests
+
+`SharedStorePrimaryRelocationIT`: `testSharedStorePrimaryRelocationReachesAction` (a test plugin's store type declares
+a shared store and its handler for the action counts the call and fails the recovery; the move reaches the handler,
+the primary stays on its node and nothing is copied) and `testDefaultStoreRelocatesByPeerRecovery` (the same index on
+`fs` relocates by peer recovery, copying files, and never reaches the handler).
+
+## 15. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -559,8 +597,9 @@ primary's operation term and its reader's commit generation), `testWaitUntilWith
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 | `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
 | (none) | Section 13 adds behaviour only |
+| `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 15. Compatibility
+## 16. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -578,8 +617,9 @@ For clusters that do not use these extension points, nothing changes:
 - **Per-index shard roles:** the new strategy methods default to the old ones, so a strategy that does not override
   them gives the same roles; the deprecated `updateNumberOfReplicas` forms behave as before.
 - **wait_for refresh to search copies:** only a searchable primary with unpromotable copies behaves differently.
+- **Copy-free primary relocation:** false unless a store type declares a shared store; no other store changes.
 
-## 16. Reviewing tips
+## 17. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
