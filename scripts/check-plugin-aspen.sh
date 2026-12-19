@@ -58,10 +58,15 @@ scratch="$(mktemp -d)"
 aspen_pid=""
 es_pid=""
 es2_pid=""
-stop() { # pid: TERM, then KILL after 30 s (a node stops slowly while shards wait on Aspen)
-  kill "$1" 2>/dev/null || return 0
-  for _ in $(seq 1 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 1; done
-  kill -9 "$1" 2>/dev/null || true
+stop() { # pid of a node's session leader: TERM to its whole process group (launcher, CLI and server JVMs), then KILL
+  # after 30 s, whatever state the node is in (it stops slowly, or never, while its shards wait on an Aspen host that
+  # is gone); then waits up to 10 s for the group to be gone
+  kill -TERM -- "-$1" 2>/dev/null || return 0
+  for _ in $(seq 1 30); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 1; done
+  echo "node process group $1 still running 30 s after TERM: killing it" >&2
+  kill -KILL -- "-$1" 2>/dev/null || true
+  for _ in $(seq 1 10); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 1; done
+  echo "node process group $1 survived KILL" >&2
 }
 cleanup() {
   # Both nodes at once; wait for that stop only (a bare wait would also wait for the Aspen host, killed below)
@@ -115,10 +120,12 @@ cp -r "$dist" "$scratch/es"
 cp "$scratch/aspen-client.yaml" "$scratch/es/config/aspen-client.yaml"
 cp -r "$scratch/es" "$scratch/es2"
 mkdir -p "$scratch/repo"
+# Run in the background (`start_node ... &`): the background shell becomes, through setsid, the leader of a new session
+# and process group holding the node's launcher, CLI and server JVMs, so $! is the group that stop() ends
 start_node() { # home name http-port transport-port extra-settings...
   local node_home="$1" name="$2" http="$3" tp="$4"
   shift 4
-  ES_JAVA_OPTS="-Xms1g -Xmx1g" "$node_home/bin/elasticsearch" -Ehttp.port="$http" -Etransport.port="$tp" \
+  ES_JAVA_OPTS="-Xms1g -Xmx1g" exec setsid "$node_home/bin/elasticsearch" -Ehttp.port="$http" -Etransport.port="$tp" \
     -Ecluster.name=check-plugin-aspen -Enode.name="$name" -Expack.security.enabled=false \
     -Ediscovery.seed_hosts="127.0.0.1:$transport,127.0.0.1:$transport2" \
     -Ecluster.initial_master_nodes=check-node -Epath.repo="$scratch/repo" \
