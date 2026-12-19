@@ -82,10 +82,12 @@ class AspenEngineSwapSuite extends AspenElasticsearchSuite:
       SequenceNumbers.UNASSIGNED_SEQ_NO, fixture.primaryTerm.get, Versions.MATCH_ANY, VersionType.INTERNAL,
       Engine.Operation.Origin.PRIMARY, -1L, false, SequenceNumbers.UNASSIGNED_SEQ_NO, 0L, System.nanoTime())
 
-  /** Hands the shard's primary engine off as `IndexShard.resetEngine` does: prepares it, opens the marked store's new
-    * engine through the factory, then closes the old one. Returns the new engine
+  /** Hands the shard's primary engine off: prepares it for the hand-off, marks the store, then does what
+    * `IndexShard.resetEngine` does (prepares it for the reset, opens the marked store's new engine through the
+    * factory, then closes the old one). Returns the new engine
     */
   private def swap(fixture: EngineFixture, old: Engine): Engine =
+    old.asInstanceOf[AspenPrimaryEngine].prepareForHandoff()
     AspenHandoffs.mark(fixture.shard.store)
     old.prepareForEngineReset()
     val engine = AspenEngineFactory().newReadWriteEngine(fixture.config)
@@ -127,7 +129,7 @@ class AspenEngineSwapSuite extends AspenElasticsearchSuite:
         Using.resource(DirectoryReader.open(fixture.shard.store.directory()))(_.numDocs) shouldBe 3
       finally engine.close()
 
-  atest("prepareForEngineReset refuses while a publish retry is pending"):
+  atest("prepareForHandoff refuses while a publish retry is pending, and the primary keeps its writer"):
     onShard: (_, _, fixture) =>
       val engine = fixture.openEngine()
       try
@@ -140,13 +142,19 @@ class AspenEngineSwapSuite extends AspenElasticsearchSuite:
           if failing then throw new IOException("Aspen unreachable")
         engine.refresh("failing")
         engine.refreshNeeded() shouldBe true
-        val e = intercept[IllegalStateException](engine.prepareForEngineReset())
+        val e = intercept[IllegalStateException](primary.prepareForHandoff())
         assert(e.getMessage.startsWith("cannot hand off: "), e.getMessage)
+        // An abort before the swap: the engine is not failed, and still takes writes
+        fixture.failures shouldBe empty
+        fixture.index(engine, "doc-2")
+        // resetEngine's backstop refuses too (Elasticsearch would fail the shard for it)
+        intercept[IllegalStateException](engine.prepareForEngineReset())
         fixture.failures shouldBe empty
         // Once Aspen answers again, the hand-off can go ahead
         failing = false
-        engine.prepareForEngineReset()
+        primary.prepareForHandoff()
         engine.refreshNeeded() shouldBe false
+        count(engine) shouldBe 3
       finally engine.close()
 
   atest("closing the old engine releases write.lock for an equal token"):

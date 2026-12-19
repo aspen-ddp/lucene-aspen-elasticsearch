@@ -151,19 +151,32 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
     closePublisher()
     super.failEngine(reason, failure)
 
-  /** Readies the engine for `IndexShard.resetEngine` to swap it for an `AspenSearchEngine`, as the primary is
-    * handed off to a relocation target (`AspenHandoffs`): flushes, which commits the writer, and refreshes, which
-    * publishes its point, so the commit and the published point hold every operation and the target starts with
-    * nothing to replay. Fails `IllegalStateException` if a publish failed and waits to be retried, or nothing is
-    * published yet (translog recovery pending): the search engine would then show less than the writer holds. Runs
-    * with operations blocked
+  /** Readies the primary to be handed off to a relocation target, before its store is marked (`AspenHandoffs`) and
+    * `IndexShard.resetEngine` swaps the engine for an `AspenSearchEngine`: flushes, which commits the writer, and
+    * refreshes, which publishes its point, so the commit and the published point hold every operation and the target
+    * starts with nothing to replay. Fails `IllegalStateException` if a publish failed and waits to be retried, or
+    * nothing is published yet (translog recovery pending): the search engine would then show less than the writer
+    * holds. A refusal here is an abort before the swap: the engine is untouched, keeps its writer and takes writes.
+    * Runs with operations blocked
+    */
+  def prepareForHandoff(): Unit = flushAndPublish("the hand-off is aborted and the primary keeps its writer")
+
+  /** The same check as `prepareForHandoff`, run again by `IndexShard.resetEngine` as a backstop just before the swap.
+    * Elasticsearch fails the shard on any exception from here ("unable to reset engine"), so a refusal at this point is
+    * not retried: it fails the primary, which the cluster then reallocates at a higher term
     */
   override def prepareForEngineReset(): Unit =
+    flushAndPublish("the engine reset fails the shard")
+
+  /** Flushes and refreshes, then fails `IllegalStateException` unless the refresh's point is published; `consequence`
+    * says what the refusal does to the shard
+    */
+  private def flushAndPublish(consequence: String): Unit =
     flush(true, true)
-    refresh("prepare-for-engine-reset")
+    refresh("prepare-for-handoff")
     if publishing == null || !publishing.published then
       throw new IllegalStateException(
-        s"cannot hand off: the last refresh of $shardId did not publish its point to Aspen; retry once it has")
+        s"cannot hand off: the last refresh of $shardId did not publish its point to Aspen; $consequence")
 
   /** `InternalEngine`'s, or a failed publish waits to be retried: a primary with nothing new to show would otherwise
     * skip its scheduled refreshes, and its replicas would lag until the next write

@@ -135,9 +135,11 @@ explains each in full.
   nothing depends on it: its holds are in the writer and vanish with it. The primary never skips a scheduled refresh for
   search idleness (`allowSearchIdleOptimization` is false, as for the stateless indexing engine): its idleness counts
   only searches on the primary, while its replicas show only what it publishes, so an idle primary would leave them
-  behind for good. For a primary relocation's hand-off, `prepareForEngineReset` flushes and refreshes, and refuses
+  behind for good. For a primary relocation's hand-off, `prepareForHandoff` flushes and refreshes, and refuses
   (`IllegalStateException`) while a publish waits to be retried or nothing is published yet, so the source never
-  swaps its engine with a refresh its replicas and the target cannot see.
+  swaps its engine with a refresh its replicas and the target cannot see; run before the swap, its refusal aborts the
+  hand-off and the primary keeps its writer. `prepareForEngineReset` repeats the check as a backstop when
+  `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal.
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
