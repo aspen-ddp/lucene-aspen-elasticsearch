@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.client.AspenClient
-import io.github.aspen_ddp.lucene.{DirectoryOptions, IndexConfig}
+import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, IndexConfig, PrewarmOptions}
 
 import scala.concurrent.ExecutionContext
 import scala.util.Try
@@ -25,8 +25,11 @@ object AspenNode:
     * holder's lease could have expired (`leaseExpiry` plus one renewal interval). Only takeovers at an equal primary
     * term wait (the lock token is the primary term, and a higher term takes the lock at once): none occurs while Aspen
     * shards are never moved; with copy-free relocation (stage 3), an aborted hand-off whose target died holding the
-    * lock
+    * lock. Reads go through `blockCache` (the node's, or `BlockCache.shared`) and new readers are warmed within
+    * `prewarm` (`AspenNodeSettings.prewarmOptions`)
     */
-  def directoryOptions(nodeId: String): DirectoryOptions =
+  def directoryOptions(nodeId: String, blockCache: BlockCache = BlockCache.shared,
+                       prewarm: PrewarmOptions = PrewarmOptions()): DirectoryOptions =
     val defaults = DirectoryOptions()
-    defaults.copy(holder = nodeId, lockWait = defaults.leaseExpiry + defaults.leaseRenewInterval)
+    defaults.copy(holder = nodeId, lockWait = defaults.leaseExpiry + defaults.leaseRenewInterval,
+      blockCache = blockCache, prewarm = prewarm)

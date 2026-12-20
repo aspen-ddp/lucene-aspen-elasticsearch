@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.IndexConfig
+import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.IOUtils
 import org.elasticsearch.env.{Environment, NodeEnvironment, TestEnvironment}
@@ -28,20 +28,25 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
       if failing.get then
         throw new java.net.ConnectException("injected: Aspen is unreachable")
       Some(new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096),
-        AspenNode.directoryOptions(nodeId))(using executionContext))
+        nodeDirectoryOptions(nodeId))(using executionContext))
 
   private def allocator: String = s"pool:${radicle.poolId.uuid}"
 
   /** Runs `body` with a plugin started (`startAspen`) with `settings` on a fresh node environment */
   private def withPlugin[T](plugin: AspenPlugin, settings: Settings.Builder = configured)
                            (body: (AspenPlugin, String) => T): T =
+    withPluginOn(plugin, settings)((p, nodeEnv) => body(p, nodeEnv.nodeId))
+
+  /** As `withPlugin`, giving `body` the node environment */
+  private def withPluginOn[T](plugin: AspenPlugin, settings: Settings.Builder)
+                             (body: (AspenPlugin, NodeEnvironment) => T): T =
     val home = Files.createTempDirectory("aspen-node-home")
     val s = settings.put(Environment.PATH_HOME_SETTING.getKey, home.toString).build()
     val env = TestEnvironment.newEnvironment(s)
     val nodeEnv = new NodeEnvironment(s, env)
     try
       plugin.startAspen(env, nodeEnv)
-      body(plugin, nodeEnv.nodeId)
+      body(plugin, nodeEnv)
     finally
       Try(plugin.close())
       Try(nodeEnv.close())
@@ -140,3 +145,59 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
       withPlugin(TestPlugin(AtomicBoolean(false), attempts), Settings.builder()): (plugin, _) =>
         plugin.aspenNode() shouldBe None
         attempts.get shouldBe 0
+
+  private def tier(nodeEnv: NodeEnvironment): Path = nodeEnv.nodeDataPaths()(0).resolve(AspenNodeCache.DiskFolder)
+
+  atest("with cache settings, the node's directories carry one cache, the same across connection retries"):
+    val failing = AtomicBoolean(true)
+    val attempts = AtomicInteger()
+    blockingly:
+      withPluginOn(TestPlugin(failing, attempts),
+        configured.put("aspen.cache.memory_size", "8mb").put("aspen.cache.disk_size", "8mb")): (plugin, nodeEnv) =>
+        intercept[IOException](plugin.aspenNode())
+        failing.set(false)
+        Thread.sleep(400)
+        val cache = plugin.aspenNode().get.options.blockCache
+        attempts.get shouldBe 2
+        (cache ne BlockCache.shared) shouldBe true
+        cache.memoryStats.capacity shouldBe 8L * 1024 * 1024
+        Files.isDirectory(tier(nodeEnv)) shouldBe true
+
+  atest("without cache settings, directories use the shared cache and lucene-aspen's warming limits"):
+    blockingly:
+      withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()), configured): (plugin, nodeEnv) =>
+        val options = plugin.aspenNode().get.options
+        (options.blockCache eq BlockCache.shared) shouldBe true
+        options.prewarm shouldBe PrewarmOptions()
+        Files.exists(tier(nodeEnv)) shouldBe false
+
+  atest("the prewarm settings reach the directories"):
+    blockingly:
+      withPlugin(TestPlugin(AtomicBoolean(false), AtomicInteger()),
+        configured.put("aspen.prewarm.max_bytes", "0b")): (plugin, _) =>
+        val options = plugin.aspenNode().get.options
+        options.prewarm.enabled shouldBe false
+        (options.blockCache eq BlockCache.shared) shouldBe true
+
+  atest("cache settings on a node without an Aspen client are ignored with a warning"):
+    blockingly:
+      LogCapture(classOf[AspenPlugin]): logged =>
+        withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()),
+          Settings.builder().put("aspen.cache.memory_size", "8mb").put("aspen.cache.disk_size", "8mb")):
+          (plugin, nodeEnv) =>
+            plugin.aspenNode() shouldBe None
+            Files.exists(tier(nodeEnv)) shouldBe false
+        val warnings = logged().filter(_.contains("aspen.cache.memory_size"))
+        warnings.size shouldBe 1
+        warnings.head should include("aspen.cache.disk_size")
+
+  atest("close closes the node's own cache, freeing its disk tier"):
+    blockingly:
+      withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()),
+        configured.put("aspen.cache.disk_size", "8mb")): (plugin, nodeEnv) =>
+        plugin.aspenNode()
+        plugin.close()
+        val again = AspenNodeCache.build(Settings.builder().put("aspen.cache.disk_size", "8mb").build(),
+          nodeEnv.nodeDataPaths()(0), true, 0L)
+        again.foreach(_.close())
+        again.isDefined shouldBe true

@@ -340,7 +340,8 @@ explains each in full.
   an `IndexWriter` or a store operation on a replica (`bootstrapNewHistory`, `markStoreCorrupted`, ...) would otherwise
   change the primary's live index. Before the local lock, Aspen refused such a writer at `write.lock`; now the directory
   refuses it at its first write (tested in `AspenDirectoryFactorySuite`).
-- **Caches and warming (planned, stage 4); hot and warm tiers with disk accounting (planned, stage 5).**
+- **Caches and warming (implemented, stage 4: see "Caches and warming"); hot and warm tiers with disk accounting
+  (planned, stage 5).**
 
 ## The translog (implemented, stage 1)
 
@@ -532,6 +533,46 @@ listed by prefix):
   and `node_concurrent_recoveries`, so on that node new primaries of other indices, Aspen or not, wait behind them
   (throttled, not failed) until the opens complete or fail. A shard closed meanwhile frees its slot at once (its open
   is abandoned). Possible remedies, and what they cost in allocation retries, are `Backlog.txt` item 2.
+
+## Caches and warming (implemented, stage 4)
+
+Ported from lucene-aspen-opensearch (its docs/Design.md, "Caches and warming"). Every Aspen shard reads in
+lucene-aspen's remote mode, through a block cache with an optional disk tier, and every copy warms the segments a
+refresh adds before searches see them. The decisions are in `docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`.
+
+- **Settings (implemented).** Static node settings, in `AspenNodeSettings`:
+  - `aspen.cache.memory_size` (default `256mb`, `BlockCache.DefaultMaxBytes`; must be positive): the cache's
+    off-heap memory;
+  - `aspen.cache.disk_size` (default `0b`: no disk tier): the bound of the disk tier;
+  - `aspen.prewarm.max_bytes` (default `64mb`) and `aspen.prewarm.timeout` (default `5s`): lucene-aspen's
+    `PrewarmOptions` limits per warm, on primaries and replicas; either at zero disables warming. The warmed
+    extensions stay lucene-aspen's.
+- **One cache per node (implemented).** With neither cache setting set, shards use lucene-aspen's JVM-wide
+  `BlockCache.shared`, as before (several nodes in one JVM, as test clusters run, share it). With either set,
+  `AspenNodeCache.build` gives the node its own `BlockCache`, built once in `startAspen` (`createComponents`) on a node
+  with `aspen.client.config`, before the connection starts: not per connection attempt, as a retry would find the disk
+  tier's lock held by the failed attempt's cache. Every `AspenNode` the connection builds carries it and the warming
+  limits into every shard directory's `DirectoryOptions` (`AspenPlugin.nodeDirectoryOptions`). On a node without
+  `aspen.client.config` the cache and warming settings do nothing, and one warning names those set. The plugin's
+  `close` closes the node's own cache after the connection, best-effort; nothing depends on it (a dead process's disk
+  tier lock is dropped by the OS, and the tier's next open rescans its folder).
+- **The disk tier (implemented).** Under `<first data path>/aspen-cache` (Elasticsearch's data path has no `nodes/0`
+  level), one per node, and only on nodes with a data role (`DiscoveryNode.canContainData`): others read no blocks,
+  so on them `aspen.cache.disk_size` is logged at info as ignored. The folder is a cache: removing it while the node
+  is down is always safe.
+- **Start-up checks (implemented).** `aspen.cache.memory_size` larger than the JVM's direct memory limit fails node
+  startup, naming the setting: the off-heap cache counts against it, Netty shares it, and Elasticsearch's launcher
+  sets it to half the heap unless the operator does. Over half of it is logged at warn. The limit is the JVM's
+  `MaxDirectMemorySize` option, read through the JDK's `HotSpotDiagnosticMXBean` as Elasticsearch's `JvmInfo` reads
+  it (`JvmInfo.Mem` has no getter for it); unset or unreadable, it counts as unknown and the check is skipped, logged
+  at debug. A disk tier that cannot be opened (`DiskCacheInUse`, an I/O failure) fails startup too, naming
+  `aspen.cache.disk_size` and the path.
+- **Operational requirements.** Direct memory covers `aspen.cache.memory_size` besides Netty's buffers; data nodes
+  with `aspen.cache.disk_size` set need that much disk free under their first data path.
+- **Warming on replicas (implemented, stage 3).** `AspenSearchEngine` reads through lucene-aspen's
+  `AspenNrtReaderManager`, which warms every reader it opens, the first one whole, within the directory's `prewarm`
+  limits: the node's, since this stage.
+- **Warming on primaries (planned, this stage).**
 
 ## Constraints
 
