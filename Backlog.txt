@@ -53,3 +53,14 @@ an item moves there when it is decided.
    until _cluster/reroute?retry_failed or a node joining or leaving: a short outage could leave Aspen shards
    unassigned that waiting would have opened. The first option needs the connection state exposed to the factory
    (AspenNodeConnection knows it), and a choice of how stale a failed attempt may be before it counts.
+
+3. Open a search replica's reader manager without warming its first reader, for a hand-off's swap
+   Today (stage 4 accepts this): when a primary hands off to a relocation target, IndexShard.resetEngine swaps its
+   AspenPrimaryEngine for an AspenSearchEngine with operations blocked. The search engine's AspenNrtReaderManager warms
+   its first reader whole in its constructor (lucene-aspen's behaviour), inside that pause, up to aspen.prewarm.timeout.
+   The blocks are mostly already in the node's cache, since the primary has just served and warmed them, so the warm
+   is normally quick; under a slow Aspen it can lengthen the write pause by the timeout.
+   Possible behaviour: a general lucene-aspen option (on AspenNrtReaderManager or DirectoryOptions) to open without
+   warming the first reader, or to warm it in the background, which the plugin would use for a hand-off's search
+   engine only. Ordinary replica opens keep warming first.
+   Cost: a lucene-aspen change and its tests; nothing here measures the pause today.

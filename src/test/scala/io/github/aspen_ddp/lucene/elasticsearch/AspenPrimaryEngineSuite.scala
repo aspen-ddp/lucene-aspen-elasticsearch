@@ -485,3 +485,24 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
       warm.awaitCalls(3)
       engine.close()
       all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+
+  atest("a hand-off's flush and refresh do not wait for a warm"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.entered.drainPermits()
+      val gate = new CountDownLatch(1)
+      warm.hold = Some(gate)
+      try
+        fixture.index(engine, "doc-1")
+        val handingOff = Future(blocking(engine.prepareForHandoff()))(using ExecutionContext.global)
+        Await.result(handingOff, 10.seconds)
+        withClue("a warm ran in the hand-off: ")(warm.entered.availablePermits shouldBe 0)
+        // Searches' next refresh after an aborted hand-off warms what the hand-off brought
+        gate.countDown()
+        fixture.index(engine, "doc-2")
+        engine.refresh("test")
+        warm.awaitCalls(2)
+      finally gate.countDown()

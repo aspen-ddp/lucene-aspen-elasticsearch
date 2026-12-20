@@ -592,19 +592,28 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   closes or fails; the previous reader a warm compares with needs no reference of its own: it is the external
   manager's current reader, which the external refresh running the warm holds until it returns, even if the engine
   fails meanwhile.
-- **The first warm (implemented).** The first warm after the engine opens (a restart, a promotion, a relocation
-  target's or an aborted hand-off's new engine) warms the whole index, in the background (`aspen-first-warm` daemon
-  threads), holding its own reference to the reader: a promotion's or hand-off's engine swap refreshes inside its
-  pause, and must not wait for a whole-index warm. Searches may meet cold segments until it finishes; on a promoted
-  replica or a relocation target most blocks are already in the node's cache. Refreshes while translog recovery is
+- **The first warm (implemented).** The first warm after a primary engine opens (a restart, a promotion, a
+  relocation target's new engine) warms the whole index, in the background (`aspen-first-warm` daemon threads),
+  holding its own reference to the reader: a promotion's engine swap refreshes inside its pause, and must not wait for
+  a whole-index warm. Searches may meet cold segments until it finishes: on a promoted replica most blocks are already
+  in the node's cache, from serving as a replica; a relocation target's node has usually never read the index, so
+  its cache starts cold.
+- **The hand-off's source (implemented).** A primary readying a hand-off (`prepareForHandoff`, and
+  `prepareForEngineReset` again just before the swap) flushes and refreshes with operations blocked, and those
+  refreshes do not warm: the source is about to give up its writer, and a warm would only lengthen the write pause.
+  If the hand-off is aborted, searches' next refresh warms what they brought. The swap itself does warm: the source's
+  new `AspenSearchEngine` opens an `AspenNrtReaderManager`, whose constructor warms its first reader whole, inside the
+  pause (stage 3's behaviour, now within the node's limits). Its blocks are mostly in the node's cache already, since
+  the primary has just served and warmed them, so this costs little; `Backlog.txt` item 3 holds a lucene-aspen option
+  to open a reader manager without that warm. Refreshes while translog recovery is
   pending do not warm. With warming disabled no listener is registered. `Prewarm` logs its own failures; one that
   reaches the listener from a warm run in the refresh (`AlreadyClosedException` from a closing directory) releases the
   reader and fails the refresh, one from the background warm is logged at debug, and an interrupted warm keeps the
   thread's interrupt and leaves the new segments cold.
 - **Cost.** A refresh of searches' readers that brings new segments waits for their warm, up to
   `aspen.prewarm.timeout`; its new segments are small, so a warm normally costs a few Aspen round trips, and the full
-  timeout is reached only when Aspen itself is slow. A hand-off's own refresh (`prepareForHandoff`, with operations
-  blocked) is such a refresh. Flushes, realtime gets and recoveries never wait for a warm.
+  timeout is reached only when Aspen itself is slow. Flushes, realtime gets, recoveries and a hand-off's refreshes
+  never wait for a warm.
 
 ## Constraints
 
@@ -706,7 +715,7 @@ itself (the corruption marker refused without a warning), and that the replica n
 `AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new writer took the index over, which
 fails its engine for the fence, and the primary's warming (through a recording warm, and the real one filling a block
 cache): the first warm whole and in the background (a close and the next engine's open not waiting for it), later
-warms against the previous reader, none for a refresh with nothing new, a flush or translog recovery, none with
+warms against the previous reader, none for a refresh with nothing new, a flush, a hand-off or translog recovery, none with
 warming off, failing and interrupted warms, and every reader released when the engine closes or fails mid-warm.
 `AspenNodeCacheSuite` covers the node's cache from its settings (none: the shared cache; the direct-memory check; the
 disk tier, on data nodes only, and one in use), and `AspenNodeConnectionSuite` its wiring: one cache across connection

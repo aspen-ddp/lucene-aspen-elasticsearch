@@ -38,7 +38,8 @@ import scala.compiletime.uninitialized
   * (`warm`, within the shard directory's `prewarm` limits), after publishing, so replicas are not held up. The warm
   * runs in the internal reader manager's refresh, which `InternalEngine`'s external manager runs on the same thread
   * before it swaps the new reader in, so searches never see the new segments cold; internal-only refreshes (flushes,
-  * realtime gets, version lookups) and refreshes while translog recovery is pending do not warm. The first warm, of
+  * realtime gets, version lookups), a hand-off's refresh (`flushAndPublish`) and refreshes while translog recovery is
+  * pending do not warm. The first warm, of
   * the whole index, runs in the background (see `warmNewSegments`). With warming disabled no listener is registered.
   * Ported from lucene-aspen-opensearch's `AspenPrimaryEngine`; see docs/Design.md, "Caches and warming"
   *
@@ -67,6 +68,12 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     */
   private val searchRefresh: ThreadLocal[java.lang.Boolean] = ThreadLocal.withInitial(() => java.lang.Boolean.FALSE)
 
+  /** Whether this thread is readying the primary for a hand-off or an engine reset (`flushAndPublish`), with
+    * operations blocked: its refreshes do not warm, as the primary is about to give up its writer and every warm would
+    * only lengthen the pause. Searches' next refresh warms what they brought if the hand-off is aborted
+    */
+  private val handingOff: ThreadLocal[java.lang.Boolean] = ThreadLocal.withInitial(() => java.lang.Boolean.FALSE)
+
   /** The shard directory's warming limits */
   private val prewarm: PrewarmOptions = AspenTranslogProvider.aspenDirectoryOf(engineConfig.getStore).options.prewarm
 
@@ -81,7 +88,8 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
       override def beforeRefresh(): Unit = ()
 
       override def afterRefresh(didRefresh: Boolean): Unit =
-        if searchRefresh.get && !stopping && !pendingTranslogRecovery() then warmNewSegments(internal)
+        if searchRefresh.get && !handingOff.get && !stopping && !pendingTranslogRecovery() then
+          warmNewSegments(internal)
     )
 
   /** Whether the engine has begun to close or fail: no warm starts, and the last reader warmed is released */
@@ -262,12 +270,15 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
   override def prepareForEngineReset(): Unit =
     flushAndPublish("the engine reset fails the shard")
 
-  /** Flushes and refreshes, then fails `IllegalStateException` unless the refresh's point is published; `consequence`
-    * says what the refusal does to the shard
+  /** Flushes and refreshes, without warming (`handingOff`), then fails `IllegalStateException` unless the refresh's
+    * point is published; `consequence` says what the refusal does to the shard
     */
   private def flushAndPublish(consequence: String): Unit =
-    flush(true, true)
-    refresh("prepare-for-handoff")
+    handingOff.set(java.lang.Boolean.TRUE)
+    try
+      flush(true, true)
+      refresh("prepare-for-handoff")
+    finally handingOff.set(java.lang.Boolean.FALSE)
     if publishing == null || !publishing.published then
       throw new IllegalStateException(
         s"cannot hand off: the last refresh of $shardId did not publish its point to Aspen; $consequence")
