@@ -147,7 +147,8 @@ explains each in full.
   (`IllegalStateException`) while a publish waits to be retried or nothing is published yet, so the source never
   swaps its engine with a refresh its replicas and the target cannot see; run before the swap, its refusal aborts the
   hand-off and the primary keeps its writer. `prepareForEngineReset` repeats the check as a backstop when
-  `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal.
+  `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal. Each refresh of
+  searches' readers also warms the segments it adds, after publishing (stage 4: see "Caches and warming").
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -572,7 +573,33 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
 - **Warming on replicas (implemented, stage 3).** `AspenSearchEngine` reads through lucene-aspen's
   `AspenNrtReaderManager`, which warms every reader it opens, the first one whole, within the directory's `prewarm`
   limits: the node's, since this stage.
-- **Warming on primaries (planned, this stage).**
+- **Warming on primaries (implemented).** `AspenPrimaryEngine` adds a refresh listener on its INTERNAL reference
+  manager, after the publishing listener, so a refresh is published to replicas before it warms. It warms only within
+  refreshes of the EXTERNAL manager (searches' readers), marked by a thread-local set by a listener on that manager:
+  `InternalEngine`'s external manager refreshes the internal one on the same thread, then swaps its reader in, so the
+  warm completes before searches see the reader. `getReferenceManager` is `protected final`, so this needs no fork
+  change; `InternalEngine`'s own external warmer listener, which does receive the previous reader, is private.
+  Internal-only refreshes (flushes, realtime gets, version-map lookups) do not warm: no search sees their reader, and
+  the next external refresh warms what they brought, as it compares with the last reader warmed, not the previous
+  internal one. Each warm calls `Prewarm.warm` on the unwrapped readers (`FilterDirectoryReader.unwrap`:
+  Elasticsearch's soft-deletes and `ElasticsearchDirectoryReader` wrappers hide the `SegmentReader`s `Prewarm`
+  recognises). The engine keeps a reference to the last reader warmed until a newer one replaces it or the engine
+  closes or fails; the previous reader a warm compares with needs no reference of its own: it is the external
+  manager's current reader, which the external refresh running the warm holds until it returns, even if the engine
+  fails meanwhile.
+- **The first warm (implemented).** The first warm after the engine opens (a restart, a promotion, a relocation
+  target's or an aborted hand-off's new engine) warms the whole index, in the background (`aspen-first-warm` daemon
+  threads), holding its own reference to the reader: a promotion's or hand-off's engine swap refreshes inside its
+  pause, and must not wait for a whole-index warm. Searches may meet cold segments until it finishes; on a promoted
+  replica or a relocation target most blocks are already in the node's cache. Refreshes while translog recovery is
+  pending do not warm. With warming disabled no listener is registered. `Prewarm` logs its own failures; one that
+  reaches the listener from a warm run in the refresh (`AlreadyClosedException` from a closing directory) releases the
+  reader and fails the refresh, one from the background warm is logged at debug, and an interrupted warm keeps the
+  thread's interrupt and leaves the new segments cold.
+- **Cost.** A refresh of searches' readers that brings new segments waits for their warm, up to
+  `aspen.prewarm.timeout`; its new segments are small, so a warm normally costs a few Aspen round trips, and the full
+  timeout is reached only when Aspen itself is slow. A hand-off's own refresh (`prepareForHandoff`, with operations
+  blocked) is such a refresh. Flushes, realtime gets and recoveries never wait for a warm.
 
 ## Constraints
 

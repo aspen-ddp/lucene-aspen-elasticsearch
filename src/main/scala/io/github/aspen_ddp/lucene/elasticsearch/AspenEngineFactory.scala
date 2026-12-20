@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.AspenDirectory
+import io.github.aspen_ddp.lucene.{AspenDirectory, Prewarm}
 import org.apache.lucene.store.LockObtainFailedException
 import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
 
@@ -18,8 +18,10 @@ import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
   * in place: it neither sets a lock token nor takes `write.lock`, so it never fences the primary. So does a primary
   * being handed off to a relocation target (its store marked in `AspenHandoffs`): `IndexShard.resetEngine` swaps its
   * primary engine for that search engine, whose writer-mode directory it never writes through
+  *
+  * @param warm how primary engines warm new segments (`Prewarm.warm`; tests record the calls)
   */
-final class AspenEngineFactory extends EngineFactory:
+final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm) extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
     * replica's engine, or a handed-off primary's, is opened as is
@@ -36,4 +38,4 @@ final class AspenEngineFactory extends EngineFactory:
       case e: IllegalArgumentException =>
         throw new LockObtainFailedException(s"cannot set the lock token to primary term $term", e)
     config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
-    new AspenPrimaryEngine(config)
+    new AspenPrimaryEngine(config, warm)

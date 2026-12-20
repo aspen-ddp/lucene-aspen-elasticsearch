@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.lucene.Prewarm
+
 import org.apache.lucene.analysis.standard.StandardAnalyzer
 import org.apache.lucene.index.TieredMergePolicy
 import org.apache.lucene.search.{IndexSearcher, ReferenceManager}
@@ -127,14 +129,17 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
                       refreshListeners: Seq[ReferenceManager.RefreshListener] = Nil): Engine =
     AspenEngineFactory().newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
-  /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending */
-  def newEngine(): Engine = AspenEngineFactory().newReadWriteEngine(config)
+  /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending; a primary engine
+    * warms through `warm`
+    */
+  def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm): Engine =
+    AspenEngineFactory(warm).newReadWriteEngine(config)
 
   /** Opens an engine on the shard through `AspenEngineFactory` and recovers it from its translog, as
-    * `EngineTestCase.createEngine` does
+    * `EngineTestCase.createEngine` does; a primary engine warms through `warm`
     */
-  def openEngine(): Engine =
-    val engine = newEngine()
+  def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm): Engine =
+    val engine = newEngine(warm)
     try
       engine.recoverFromTranslog(new TranslogHandler(mapperService), Long.MaxValue)
       engine

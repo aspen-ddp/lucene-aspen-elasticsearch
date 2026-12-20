@@ -1,12 +1,14 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, WriterFenced}
-import org.apache.lucene.index.{IndexWriter, IndexWriterConfig, SegmentInfos}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, Prewarm, PrewarmOptions, WriterFenced}
+import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.Directory
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
-import org.elasticsearch.index.engine.{ElasticsearchReaderManager, EngineConfig, InternalEngine}
+import org.elasticsearch.index.engine.{ElasticsearchReaderManager, Engine, EngineConfig, InternalEngine}
 
+import java.util.concurrent.{ExecutorService, Executors}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.compiletime.uninitialized
 
 /** The engine of an Aspen primary: Elasticsearch's `InternalEngine`, whose every internal refresh also publishes the
@@ -30,10 +32,21 @@ import scala.compiletime.uninitialized
   *
   * `createWriter` and `createInternalReaderManager` run inside `InternalEngine`'s constructor, before this class's own
   * initialisers: the fields they set are `uninitialized` (no initialiser resets them), and the publishing state lives
-  * in the listener, built there. Other writers are fenced by `AspenEngineFactory` before this constructor runs. Ported
-  * from lucene-aspen-opensearch's `AspenPrimaryEngine` (its publishing, not its warming, which comes with stage 4)
+  * in the listener, built there. Other writers are fenced by `AspenEngineFactory` before this constructor runs.
+  *
+  * Each refresh of searches' readers (the EXTERNAL reference manager) that brings new segments also warms them
+  * (`warm`, within the shard directory's `prewarm` limits), after publishing, so replicas are not held up. The warm
+  * runs in the internal reader manager's refresh, which `InternalEngine`'s external manager runs on the same thread
+  * before it swaps the new reader in, so searches never see the new segments cold; internal-only refreshes (flushes,
+  * realtime gets, version lookups) and refreshes while translog recovery is pending do not warm. The first warm, of
+  * the whole index, runs in the background (see `warmNewSegments`). With warming disabled no listener is registered.
+  * Ported from lucene-aspen-opensearch's `AspenPrimaryEngine`; see docs/Design.md, "Caches and warming"
+  *
+  * @param warm warms a new reader's segments that the previous reader did not have (`Prewarm.warm`; tests record
+  *             the calls)
   */
-final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(config):
+final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Warm = Prewarm.warm)
+    extends InternalEngine(config):
 
   /** The engine's `IndexWriter`, kept by `createWriter` */
   private var writer: IndexWriter = uninitialized
@@ -43,6 +56,84 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
 
   /** Tests: runs as each point is published, before its record is written; an exception fails that publish */
   @volatile private[elasticsearch] var beforePublish: () => Unit = () => ()
+
+  /** The last internal reader warmed, referenced (acquired) until a newer one replaces it or the engine stops; null
+    * before the first warm. Taken with `getAndSet` by whoever releases it, so it is released exactly once
+    */
+  private val lastWarmed = AtomicReference[ElasticsearchDirectoryReader](null)
+
+  /** Whether this thread is running a refresh of the EXTERNAL reference manager (searches' readers), which refreshes
+    * the internal manager first: only those internal refreshes warm
+    */
+  private val searchRefresh: ThreadLocal[java.lang.Boolean] = ThreadLocal.withInitial(() => java.lang.Boolean.FALSE)
+
+  /** The shard directory's warming limits */
+  private val prewarm: PrewarmOptions = AspenTranslogProvider.aspenDirectoryOf(engineConfig.getStore).options.prewarm
+
+  if prewarm.enabled then
+    getReferenceManager(Engine.SearcherScope.EXTERNAL).addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit = searchRefresh.set(java.lang.Boolean.TRUE)
+
+      override def afterRefresh(didRefresh: Boolean): Unit = searchRefresh.set(java.lang.Boolean.FALSE)
+    )
+    val internal = getReferenceManager(Engine.SearcherScope.INTERNAL)
+    internal.addListener(new ReferenceManager.RefreshListener:
+      override def beforeRefresh(): Unit = ()
+
+      override def afterRefresh(didRefresh: Boolean): Unit =
+        if searchRefresh.get && !stopping && !pendingTranslogRecovery() then warmNewSegments(internal)
+    )
+
+  /** Whether the engine has begun to close or fail: no warm starts, and the last reader warmed is released */
+  private def stopping: Boolean = publishing == null || publishing.stopping
+
+  /** Warms the internal reader's segments that the last reader warmed did not have, then keeps it as the last one.
+    * Runs inside the internal reader manager's refresh, within a refresh of the external one, after publishing. The
+    * first warm (no reader warmed yet: the whole index) runs in the background, holding its own reference to the
+    * reader, so a promotion or relocation hand-off, whose engine swap refreshes, never waits for it; later warms run
+    * here, before the external manager shows the reader. The previous reader needs no reference of its own: it is the
+    * external manager's current reader, which the external refresh running this holds until it returns. An
+    * interrupted warm keeps the thread's interrupt and is skipped (the new segments stay cold); any other failure of a
+    * warm run here (lucene-aspen's `Prewarm` logs its own; `AlreadyClosedException` from a closing directory
+    * propagates) releases the reader and propagates
+    */
+  private def warmNewSegments(internal: ReferenceManager[ElasticsearchDirectoryReader]): Unit =
+    val current = internal.acquire()
+    val previous = lastWarmed.get
+    if current eq previous then
+      internal.release(current)
+    else
+      if previous == null then
+        current.incRef() // the background warm's own reference, released when it is done
+        try
+          AspenPrimaryEngine.firstWarms.execute: () =>
+            try warm(FilterDirectoryReader.unwrap(current), None, prewarm)
+            catch case e: Throwable => logger.debug(s"The first warm of $shardId failed", e)
+            finally current.decRef()
+        catch
+          case e: Throwable =>
+            current.decRef()
+            internal.release(current)
+            throw e
+      else
+        try warm(FilterDirectoryReader.unwrap(current), Some(FilterDirectoryReader.unwrap(previous)), prewarm)
+        catch
+          case e: InterruptedException =>
+            Thread.currentThread().interrupt()
+            logger.debug(s"A warm of $shardId was interrupted; its new segments stay cold", e)
+          case e: Throwable =>
+            internal.release(current)
+            throw e
+      Option(lastWarmed.getAndSet(current)).foreach(releaseWarmed)
+      if stopping then releaseLastWarmed()
+
+  /** Releases the last reader warmed, if any; called once the engine stops */
+  private def releaseLastWarmed(): Unit = Option(lastWarmed.getAndSet(null)).foreach(releaseWarmed)
+
+  /** Releases a reader taken as the last one warmed. Never fails: a failure closing it is logged */
+  private def releaseWarmed(r: ElasticsearchDirectoryReader): Unit =
+    try r.decRef()
+    catch case e: Exception => logger.debug(s"Releasing a warmed reader of $shardId", e)
 
   override protected def createWriter(directory: Directory, iwc: IndexWriterConfig): IndexWriter =
     val w = super.createWriter(directory, iwc)
@@ -134,9 +225,12 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
           try publisher.close()
           catch case e: Exception => logger.debug(s"Closing the NRT publisher of $shardId", e)
 
-  /** Stops publishing; `publishing` is null if `InternalEngine`'s constructor failed before building it */
+  /** Stops publishing and warming; `publishing` is null if `InternalEngine`'s constructor failed before building it,
+    * and `lastWarmed` if it failed before this class's initialisers ran
+    */
   private def closePublisher(): Unit =
     if publishing != null then publishing.close()
+    if lastWarmed != null then releaseLastWarmed()
 
   override def close(): Unit =
     closePublisher()
@@ -190,3 +284,18 @@ final class AspenPrimaryEngine(config: EngineConfig) extends InternalEngine(conf
     * the refresh (`refreshNeeded`)
     */
   override def allowSearchIdleOptimization(): Boolean = false
+
+object AspenPrimaryEngine:
+  /** Warms a new reader's segments that the previous reader (if any) did not have, within the options' limits */
+  type Warm = (DirectoryReader, Option[DirectoryReader], PrewarmOptions) => Unit
+
+  /** Runs each engine's first warm (of the whole index) off the refresh thread: daemon threads named
+    * `aspen-first-warm-<n>`, made as needed and dropped when idle. Each returns within about the warm's timeout;
+    * nothing needs them on close
+    */
+  private val firstWarms: ExecutorService =
+    val count = AtomicInteger()
+    Executors.newCachedThreadPool: r =>
+      val t = new Thread(r, s"aspen-first-warm-${count.incrementAndGet()}")
+      t.setDaemon(true)
+      t

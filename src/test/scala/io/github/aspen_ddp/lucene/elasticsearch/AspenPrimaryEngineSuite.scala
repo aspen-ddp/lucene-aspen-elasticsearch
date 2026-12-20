@@ -1,17 +1,20 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions, WriterFenced}
-import org.apache.lucene.index.{IndexWriter, IndexWriterConfig}
-import org.apache.lucene.store.AlreadyClosedException
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, BlockCache, DirectoryOptions,
+  Prewarm, PrewarmOptions, WriterFenced}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentReader}
+import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
+import org.scalatest.Assertion
 
 import java.io.IOException
-import java.util.concurrent.TimeUnit
-import scala.concurrent.Future
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Semaphore, TimeUnit}
+import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /** `AspenPrimaryEngine`: each refresh publishes the writer's point to Aspen, once translog recovery is done */
@@ -203,3 +206,282 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
           Try(successor.close())
           Try(b.close())
       finally Try(engine.close())
+
+  // Warming: each refresh of searches' readers warms the segments it adds, through `AspenPrimaryEngine.Warm`
+
+  /** Opens a bootstrapped shard's primary engine on a directory opened with `options`, warming through `warm`, and
+    * runs `body` with the fixture and the engine
+    */
+  private def withPrimaryWarming(options: DirectoryOptions, warm: AspenPrimaryEngine.Warm, indexName: String = testName)
+                                (body: (EngineFixture, AspenPrimaryEngine) => Unit): Future[Assertion] =
+    for
+      index <- newIndex(indexName)
+      _ <- blockingly:
+        val pool = new TestThreadPool("aspen-primary-engine")
+        val dir = AspenDirectory.open(index, options)(using executionContext)
+        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST)
+        try
+          fixture.bootstrap()
+          val engine = fixture.openEngine(warm).asInstanceOf[AspenPrimaryEngine]
+          try body(fixture, engine)
+          finally Try(engine.close())
+        finally
+          fixture.close()
+          ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+          Try(dir.close())
+    yield succeed
+
+  private def segmentNames(reader: DirectoryReader): Set[String] =
+    reader.leaves.asScala.map(_.reader).collect { case s: SegmentReader => s.getSegmentName }.toSet
+
+  /** One call of a `RecordingWarm` */
+  private final case class WarmCall(leavesAreSegmentReaders: Boolean, leavesInAspen: Boolean, segments: Set[String],
+                                    previous: Option[Set[String]], options: PrewarmOptions,
+                                    thread: String)
+
+  /** A warm that records each call and the readers it was given */
+  private final class RecordingWarm extends AspenPrimaryEngine.Warm:
+    val calls = new ConcurrentLinkedQueue[WarmCall]()
+    val readers = new ConcurrentLinkedQueue[DirectoryReader]()
+    @volatile var failWith: Option[Throwable] = None
+    /** Each call's previous reader's reference count, read once the call's hold is opened */
+    val previousRefCounts = new ConcurrentLinkedQueue[Int]()
+    /** Holds each call, once it is recorded, until it is opened; `entered` counts the calls recorded */
+    @volatile var hold: Option[CountDownLatch] = None
+    val entered = new Semaphore(0)
+
+    override def apply(reader: DirectoryReader, previous: Option[DirectoryReader], options: PrewarmOptions): Unit =
+      readers.add(reader)
+      previous.foreach(readers.add)
+      val leaves = reader.leaves.asScala.map(_.reader).toSeq
+      calls.add(WarmCall(leaves.forall(_.isInstanceOf[SegmentReader]),
+        leaves.collect { case s: SegmentReader => s }
+          .forall(s => FilterDirectory.unwrap(s.directory()).isInstanceOf[AspenDirectory]),
+        segmentNames(reader), previous.map(segmentNames), options, Thread.currentThread.getName))
+      entered.release()
+      hold.foreach(_.await(30, TimeUnit.SECONDS))
+      previous.foreach(p => previousRefCounts.add(p.getRefCount))
+      failWith.foreach(e => throw e)
+
+    def all: Seq[WarmCall] = calls.asScala.toSeq
+
+    /** Waits until `n` calls are recorded (the first warm runs in the background), failing after 10 s */
+    def awaitCalls(n: Int): Seq[WarmCall] =
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      while calls.size < n && System.nanoTime() < deadline do Thread.sleep(10)
+      withClue("warm calls recorded: ")(calls.size shouldBe n)
+      all
+
+  atest("the first refresh after recovery warms the whole index, unwrapped to segment readers, in the background"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      val call = warm.awaitCalls(1).head
+      call.previous shouldBe None
+      call.segments should not be empty
+      call.leavesAreSegmentReaders shouldBe true
+      call.leavesInAspen shouldBe true
+      call.options shouldBe opts.prewarm
+      call.thread should startWith("aspen-first-warm")
+
+  atest("later refreshes warm against the previous reader, in the refresh"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      val calls = warm.awaitCalls(2)
+      calls(1).previous shouldBe Some(calls(0).segments)
+      calls(1).segments should not equal calls(0).segments
+      calls(1).thread shouldBe Thread.currentThread.getName
+
+  atest("a refresh that finds nothing new does not warm"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      engine.refresh("test")
+      engine.refresh("test")
+      warm.all should have size 1
+
+  atest("refreshes during translog recovery do not warm"):
+    onShard(): (_, _, fixture) =>
+      val first = fixture.openEngine()
+      try
+        // Updates make the replay look versions up, which refreshes the internal reader part way
+        (0 until 20).foreach(i => fixture.index(first, s"doc-$i", s"""{"v":1}"""))
+        first.refresh("test")
+        (0 until 20 by 2).foreach(i => fixture.index(first, s"doc-$i", s"""{"v":2}"""))
+      finally first.close()
+      fixture.primaryTerm.set(2)
+      val warm = RecordingWarm()
+      val engine = fixture.newEngine(warm).asInstanceOf[AspenPrimaryEngine]
+      try
+        engine.refresh("before-recovery")
+        engine.recoverFromTranslog(new TranslogHandler(fixture.mapperService), Long.MaxValue)
+        // The replay refreshes the internal reader part way, and the recovery ends with a flush: none of those warms.
+        // The first search refresh afterwards warms the whole index
+        warm.all shouldBe empty
+        fixture.index(engine, "doc-new")
+        engine.refresh("after-recovery")
+        warm.awaitCalls(1).head.previous shouldBe None
+      finally engine.close()
+
+  atest("warming disabled warms nothing"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts.copy(prewarm = PrewarmOptions(maxBytes = 0)), warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      fixture.index(engine, "doc-1")
+      engine.refresh("test")
+      Thread.sleep(200)
+      warm.all shouldBe empty
+
+  atest("an internal refresh (a flush) does not warm; the next search refresh does"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.flush(false, true)
+      Thread.sleep(200)
+      warm.all shouldBe empty
+      engine.refresh("test")
+      warm.awaitCalls(1).head.previous shouldBe None
+
+  atest("a failing warm fails the refresh and releases its readers"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      // Prewarm logs its own failures; what reaches the engine is AlreadyClosedException from a closing directory,
+      // which InternalEngine treats as an assertion on an open engine, so another failure stands in for it here
+      warm.failWith = Some(new IllegalStateException("injected warm failure"))
+      fixture.index(engine, "doc-1")
+      intercept[Exception](engine.refresh("test"))
+      warm.failWith = None
+      engine.close()
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+
+  /** The off-heap bytes a primary's refresh adds to the block cache, after indexing `docs` documents */
+  private def cachedAfterRefresh(prewarm: PrewarmOptions, docs: Int): Future[Long] =
+    val cache = new BlockCache(64L * 1024 * 1024, None, 1024)
+    val options = opts.copy(blockCache = cache, blockSize = 1024, readAheadBlocks = 0, prewarm = prewarm)
+    @volatile var used = 0L
+    withPrimaryWarming(options, Prewarm.warm, s"$testName-${prewarm.maxBytes}"): (fixture, engine) =>
+      // The first warm (of the whole index) runs in the background; the second, of the new segment, before the
+      // refresh returns
+      fixture.index(engine, "warm-doc-first")
+      engine.refresh("test")
+      Thread.sleep(500)
+      val before = cache.memoryStats.used
+      (0 until docs).foreach(i => fixture.index(engine, f"warm-doc-$i%010d"))
+      engine.refresh("test")
+      used = cache.memoryStats.used - before
+    .map(_ => used)
+
+  atest("a refresh fills the block cache with the new segment's warmed files"):
+    for
+      warmed <- cachedAfterRefresh(PrewarmOptions(), 500)
+      cold <- cachedAfterRefresh(PrewarmOptions(maxBytes = 0), 500)
+    yield
+      withClue(s"cached bytes warmed $warmed, cold $cold: "):
+        warmed should be > cold
+
+  atest("the first warm runs in the background: the refresh, a close and the next engine's open do not wait for it"):
+    val warm = RecordingWarm()
+    val gate = new CountDownLatch(1)
+    warm.hold = Some(gate)
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      try
+        fixture.index(engine, "doc-0")
+        val start = System.nanoTime()
+        engine.refresh("test")
+        (System.nanoTime() - start).nanos should be < 5.seconds
+        withClue("the first warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+        // As a promotion's or hand-off's engine swap does: the old engine closes, a new one opens on the index
+        engine.close()
+        fixture.primaryTerm.set(2)
+        val next = fixture.openEngine()
+        try
+          fixture.index(next, "doc-1")
+          next.refresh("test")
+        finally next.close()
+        gate.getCount shouldBe 1
+      finally gate.countDown()
+
+  atest("closing the engine during a warm releases every reader"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.entered.drainPermits()
+      val gate = new CountDownLatch(1)
+      warm.hold = Some(gate)
+      fixture.index(engine, "doc-1")
+      val refreshing = Future(blocking(Try(engine.refresh("test"))))(using ExecutionContext.global)
+      withClue("the warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+      engine.close()
+      gate.countDown()
+      Await.ready(refreshing, 30.seconds)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+
+  atest("closing the engine during the first, background warm releases every reader once it ends"):
+    val warm = RecordingWarm()
+    val gate = new CountDownLatch(1)
+    warm.hold = Some(gate)
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      withClue("the first warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+      engine.close()
+      gate.countDown()
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      while warm.readers.asScala.exists(_.getRefCount > 0) && System.nanoTime() < deadline do Thread.sleep(10)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+
+  atest("the previous reader stays referenced through a warm, even as the engine fails"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.entered.drainPermits()
+      val gate = new CountDownLatch(1)
+      warm.hold = Some(gate)
+      fixture.index(engine, "doc-1")
+      val refreshing = Future(blocking(Try(engine.refresh("test"))))(using ExecutionContext.global)
+      withClue("the warm started: ")(warm.entered.tryAcquire(10, TimeUnit.SECONDS) shouldBe true)
+      // Failing the engine closes its reader managers without waiting for the refresh, unlike close
+      engine.failEngine("injected failure during a warm", new Exception("injected"))
+      gate.countDown()
+      Await.ready(refreshing, 30.seconds)
+      warm.previousRefCounts.asScala.toSeq.map(_ > 0) shouldBe Seq(true)
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
+
+  atest("an interrupted warm leaves the engine open and the thread interrupted"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      warm.failWith = Some(new InterruptedException("injected interrupt"))
+      fixture.index(engine, "doc-1")
+      val interrupted =
+        try
+          engine.refresh("test")
+          Thread.interrupted()
+        finally Thread.interrupted(): Unit
+      warm.failWith = None
+      interrupted shouldBe true
+      fixture.failures shouldBe empty
+      fixture.index(engine, "doc-2")
+      engine.refresh("test")
+      warm.awaitCalls(3)
+      engine.close()
+      all(warm.readers.asScala.map(_.getRefCount)) shouldBe 0
