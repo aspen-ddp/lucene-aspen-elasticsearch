@@ -73,7 +73,8 @@ lucene-aspen's.
 - Disk tier at `<first data path>/aspen-cache` (Elasticsearch's data path has no `nodes/0` level), only on nodes with
   the data role; elsewhere `aspen.cache.disk_size` is logged at info as ignored.
 - Startup checks fail node startup with an `IllegalArgumentException` naming the setting: memory size over the JVM's
-  direct memory limit (`JvmInfo`; Elasticsearch's `JvmErgonomics` defaults it to half the heap, shared with Netty);
+  direct memory limit (the JDK's `HotSpotDiagnosticMXBean` option `MaxDirectMemorySize`, as `JvmInfo` reads it:
+  `JvmInfo.Mem` has no getter for it, and a failed read counts as an unknown limit; Elasticsearch's `JvmErgonomics` defaults it to half the heap, shared with Netty);
   over half that limit is a warning; an unknown limit (0) skips the check, logged at debug. A disk tier that cannot be
   opened (`DiskCacheInUse`, `IOException`) fails startup naming `aspen.cache.disk_size` and the path.
 - The plugin's `close` closes its own cache best-effort after the connection; `BlockCache.shared` is never closed.
