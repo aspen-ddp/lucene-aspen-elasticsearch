@@ -3,17 +3,20 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
-import io.github.aspen_ddp.lucene.IndexConfig
+import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.common.unit.{ByteSizeUnit, ByteSizeValue}
+import org.elasticsearch.core.TimeValue
 
 import java.nio.file.Path
 import java.util.UUID
+import scala.concurrent.duration.*
 import scala.util.Try
 
-/** The node settings of the store: the node's Aspen client, and where new shard indexes are created. Every node that
-  * may host Aspen shards, or be elected master, needs the same values. See "One Aspen client per node" in
-  * docs/superpowers/specs/2026-12-18-store-design.md
+/** The node settings of the store: the node's Aspen client, where new shard indexes are created, and the node's block
+  * cache and warming limits. Every node that may host Aspen shards, or be elected master, needs the same client and
+  * index values. See "One Aspen client per node" in docs/superpowers/specs/2026-12-18-store-design.md, and
+  * docs/Design.md, "Caches and warming"
   */
 object AspenNodeSettings:
   /** Path of an Aspen client config file, as Aspen's command-line client takes, under the node's config directory:
@@ -37,7 +40,49 @@ object AspenNodeSettings:
     ByteSizeValue.of(8, ByteSizeUnit.MB), ByteSizeValue.ofBytes(1), ByteSizeValue.ofBytes(Int.MaxValue.toLong),
     Setting.Property.NodeScope)
 
-  def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize)
+  /** The off-heap memory of the node's block cache (`BlockCache` `maxBytes`), 256mb (`BlockCache.DefaultMaxBytes`)
+    * unless set; must be positive. Set, or `aspen.cache.disk_size` set, gives the node its own cache instead of
+    * lucene-aspen's JVM-wide `BlockCache.shared`
+    */
+  val CacheMemorySize: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.cache.memory_size",
+    ByteSizeValue.ofBytes(BlockCache.DefaultMaxBytes), ByteSizeValue.ofBytes(1), ByteSizeValue.ofBytes(Long.MaxValue),
+    Setting.Property.NodeScope)
+
+  /** The bound of the block cache's disk tier (`DiskCacheOptions.maxBytes`), under the node's first data path, on
+    * nodes with the data role only. `0b`, the default: no disk tier
+    */
+  val CacheDiskSize: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.cache.disk_size",
+    ByteSizeValue.ofBytes(0), ByteSizeValue.ofBytes(0), ByteSizeValue.ofBytes(Long.MaxValue),
+    Setting.Property.NodeScope)
+
+  private val DefaultPrewarm = PrewarmOptions()
+
+  /** The most bytes one warm of new segments reads (`PrewarmOptions.maxBytes`), lucene-aspen's default unless set;
+    * zero disables warming
+    */
+  val PrewarmMaxBytes: Setting[ByteSizeValue] = Setting.byteSizeSetting("aspen.prewarm.max_bytes",
+    ByteSizeValue.ofBytes(DefaultPrewarm.maxBytes), ByteSizeValue.ofBytes(0), ByteSizeValue.ofBytes(Long.MaxValue),
+    Setting.Property.NodeScope)
+
+  /** How long a refresh waits for one warm of new segments (`PrewarmOptions.timeout`), lucene-aspen's default unless
+    * set; zero disables warming
+    */
+  val PrewarmTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.prewarm.timeout",
+    TimeValue.timeValueMillis(DefaultPrewarm.timeout.toMillis), TimeValue.ZERO, Setting.Property.NodeScope)
+
+  def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout)
+
+  /** lucene-aspen's default warming options, with the limits of `aspen.prewarm.*` */
+  def prewarmOptions(settings: Settings): PrewarmOptions =
+    DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
+      timeout = PrewarmTimeout.get(settings).millis.millis)
+
+  /** The keys of the block cache and warming settings that `settings` sets, in `all`'s order: those that mean nothing
+    * on a node without an Aspen client
+    */
+  def cacheSettingsSet(settings: Settings): Seq[String] =
+    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout).filter(_.exists(settings)).map(_.getKey)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =
