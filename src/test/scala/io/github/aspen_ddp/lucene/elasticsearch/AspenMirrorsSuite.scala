@@ -1,16 +1,17 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
-import org.elasticsearch.common.settings.{ClusterSettings, Settings}
-import org.elasticsearch.core.IOUtils
-import org.elasticsearch.index.Index
-import org.elasticsearch.index.shard.{ShardId, ShardPath}
-import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.{LogEvent, Logger}
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.lucene.store.{AlreadyClosedException, ByteBuffersDirectory, Directory, FilterDirectory}
+import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import org.elasticsearch.common.logging.Loggers
+import org.elasticsearch.common.settings.{ClusterSettings, Settings}
 import org.elasticsearch.common.unit.ByteSizeValue
+import org.elasticsearch.core.IOUtils
+import org.elasticsearch.index.Index
+import org.elasticsearch.index.shard.{ShardId, ShardPath}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -20,7 +21,6 @@ import java.nio.file.attribute.{FileAttributeView, FileStoreAttributeView}
 import java.nio.file.{FileStore, Files, Path}
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.{ExecutionContext, Promise}
-import org.apache.lucene.store.{AlreadyClosedException, ByteBuffersDirectory, Directory, FilterDirectory}
 import scala.jdk.CollectionConverters.*
 
 class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
@@ -162,6 +162,7 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       appender.start()
       val logger = LogManager.getLogger(AspenMirrors.getClass).asInstanceOf[Logger]
       val level = logger.getLevel
+      logger.setAdditive(false)
       Loggers.setLevel(logger, Level.DEBUG)
       Loggers.addAppender(logger, appender)
       try
@@ -174,8 +175,27 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       finally
         Loggers.removeAppender(logger, appender)
         Loggers.setLevel(logger, level)
+        logger.setAdditive(true)
         appender.stop()
     finally AspenMirrorsSuite.cleanUp(root)
+
+  test("a custom data path shard's leftover goes to the trash under its own root, which the sweep empties"):
+    val root = Files.createTempDirectory("aspen-mirrors-custom")
+    try
+      val dataPath = Files.createDirectories(root.resolve("custom").resolve("uuid").resolve("0"))
+      val statePath = Files.createDirectories(root.resolve("node").resolve("indices").resolve("uuid").resolve("0"))
+      val path = new ShardPath(true, dataPath, statePath, new ShardId(new Index("aspen-index", "uuid"), 0))
+      path.getRootDataPath shouldBe root.resolve("custom")
+      AspenMirrors.trash(path.getRootDataPath) shouldBe root.resolve("custom").resolve("aspen-mirror-trash")
+      val nested = Files.createDirectories(AspenMirrors.folder(path).resolve("index-id"))
+      Files.write(nested.resolve("file-1"), Array.fill[Byte](16)(1))
+      AspenMirrors.deleteLeftover(path)
+      assert(!Files.exists(AspenMirrors.folder(path)))
+      AspenMirrors.sweepTrash(Seq(path.getRootDataPath))
+      eventually(timeout(Span(10, Seconds))):
+        trashEntries(path) shouldBe empty
+    finally
+      IOUtils.rm(root)
 
   test("deleteLeftover keeps a mirror folder that is in use, and moves it once the directory is closed"):
     withShardPath: path =>
