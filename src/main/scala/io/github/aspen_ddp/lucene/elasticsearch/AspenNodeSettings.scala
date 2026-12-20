@@ -4,13 +4,16 @@ import io.github.aspen_ddp.aspen.client.{GroupObjectAllocatorId, ObjectAllocator
 import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
+import org.elasticsearch.cluster.node.DiscoveryNode
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.common.unit.{ByteSizeUnit, ByteSizeValue}
 import org.elasticsearch.core.TimeValue
+import org.elasticsearch.indices.recovery.RecoverySettings
 
 import java.nio.file.Path
 import java.util.UUID
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /** The node settings of the store: the node's Aspen client, where new shard indexes are created, and the node's block
@@ -70,19 +73,95 @@ object AspenNodeSettings:
   val PrewarmTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.prewarm.timeout",
     TimeValue.timeValueMillis(DefaultPrewarm.timeout.toMillis), TimeValue.ZERO, Setting.Property.NodeScope)
 
+  /** The node's tier: `hot` nodes keep a full local mirror of the shards they host, `warm` nodes read from Aspen
+    * through the block cache. Must be `hot` or `warm`. Unset, it comes from the node's roles (`tierFromRoles`)
+    */
+  val NodeTier: Setting[String] = new Setting[String]("aspen.node.tier", (s: Settings) => tierFromRoles(s),
+    (value: String) =>
+      if value == "hot" || value == "warm" then value
+      else throw new IllegalArgumentException(s"aspen.node.tier must be hot or warm, not \"$value\""),
+    Setting.Property.NodeScope)
+
+  /** The tier a node with these settings' roles gets when `aspen.node.tier` is unset: `hot` when the roles include
+    * `data_hot` and none of `data`, `data_warm`, `data_cold`, `data_frozen` (`data_content` does not count); `warm`
+    * otherwise. A node with the default roles carries `data`, a member of every tier, so it is warm
+    */
+  def tierFromRoles(settings: Settings): String =
+    val roles = DiscoveryNode.getRolesFromSettings(settings).asScala.map(_.roleName).toSet
+    if roles.contains("data_hot") && Set("data", "data_warm", "data_cold", "data_frozen").forall(!roles.contains(_))
+    then "hot"
+    else "warm"
+
+  /** Whether a hot node's shard copy serves before its local mirror is complete, reading what is not yet local from
+    * Aspen while it downloads; true unless set. When false, mirrors show only commits and refreshes that are local,
+    * and a new hot copy waits for its local copy before it serves (`AspenServeFirstWait`), within the limits below.
+    *
+    * '''Serve-first off is a preference, not a guarantee.''' Operators may read `aspen.mirror.serve_first: false` as
+    * "a hot copy never serves until it is fully local". It does not mean that:
+    *  - ''A bounded wait.'' A peer recovery target on a hot node (a new replica, or a relocation target) waits for its
+    *    local copy before its recovery contacts its source, but at most `effectiveWait`: `aspen.mirror.wait_timeout`
+    *    (20 minutes by default, about 120 GB at 100 MB/s), capped at one minute under
+    *    `indices.recovery.recovery_activity_timeout` (30 minutes by default), past which Elasticsearch fails a recovery
+    *    that shows no activity. Raising the wait past that cap needs `indices.recovery.recovery_activity_timeout`
+    *    raised too. Without a bound, a shard larger than the node's free space, a download held back by the disk
+    *    floor or a slow Aspen system would leave a relocation or a new replica stuck for good, with nothing to show
+    *    the operator but a recovery that never ends.
+    *  - ''Serve, not fail, at the limit.'' Past the wait, or as soon as the free-space floor (the high disk watermark)
+    *    holds the download back, the copy serves anyway, reading what is not local from Aspen as every warm copy
+    *    does, and logs one warning naming the shard, about how many bytes are still remote, and why. Failing the
+    *    recovery instead would be retried `index.allocation.max_retries` times, each retry meeting the same download
+    *    and disk, then leave the shard unassigned until `_cluster/reroute?retry_failed`: a new replica would leave
+    *    the index yellow. Remote reads are always correct, so serving is the safer failure. Likewise, while the
+    *    floor holds a serving hot replica's downloads back, it shows each refresh at once, reading remotely, rather
+    *    than staying on an old point.
+    *  - ''Never on promotion or a primary's recovery.'' A promoted replica, a primary recovering after a restart and a
+    *    lost primary allocated on another node never wait, whatever the setting: until a promotion finishes the shard
+    *    takes no writes, and until a primary's recovery finishes it serves nothing (it is red), so a wait of up to 20
+    *    minutes would turn a failover of seconds into an outage. Only new replicas and relocation targets wait, while
+    *    the existing copy keeps serving.
+    *
+    * A waiting recovery holds its node's incoming recovery slot (and, for a relocation, the source's outgoing slot)
+    * for up to the wait, throttling other recoveries on those nodes. See "Serve-first off is a preference, not a
+    * guarantee" in docs/Design.md
+    */
+  val MirrorServeFirst: Setting[java.lang.Boolean] =
+    Setting.boolSetting("aspen.mirror.serve_first", true, Setting.Property.NodeScope)
+
+  /** The longest a new replica or relocation target on a hot node waits for its local copy with serve-first off; 20m
+    * unless set. `effectiveWait` caps it at one minute under `indices.recovery.recovery_activity_timeout`
+    */
+  val MirrorWaitTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.mirror.wait_timeout",
+    TimeValue.timeValueMinutes(20), TimeValue.ZERO, Setting.Property.NodeScope)
+
   def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
-    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout)
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout)
+
+  def isHot(settings: Settings): Boolean = NodeTier.get(settings) == "hot"
+
+  /** The wait of serve-first off: `aspen.mirror.wait_timeout`, at most one minute under
+    * `indices.recovery.recovery_activity_timeout` (which fails a recovery idle that long), and at least 0
+    */
+  def effectiveWait(settings: Settings): FiniteDuration =
+    effectiveWait(MirrorWaitTimeout.get(settings),
+      RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings))
+
+  /** As `effectiveWait(settings)`, from `aspen.mirror.wait_timeout` and the current
+    * `indices.recovery.recovery_activity_timeout` (a dynamic setting)
+    */
+  def effectiveWait(waitTimeout: TimeValue, activityTimeout: TimeValue): FiniteDuration =
+    math.max(0L, math.min(waitTimeout.millis, activityTimeout.millis - 60000L)).millis
 
   /** lucene-aspen's default warming options, with the limits of `aspen.prewarm.*` */
   def prewarmOptions(settings: Settings): PrewarmOptions =
     DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
       timeout = PrewarmTimeout.get(settings).millis.millis)
 
-  /** The keys of the block cache and warming settings that `settings` sets, in `all`'s order: those that mean nothing
-    * on a node without an Aspen client
+  /** The keys of the block cache, warming and hot tier settings that `settings` sets, in `all`'s order: those that
+    * mean nothing on a node without an Aspen client. A tier derived from the roles is not set
     */
-  def cacheSettingsSet(settings: Settings): Seq[String] =
-    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout).filter(_.exists(settings)).map(_.getKey)
+  def clientOnlySettingsSet(settings: Settings): Seq[String] =
+    Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst,
+      MirrorWaitTimeout).filter(_.exists(settings)).map(_.getKey)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =

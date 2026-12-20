@@ -120,7 +120,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * and, when `aspen.client.config` is set, builds the node's block cache (`AspenNodeCache`: a memory size over the
     * JVM's direct memory limit, or a disk tier that cannot be opened, fails startup) and starts connecting to Aspen in
     * the background: an unreachable Aspen system fails only Aspen shards, until it is reachable. On a node without
-    * `aspen.client.config` the cache and warming settings have no effect, and a warning names those set
+    * `aspen.client.config` the cache, warming and tier settings have no effect, and a warning names those set
     */
   private[elasticsearch] def startAspen(environment: Environment, nodeEnvironment: NodeEnvironment): Unit =
     val settings = environment.settings
@@ -139,7 +139,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
       aspenConnection = Some(connection)
       connection.start()
     else
-      val ignored = AspenNodeSettings.cacheSettingsSet(settings)
+      val ignored = AspenNodeSettings.clientOnlySettingsSet(settings)
       if ignored.nonEmpty then
         AspenPlugin.log.warn(s"${ignored.mkString(", ")} ignored: the node has no Aspen client " +
           s"(${AspenNodeSettings.ClientConfig.getKey} is not set)")

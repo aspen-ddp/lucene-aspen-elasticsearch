@@ -5,6 +5,7 @@ import io.github.aspen_ddp.aspen.common.allocation_group.AllocationGroupId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, IndexConfig, PrewarmOptions}
 import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.core.TimeValue
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.nio.file.Path
@@ -30,7 +31,8 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     assert(AspenNodeSettings.all.forall(_.hasNodeScope))
     assert(AspenNodeSettings.all.map(_.getKey) == Seq("aspen.client.config", "aspen.index.metadata_allocator",
       "aspen.index.content_allocator", "aspen.index.chunk_size", "aspen.cache.memory_size", "aspen.cache.disk_size",
-      "aspen.prewarm.max_bytes", "aspen.prewarm.timeout"))
+      "aspen.prewarm.max_bytes", "aspen.prewarm.timeout", "aspen.node.tier", "aspen.mirror.serve_first",
+      "aspen.mirror.wait_timeout"))
     assert(!AspenNodeSettings.all.exists(_.isDynamic))
     assert(AspenNodeSettings.ClientConfig.get(Settings.EMPTY) == "")
     assert(AspenNodeSettings.ChunkSize.get(Settings.EMPTY).getBytes == IndexConfig.DefaultChunkSize)
@@ -104,8 +106,46 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     val noTime = Settings.builder().put("aspen.prewarm.timeout", "0s").build()
     assert(!AspenNodeSettings.prewarmOptions(noTime).enabled)
 
-  test("cacheSettingsSet names the cache and warming settings a node sets, in order"):
-    assert(AspenNodeSettings.cacheSettingsSet(Settings.EMPTY).isEmpty)
+  test("clientOnlySettingsSet names the cache, warming and tier settings a node sets, in order"):
+    assert(AspenNodeSettings.clientOnlySettingsSet(Settings.EMPTY).isEmpty)
     val s = Settings.builder().put("aspen.prewarm.timeout", "1s").put("aspen.cache.memory_size", "8mb")
       .put("aspen.index.chunk_size", "1mb").build()
-    assert(AspenNodeSettings.cacheSettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+    assert(AspenNodeSettings.clientOnlySettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+
+  private def roles(rs: String*): Settings =
+    Settings.builder().putList("node.roles", rs*).build()
+
+  test("the tier comes from the node's roles"):
+    val hot = Seq(Seq("data_hot"), Seq("data_hot", "data_content"), Seq("master", "data_hot", "data_content"))
+    val warm = Seq(Seq("data_warm"), Seq("data_cold"), Seq("data_content"), Seq("data_hot", "data_warm"),
+      Seq("data_hot", "data_frozen"), Seq("data"), Seq("master"))
+    hot.foreach(r => assert(AspenNodeSettings.isHot(roles(r*)), r))
+    warm.foreach(r => assert(!AspenNodeSettings.isHot(roles(r*)), r))
+    assert(AspenNodeSettings.NodeTier.get(Settings.EMPTY) == "warm")
+    assert(!AspenNodeSettings.isHot(Settings.EMPTY))
+
+  test("aspen.node.tier overrides the roles"):
+    def withTier(tier: String, rs: String*) =
+      Settings.builder().put(roles(rs*)).put("aspen.node.tier", tier).build()
+    assert(!AspenNodeSettings.isHot(withTier("warm", "data_hot")))
+    assert(AspenNodeSettings.isHot(withTier("hot", "data_warm")))
+
+  test("an invalid tier is refused"):
+    val s = Settings.builder().put("aspen.node.tier", "cold").build()
+    val e = intercept[IllegalArgumentException](AspenNodeSettings.NodeTier.get(s))
+    assert(e.getMessage.contains("aspen.node.tier") && e.getMessage.contains("cold"), e.getMessage)
+
+  test("the mirror settings default to serve first and 20 minutes"):
+    val first = AspenNodeSettings.MirrorServeFirst
+    val wait = AspenNodeSettings.MirrorWaitTimeout
+    assert(first.getKey == "aspen.mirror.serve_first" && wait.getKey == "aspen.mirror.wait_timeout")
+    assert(first.get(Settings.EMPTY).booleanValue)
+    assert(wait.get(Settings.EMPTY) == TimeValue.timeValueMinutes(20))
+    assert(first.hasNodeScope && wait.hasNodeScope && !first.isDynamic && !wait.isDynamic)
+
+  test("effectiveWait stays a minute under the recovery activity timeout"):
+    def m(n: Long) = TimeValue.timeValueMinutes(n)
+    assert(AspenNodeSettings.effectiveWait(m(20), m(30)) == 20.minutes)
+    assert(AspenNodeSettings.effectiveWait(m(20), m(10)) == 9.minutes)
+    assert(AspenNodeSettings.effectiveWait(m(20), TimeValue.timeValueSeconds(30)) == 0.millis)
+    assert(AspenNodeSettings.effectiveWait(TimeValue.ZERO, m(30)) == 0.millis)

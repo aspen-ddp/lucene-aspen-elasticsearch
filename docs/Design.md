@@ -618,6 +618,25 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   timeout is reached only when Aspen itself is slow. Flushes, realtime gets, recoveries and a hand-off's refreshes
   never wait for a warm.
 
+## Hot and warm tiers (stage 5, in progress)
+
+Ported from lucene-aspen-opensearch; the decisions are in `docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`.
+A hot node keeps a local mirror of the shards it hosts, a warm node reads from Aspen through the block cache. **Only
+the settings are implemented so far; the mirror, serve-first and recovery behaviour below them are planned.**
+
+- `aspen.node.tier` (`hot` or `warm`; any other value fails node startup). Unset, the tier comes from the node's roles
+  (`DiscoveryNode.getRolesFromSettings`): hot when they include `data_hot` and none of `data`, `data_warm`,
+  `data_cold`, `data_frozen` (`data_content` does not count), warm otherwise. A node with the default roles carries
+  `data`, a member of every tier, so it is warm.
+- `aspen.mirror.serve_first` (default `true`): whether a hot copy serves before its mirror is complete. Serve-first off
+  is a preference with a bounded wait, not a guarantee (planned).
+- `aspen.mirror.wait_timeout` (default `20m`): the longest a new replica or relocation target waits for its local copy
+  with serve-first off, capped at one minute under `indices.recovery.recovery_activity_timeout`
+  (`AspenNodeSettings.effectiveWait`).
+
+All three are node-scoped and not dynamic. On a node without an Aspen client, setting any of them (a derived tier is not
+set) logs the same "ignored" warning as the cache settings.
+
 ## Constraints
 
 - **Elasticsearch version.** The fork tracks Elasticsearch main, now 9.7.0-SNAPSHOT, built with JDK 21. Builds for

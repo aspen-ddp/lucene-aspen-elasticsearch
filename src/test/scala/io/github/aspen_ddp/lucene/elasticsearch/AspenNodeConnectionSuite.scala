@@ -191,6 +191,18 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
         warnings.size shouldBe 1
         warnings.head should include("aspen.cache.disk_size")
 
+  atest("a node without an Aspen client warns about tier settings it sets, not derived ones"):
+    blockingly:
+      def warnings(builder: Settings.Builder) =
+        LogCapture(classOf[AspenPlugin]): logged =>
+          withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()), builder)((_, _) => ())
+          logged().filter(_.contains("aspen.node.tier"))
+      warnings(Settings.builder().putList("node.roles", "master", "data_hot")) shouldBe empty
+      val set = warnings(Settings.builder().putList("node.roles", "master", "data_hot")
+        .put("aspen.node.tier", "hot").put("aspen.mirror.serve_first", "false"))
+      set.size shouldBe 1
+      set.head should include("aspen.mirror.serve_first")
+
   atest("close closes the node's own cache, freeing its disk tier"):
     blockingly:
       withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()),
