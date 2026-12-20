@@ -85,3 +85,19 @@ class AspenNodeCacheSuite extends AnyFunSuite:
     assert(max >= 0)
     val option = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments
     if option.stream().anyMatch(_.startsWith("-XX:MaxDirectMemorySize=")) then assert(max > 0)
+
+  test("the direct memory check names the memory size's default when it is not set"):
+    withDataPath: (_, build) =>
+      val e = intercept[IllegalArgumentException](build(settings("aspen.cache.disk_size" -> "10mb"), true, 128 * MiB))
+      assert(e.getMessage.contains("aspen.cache.memory_size"))
+      assert(e.getMessage.contains("default"))
+
+  test("a node's own cache is logged with its sizes and the direct memory limit it was checked against"):
+    withDataPath: (_, build) =>
+      LogCapture(AspenNodeCache.getClass): logged =>
+        build(settings("aspen.cache.memory_size" -> "32mb", "aspen.cache.disk_size" -> "10mb"), true, 1024 * MiB)
+        build(settings("aspen.cache.memory_size" -> "16mb"), false, 0L)
+        val lines = logged().filter(_.contains("block cache"))
+        assert(lines.exists(l => l.contains(s"${32 * MiB}") && l.contains(s"${10 * MiB}") && l.contains(s"${1024 * MiB}")),
+          lines)
+        assert(lines.exists(l => l.contains(s"${16 * MiB}") && l.contains("unknown")), lines)

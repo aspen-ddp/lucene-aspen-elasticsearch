@@ -21,7 +21,8 @@ object AspenNodeCache:
 
   /** The node's own cache, or `None` to keep `BlockCache.shared`. Fails `IllegalArgumentException` naming the setting
     * when the memory size exceeds `directMemoryMax` (the JVM's direct memory limit; 0 when unknown, skipping the
-    * check), or when the disk tier cannot be opened (another cache holds it, an I/O failure)
+    * check), or when the disk tier cannot be opened (another cache holds it, an I/O failure). Logs the cache built,
+    * with the limit it was checked against, at info
     *
     * @param dataPath        the node's first data path, the disk tier's parent
     * @param dataNode        whether the node has a data role: only data nodes read blocks, so only they get a tier
@@ -35,13 +36,18 @@ object AspenNodeCache:
     else
       val memory = AspenNodeSettings.CacheMemorySize.get(settings).getBytes
       val diskBytes = AspenNodeSettings.CacheDiskSize.get(settings).getBytes
+      // The memory size as set, or said to be the default: setting the disk tier alone gives a node its own cache of
+      // the default memory size, which the operator may not have chosen
+      val memoryDesc =
+        if AspenNodeSettings.CacheMemorySize.exists(settings) then s"$memoryKey ($memory bytes)"
+        else s"$memoryKey (its default, $memory bytes, as $diskKey is set)"
       if directMemoryMax <= 0 then
-        log.debug(s"The JVM's direct memory limit is unknown: $memoryKey ($memory bytes) is not checked against it")
+        log.debug(s"The JVM's direct memory limit is unknown: $memoryDesc is not checked against it")
       else if memory > directMemoryMax then
-        throw new IllegalArgumentException(s"$memoryKey ($memory bytes) exceeds the JVM's direct memory limit " +
+        throw new IllegalArgumentException(s"$memoryDesc exceeds the JVM's direct memory limit " +
           s"($directMemoryMax bytes, -XX:MaxDirectMemorySize), which the off-heap block cache counts against")
       else if memory > directMemoryMax / 2 then
-        log.warn(s"$memoryKey ($memory bytes) is over half the JVM's direct memory limit ($directMemoryMax bytes), " +
+        log.warn(s"$memoryDesc is over half the JVM's direct memory limit ($directMemoryMax bytes), " +
           "which Netty and other direct buffers share")
       val path = dataPath.resolve(DiskFolder)
       val disk =
@@ -51,10 +57,15 @@ object AspenNodeCache:
           if diskBytes > 0 then
             log.info(s"$diskKey is ignored on a node without a data role: it reads no Aspen blocks")
           None
-      try Some(new BlockCache(memory, disk))
-      catch
-        case e @ (_: DiskCacheInUse | _: IOException) =>
-          throw new IllegalArgumentException(s"$diskKey: cannot open the block cache's disk tier at $path", e)
+      val cache =
+        try new BlockCache(memory, disk)
+        catch
+          case e @ (_: DiskCacheInUse | _: IOException) =>
+            throw new IllegalArgumentException(s"$diskKey: cannot open the block cache's disk tier at $path", e)
+      val limit = if directMemoryMax > 0 then s"$directMemoryMax bytes" else "unknown"
+      val tier = disk.fold("no disk tier")(d => s"a disk tier of ${d.maxBytes} bytes at $path")
+      log.info(s"The node's block cache: $memory bytes off-heap and $tier; the JVM's direct memory limit: $limit")
+      Some(cache)
 
   /** The JVM's direct memory limit in bytes (its `MaxDirectMemorySize` option, read as Elasticsearch's `JvmInfo` reads
     * it, whose `Mem` has no getter for it); 0 when unset or unreadable (any failure is logged at debug), which skips

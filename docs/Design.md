@@ -571,8 +571,11 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   sets it to half the heap unless the operator does. Over half of it is logged at warn. The limit is the JVM's
   `MaxDirectMemorySize` option, read through the JDK's `HotSpotDiagnosticMXBean` as Elasticsearch's `JvmInfo` reads
   it (`JvmInfo.Mem` has no getter for it); unset or unreadable, it counts as unknown and the check is skipped, logged
-  at debug. A disk tier that cannot be opened (`DiskCacheInUse`, an I/O failure) fails startup too, naming
-  `aspen.cache.disk_size` and the path.
+  at debug. Setting only `aspen.cache.disk_size` gives the node its own cache of the default memory size, and the
+  check's messages say so, as the operator did not choose it. A disk tier that cannot be opened (`DiskCacheInUse`, an
+  I/O failure) fails startup too, naming `aspen.cache.disk_size` and the path. A node that builds its own cache logs
+  it at info: its memory size, its disk tier, and the direct memory limit it was checked against ("unknown" when the
+  check was skipped).
 - **Operational requirements.** Direct memory covers `aspen.cache.memory_size` besides Netty's buffers; data nodes
   with `aspen.cache.disk_size` set need that much disk free under their first data path.
 - **Warming on replicas (implemented, stage 3).** `AspenSearchEngine` reads through lucene-aspen's

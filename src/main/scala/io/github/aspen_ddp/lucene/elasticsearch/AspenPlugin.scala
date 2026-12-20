@@ -51,7 +51,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * before the connection starts, not per connection attempt: a retry would find the disk tier's lock held by the
     * failed attempt's cache
     */
-  @volatile private var nodeCache: Option[(Option[BlockCache], PrewarmOptions)] = None
+  @volatile private var nodeCache: Option[AspenPlugin.NodeCache] = None
 
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenPlugin.daemonThreads("aspen-node"))
@@ -128,7 +128,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
       AspenNodeSettings.clientConfigPath(settings, environment.configDir)
       AspenNodeSettings.indexConfig(settings)
       val nodeId = nodeEnvironment.nodeId
-      nodeCache = Some((AspenNodeCache.build(settings, nodeEnvironment.nodeDataPaths()(0),
+      nodeCache = Some(AspenPlugin.NodeCache(AspenNodeCache.build(settings, nodeEnvironment.nodeDataPaths()(0),
         DiscoveryNode.canContainData(settings), AspenNodeCache.directMemoryMax()),
         AspenNodeSettings.prewarmOptions(settings)))
       given ExecutionContext = aspenContext
@@ -148,9 +148,9 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * `BlockCache.shared`) and its warming limits. Fails `IllegalStateException` before `startAspen` has built them
     */
   protected def nodeDirectoryOptions(nodeId: String): DirectoryOptions =
-    val (cache, prewarm) = nodeCache.getOrElse(throw new IllegalStateException(
+    val node = nodeCache.getOrElse(throw new IllegalStateException(
       "the node's block cache is built by startAspen, on a node with aspen.client.config"))
-    AspenNode.directoryOptions(nodeId, cache.getOrElse(BlockCache.shared), prewarm)
+    AspenNode.directoryOptions(nodeId, node.cache.getOrElse(BlockCache.shared), node.prewarm)
 
   /** The least time between a failed connection attempt and the next; tests shorten it */
   protected def aspenRetryFloor: FiniteDuration = 5.seconds
@@ -246,7 +246,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     */
   override def close(): Unit =
     aspenConnection.foreach(c => Try(c.close()))
-    nodeCache.flatMap(_._1).foreach(c => Try(c.close()))
+    nodeCache.flatMap(_.cache).foreach(c => Try(c.close()))
 
   override def getEngineFactory(indexSettings: IndexSettings): Optional[EngineFactory] =
     if isAspen(indexSettings) then Optional.of(engineFactory) else Optional.empty()
@@ -258,6 +258,9 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     IndexModule.INDEX_STORE_TYPE_SETTING.get(indexSettings.getSettings) == AspenPlugin.StoreType
 
 object AspenPlugin:
+  /** The node's own block cache (`None`: `BlockCache.shared`) and the warming limits of its shard directories */
+  private final case class NodeCache(cache: Option[BlockCache], prewarm: PrewarmOptions)
+
   /** The `index.store.type` of indices whose shards are in Aspen */
   val StoreType = "aspen"
 
