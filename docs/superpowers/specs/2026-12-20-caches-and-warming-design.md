@@ -1,6 +1,6 @@
 # Caches and warming: design
 
-Status: approved (Todo.txt item 4, stage 4)
+Status: implemented (Todo.txt item 4, stage 4); docs/Design.md, "Caches and warming", is current
 
 ## Intent
 

@@ -5,7 +5,8 @@
 #   - creates an index.aspen.enabled index of two shards, indexes and searches documents, and checks that no shard
 #     path on either node has a local index or translog folder;
 #   - creates a one-shard index with one search replica: a search pinned to each node (preference=_only_nodes) finds
-#     every document after a refresh, and no local index or translog folder exists;
+#     every document after a refresh, and no local index or translog folder exists; the data node, started with a
+#     block cache disk tier (aspen.cache.disk_size), has block files in data/aspen-cache, and the master none;
 #   - moves that index's primary to the other node (a reroute move): green, every document on both nodes, writable,
 #     and the move, the index's only recovery then, is a peer recovery that copied 0 files and 0 bytes;
 #   - snapshots the first index into a file system repository and restores it under a new name: green, store type
@@ -137,7 +138,8 @@ start_node() { # home name http-port transport-port extra-settings...
 start_node "$scratch/es" check-node "$port" "$transport" > "$scratch/es.out" 2>&1 &
 es_pid=$!
 start_second() {
-  start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data >> "$scratch/es2.out" 2>&1 &
+  start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data \
+    -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
   es2_pid=$!
 }
 start_second
@@ -219,6 +221,12 @@ for n in check-node check-node-2; do
   [ "$rfound" = "10" ] || fail "a search on $n found '$rfound' documents of the replica index, not 10"
 done
 no_local_folders "$rep_uuid" || fail "a local index or translog folder exists under a replica index's shard path"
+# The data-only node has a block cache with a disk tier; the first node, without cache settings, has none
+tier="$scratch/es2/data/aspen-cache"
+[ -d "$tier" ] || fail "the node with aspen.cache.disk_size has no disk tier at $tier"
+[ -n "$(find "$tier" -type f -print -quit)" ] || fail "the disk tier at $tier holds no block files"
+echo "The disk tier at $tier holds $(find "$tier" -type f | wc -l) files"
+[ ! -e "$scratch/es/data/aspen-cache" ] || fail "the node without cache settings has a disk tier"
 echo "Index $rep_uuid with a replica: both nodes find all 10 documents after a refresh;" \
   "no local index or translog folder"
 sed 's/^/  /' "$scratch/replica-shards.out"

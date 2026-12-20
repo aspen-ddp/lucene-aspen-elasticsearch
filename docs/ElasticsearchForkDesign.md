@@ -15,7 +15,11 @@ same for everything else, and what the tests cover.
 
 **Status:** ten changes are implemented (sections 4 to 13); the others are planned, in the stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
-builds them.
+builds them. Stage 4 (caches and warming) needed no change: the primary's warming hooks into
+`InternalEngine`'s reference managers through `getReferenceManager`, which is `protected final`, and the
+external manager refreshes the internal one on the same thread; the cache's direct-memory check reads the JVM's
+`MaxDirectMemorySize` from the JDK (`HotSpotDiagnosticMXBean`), as `JvmInfo` does, since `JvmInfo.Mem` has no getter
+for it. A getter there would be a reasonable upstream addition, but nothing here needs it.
 
 ## Contents
 

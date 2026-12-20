@@ -6,7 +6,9 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stages 0 to 3 of 5 are implemented. Stage 3's copy-free search replicas
+**Status:** stages 0 to 4 of 5 are implemented. Stage 4
+(`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for the
+block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's copy-free search replicas
 (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the search
 engine, replica recovery, moves and failures) and its copy-free primary relocation
 (`docs/superpowers/specs/2026-12-19-primary-relocation-design.md`: fork change 14, the relocation handler and the
@@ -559,8 +561,11 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   tier lock is dropped by the OS, and the tier's next open rescans its folder).
 - **The disk tier (implemented).** Under `<first data path>/aspen-cache` (Elasticsearch's data path has no `nodes/0`
   level), one per node, and only on nodes with a data role (`DiscoveryNode.canContainData`): others read no blocks,
-  so on them `aspen.cache.disk_size` is logged at info as ignored. The folder is a cache: removing it while the node
-  is down is always safe.
+  so on them `aspen.cache.disk_size` is logged at info as ignored. The plugin's entitlement policy grants read-write
+  access to that folder alone (see "Packaging"). Elasticsearch leaves the folder alone: `NodeEnvironment` reads only
+  `indices` and the node's metadata state, and `elasticsearch-node repurpose` removes only those, so a node
+  repurposed away from a data role keeps the folder until an operator removes it. The folder is a cache: removing it
+  while the node is down is always safe.
 - **Start-up checks (implemented).** `aspen.cache.memory_size` larger than the JVM's direct memory limit fails node
   startup, naming the setting: the off-heap cache counts against it, Netty shares it, and Elasticsearch's launcher
   sets it to half the heap unless the operator does. Over half of it is logged at warn. The limit is the JVM's
@@ -632,9 +637,12 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   - `manage_threads`: Aspen, Netty and Scala's global execution context start threads;
   - `load_native_libraries`: zstd-jni, and Netty's native transports (QUIC's quiche, which Aspen's client needs, and
     epoll);
-  Files under the data path, for mirrors and the block cache's disk tier, are granted with the stages that write them
-  (4 and 5), not before: each grant needs an observed or documented need (`CLAUDE.md`), and `AspenPluginSuite` pins
-  the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
+  - `files`, read-write, `relative_path: "aspen-cache"` relative to `data`: lucene-aspen's block cache keeps its disk
+    tier there (`aspen.cache.disk_size`, stage 4). Only that folder, not the whole data path. The direct-memory
+    check's read of the JVM's `MaxDirectMemorySize` (through `HotSpotDiagnosticMXBean`) needs no grant: none is
+    refused at runtime.
+  Files the mirrors write under the data path are granted with stage 5, not before: each grant needs an observed or
+  documented need (`CLAUDE.md`), and `AspenPluginSuite` pins the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
   They are enough at runtime: `check-plugin-aspen.sh` runs the client against a real Aspen system with entitlements
   enforced and finds no `NotEntitledException`; quiche, epoll and zstd-jni all load.
 - **No shading.** Elasticsearch's `lib/` holds none of the bundled libraries, where OpenSearch's held protobuf and
@@ -656,7 +664,9 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   runs two nodes connected to it: an Aspen index of two shards created, indexed and searched with no local `index/` or
   `translog/` folder; a snapshot and a restore under a new name, and a restore changing the store type refused with
   nothing created; a one-shard index with one search replica, searched with `preference=_only_nodes` on each node
-  after a refresh (both find every document, no local folder); a restart of the data node; deletion of both indices
+  after a refresh (both find every document, no local folder); the data node, started with a block cache disk tier
+  (`aspen.cache.memory_size` and `aspen.cache.disk_size` at 64 MB), has block files in `data/aspen-cache` and the
+  master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of both indices
   through the cleaner (`aspen_deletions` and its log line). It fails on any entitlement failure and records the native
   libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
 
@@ -694,7 +704,14 @@ Elasticsearch's own `RefreshListeners` (a `wait_for` location), nor scheduling a
 a shown point's state failing to read, force merges as no-ops, a corruption failing the replica's engine reported as
 itself (the corruption marker refused without a warning), and that the replica never locks, sets a token or writes.
 `AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new writer took the index over, which
-fails its engine for the fence. `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the
+fails its engine for the fence, and the primary's warming (through a recording warm, and the real one filling a block
+cache): the first warm whole and in the background (a close and the next engine's open not waiting for it), later
+warms against the previous reader, none for a refresh with nothing new, a flush or translog recovery, none with
+warming off, failing and interrupted warms, and every reader released when the engine closes or fails mid-warm.
+`AspenNodeCacheSuite` covers the node's cache from its settings (none: the shared cache; the direct-memory check; the
+disk tier, on data nodes only, and one in use), and `AspenNodeConnectionSuite` its wiring: one cache across connection
+retries, the warming limits reaching the directories, settings on a node without a client ignored with a warning, and
+the cache closed with the plugin. `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the
 routing table, recoveries that copy nothing, no `write.lock` or token on a replica's directory, searches on each replica
 after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
 five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
