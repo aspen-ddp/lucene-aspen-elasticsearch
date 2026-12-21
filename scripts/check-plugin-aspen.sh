@@ -145,7 +145,8 @@ es_pid=$!
 second_tier=() # extra settings for the second node's next start (aspen.node.tier), none: its roles make it hot
 start_second() {
   start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data_hot,data_content \
-    "${second_tier[@]}" -Elogger.io.github.aspen_ddp.lucene.elasticsearch=debug -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
+    "${second_tier[@]}" -Elogger.io.github.aspen_ddp.lucene.elasticsearch=debug \
+    -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
   es2_pid=$!
 }
 start_second
@@ -293,14 +294,15 @@ echo "The primary of index $rep_uuid moved from $from_node to $to_node: green, b
   "writable, 0 files and 0 bytes recovered"
 curl -s --max-time 60 -XDELETE "$h/aspen-replicas" | grep -q '"acknowledged":true' || fail "deleting the replica index"
 
-# Hot tier: the data node's roles make it hot, so a shard of an index preferring data_hot is allocated there and mirrored
-# in a folder of its shard path; the first node (default roles, so warm) keeps none. Moving the index to the first
-# node (data_content, pinned by name) reopens it there from Aspen, and the hot node's mirror folder goes
+# Hot tier: the data node's roles make it hot, so a shard of an index preferring data_hot is allocated there and
+# mirrored in a folder of its shard path; the first node (default roles, so warm) keeps none. Moving the index to the
+# first node (data_content, pinned by name) reopens it there from Aspen, and the hot node's mirror folder goes
 curl -s --max-time 120 -XPUT "$h/aspen-hot" "${json[@]}" \
   -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":1,"number_of_replicas":0,
        "index.routing.allocation.include._tier_preference":"data_hot",
        "index.routing.allocation.require._name":"check-node-2"}}' > "$scratch/create-hot.out"
-grep -q '"acknowledged":true' "$scratch/create-hot.out" || { cat "$scratch/create-hot.out"; fail "creating the hot index"; }
+grep -q '"acknowledged":true' "$scratch/create-hot.out" \
+  || { cat "$scratch/create-hot.out"; fail "creating the hot index"; }
 green aspen-hot || fail "the hot index did not go green"
 hot_uuid="$(uuid_of aspen-hot)"
 [ -n "$hot_uuid" ] || fail "no index UUID in the hot index's settings"
@@ -311,24 +313,49 @@ for i in $(seq 1 10); do hbulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"msg":"hot as
 curl -s --max-time 60 -XPOST "$h/aspen-hot/_bulk?refresh=true" -H 'Content-Type: application/x-ndjson' \
   --data-binary "$hbulk" | grep -q '"errors":false' || fail "bulk indexing into the hot index"
 hot_mirror="$scratch/es2/data/indices/$hot_uuid/0/aspen-mirror"
-# The mirror is complete when it holds at least the bytes of the shard's segments (its files are named by id: the
-# manifest and mirror.lock are not index data), so failing downloads cannot pass for a mirror
-mirror_bytes() { find "$hot_mirror" -type f ! -name manifest ! -name mirror.lock -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
-segment_bytes="$(curl -s "$h/_cat/segments/aspen-hot?h=size&bytes=b" | awk '{s+=$1} END{print s+0}')"
-[ "$segment_bytes" -gt 0 ] || fail "the hot index reports no segment bytes"
+# The mirror is complete when it holds every file of the shard, whole. The shard's files by extension (count, bytes and
+# each extension's largest file) come from the segment stats; the mirror's files are named by id, apart from its
+# manifest and lock (a download in flight has a temporary name). So the mirror must hold exactly one file more than the
+# stats count (the commit's segments_N), whose size is the bytes beyond the stats' total, and a file of each
+# extension's largest size. A failing download, as an entitlement denial causes, leaves it short and cannot pass
+curl -s "$h/aspen-hot/_stats/segments?include_segment_file_sizes=true\
+&filter_path=indices.*.primaries.segments.file_sizes" \
+  > "$scratch/hot-file-sizes.out"
+stats_count="$(grep -o '"count":[0-9]*' "$scratch/hot-file-sizes.out" | cut -d: -f2 | awk '{s+=$1} END{print s+0}')"
+stats_bytes="$(grep -o '"size_in_bytes":[0-9]*' "$scratch/hot-file-sizes.out" | cut -d: -f2 \
+  | awk '{s+=$1} END{print s+0}')"
+[ "$stats_count" -gt 0 ] || { cat "$scratch/hot-file-sizes.out"; fail "the hot index reports no segment files"; }
+mirror_sizes() { # the sizes of the mirror's complete files, one per line, sorted
+  find "$hot_mirror" -type f -regextype posix-extended \
+    -regex '.*/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -printf '%s\n' 2>/dev/null | sort -n
+}
+mirror_complete() {
+  local sizes count bytes
+  sizes="$(mirror_sizes)"
+  count="$(grep -c . <<< "$sizes" || true)"
+  bytes="$(awk '{s+=$1} END{print s+0}' <<< "$sizes")"
+  [ "$count" -eq $((stats_count + 1)) ] || return 1
+  [ "$bytes" -gt "$stats_bytes" ] || return 1
+  grep -qx "$((bytes - stats_bytes))" <<< "$sizes" || return 1 # the commit's segments_N file
+  for max in $(grep -o '"max_size_in_bytes":[0-9]*' "$scratch/hot-file-sizes.out" | cut -d: -f2); do
+    grep -qx "$max" <<< "$sizes" || return 1
+  done
+}
 mirrored=0
 for _ in $(seq 1 30); do
-  if [ "$(mirror_bytes)" -ge "$segment_bytes" ]; then mirrored=1; break; fi
+  if mirror_complete; then mirrored=1; break; fi
   sleep 1
 done
-[ "$mirrored" -eq 1 ] || { find "$scratch/es2/data/indices/$hot_uuid" 2>/dev/null; \
-  fail "the mirror under $hot_mirror holds $(mirror_bytes) bytes, less than the shard's $segment_bytes segment bytes"; }
+[ "$mirrored" -eq 1 ] || { cat "$scratch/hot-file-sizes.out"; mirror_sizes | tr '\n' ' '; \
+  fail "the mirror under $hot_mirror is not the shard's $stats_count files plus its commit"; }
 ! find "$scratch/es/data" -name aspen-mirror | grep -q . || fail "the first node has an aspen-mirror folder"
 [ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents"
-echo "Hot index $hot_uuid: its shard on check-node-2 is mirrored ($(mirror_bytes) of $segment_bytes segment bytes);" \
+echo "Hot index $hot_uuid: its shard on check-node-2 is mirrored" \
+  "($stats_count files and their commit, $stats_bytes bytes and the commit's);" \
   "the first node has no mirror"
 # The move back: data_content on the first node (default roles hold every data tier, so it is eligible). The node
-# `data` role is a member of every tier, so the first node would also take the shard on data_hot: both phases pin by name
+# `data` role is a member of every tier, so the first node would also take the shard on data_hot: both phases pin by
+# name
 curl -s --max-time 60 -XPUT "$h/aspen-hot/_settings" "${json[@]}" \
   -d '{"index.routing.allocation.include._tier_preference":"data_content",
        "index.routing.allocation.require._name":"check-node"}' \
@@ -339,7 +366,8 @@ for _ in $(seq 1 30); do
     && [ ! -e "$hot_mirror" ]; then moved=1; break; fi
   sleep 1
 done
-[ "$moved" -eq 1 ] || { curl -s "$h/_cat/shards/aspen-hot?h=state,node"; ls "$scratch/es2/data/indices/$hot_uuid/0" 2>&1; \
+[ "$moved" -eq 1 ] || { curl -s "$h/_cat/shards/aspen-hot?h=state,node"; \
+  ls "$scratch/es2/data/indices/$hot_uuid/0" 2>&1; \
   fail "the hot index did not move to check-node with its mirror folder removed within 30 s"; }
 green aspen-hot || fail "the hot index did not go green after its move"
 [ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents after the move"

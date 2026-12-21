@@ -232,7 +232,9 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       AspenMirrors.deleteLeftover(path)
       assert(Files.exists(folder))
       dir.close()
-      AspenMirrors.inUse(folder) shouldBe false
+      // The use is marked done by the open's completion callback, so it turns false once that is recorded and the
+      // directory is seen closed
+      eventually(timeout(Span(10, Seconds)))(AspenMirrors.inUse(folder) shouldBe false)
       AspenMirrors.deleteLeftover(path)
       assert(!Files.exists(folder))
 

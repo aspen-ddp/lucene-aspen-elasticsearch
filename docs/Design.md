@@ -827,12 +827,14 @@ mean that, for three reasons (as on OpenSearch):
   master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of
   both indices through the cleaner (`aspen_deletions` and its log line). The data node's roles are `data_hot` and
   `data_content`, so it is hot: an index with `_tier_preference: data_hot` pinned to it by name gets an `aspen-mirror`
-  under its shard folder holding at least the bytes of the shard's segments within 30 s (a failing download, as an
-  entitlement denial causes, cannot pass as a mirror), none on the first node; its documents are found; moved to the
-  first node (`data_content`) it is found there and the hot node's mirror folder is gone within 30 s; moved back, then
-  the data node restarted with `aspen.node.tier: warm`, the index is green with its documents and the leftover mirror
-  is deleted (through the trash folder). The hot node runs with this plugin's logger at debug, for the mirror's
-  messages. It fails on any entitlement failure and records the native libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
+  under its shard folder within 30 s, holding every file of the shard whole (the segment stats' file count, bytes and
+  each extension's largest file, plus the commit's `segments_N`: a failing download, as an entitlement denial causes,
+  cannot pass as a mirror), none on the first node; its documents are found; moved to the first node
+  (`data_content`) it is found there and the hot node's mirror folder is gone within 30 s; moved back, then the data
+  node restarted with `aspen.node.tier: warm`, the index is green with its documents and the leftover mirror is
+  deleted (through the trash folder). The hot node runs with this plugin's logger at debug, for the mirror's
+  messages. It fails on any entitlement failure and records the native libraries loaded. Everything is in a scratch
+  directory and every process is stopped on exit.
 
 ## Testing (implemented)
 

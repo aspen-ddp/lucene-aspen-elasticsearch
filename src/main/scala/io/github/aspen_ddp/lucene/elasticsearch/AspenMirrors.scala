@@ -55,8 +55,9 @@ object AspenMirrors:
     * (`newDirectory` runs on the cluster applier thread), showing new commits before they are local when
     * `serveFirst`, and keeping `floorBytes` of `thresholds` free on the shard's file system, read at each check. If
     * that file system cannot be found the floor is 0 until it can. The file system is read through `Environment`'s
-    * `getFileStore`, and the usable space through `Environment.getUsableSpace`: Elasticsearch's own entitlements cover both (a plugin cannot be
-    * granted `read_store_attributes`, which the library's own `FileStore` reads would need)
+    * `getFileStore`, and the usable space through `Environment.getUsableSpace`: Elasticsearch's own entitlements
+    * cover both (a plugin cannot be granted `read_store_attributes`, which the library's own `FileStore` reads would
+    * need)
     */
   def mirrorOptions(serveFirst: Boolean, thresholds: DiskThresholdSettings)(shardPath: ShardPath): MirrorOptions =
     val dataPath = shardPath.getDataPath
