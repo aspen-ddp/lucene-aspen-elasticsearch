@@ -267,11 +267,10 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
           for i <- from until from + 5000 do
             bulk.add(new IndexRequest(name).id(s"$i").source(Map[String, Any]("n" -> i).asJava))
           bulk.get(timeout).hasFailures shouldBe false
-        val uuid = cluster.indexUUID(name)
+        val hooks = RelocationHooks.Registrations()
         val result = new CompletableFuture[TransportAspenPrimaryRelocationAction.HandoffTimings]()
-        TransportAspenPrimaryRelocationAction.skipPreFlush = id => skip && id.getIndex.getUUID == uuid
-        TransportAspenPrimaryRelocationAction.onTimings = (id, t) =>
-          if id.getIndex.getUUID == uuid then result.complete(t): Unit
+        if skip then hooks.skipPreFlush(cluster, name)
+        hooks.onTimings(cluster, name)(t => result.complete(t): Unit)
         try
           val source = cluster.nodeOf(name, 0)
           val target = cluster.running.find(_ != source).get
@@ -283,9 +282,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
           // One index at a time: with several, the balancer would undo the next move
           cluster.client(cluster.master).admin().indices().prepareDelete(name).get(timeout)
           timings
-        finally
-          TransportAspenPrimaryRelocationAction.skipPreFlush = _ => false
-          TransportAspenPrimaryRelocationAction.onTimings = (_, _) => ()
+        finally hooks.reset()
       def ms(nanos: Long) = if nanos < 0 then "-" else f"${nanos / 1e6}%.1f ms"
       def median(xs: Seq[Long]) = xs.sorted.apply(xs.size / 2)
       val modes = Seq("without the pre-flush" -> true, "with the pre-flush" -> false)
@@ -296,6 +293,26 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
           s"${ms(median(timings.map(_.handoffFlush)))}, write pause median ${ms(median(timings.map(_.pause)))}, " +
           s"pre-flush median ${ms(median(timings.map(_.preFlush)))}; all: $timings")
       modes.size shouldBe 2
+
+  atest("a timings consumer that throws does not keep the relocation from completing"):
+    withAspenCluster(2): cluster =>
+      val hooks = RelocationHooks.Registrations()
+      try
+        create(cluster, "reported", aspenIndex(1))
+        indexDocs(cluster, "reported", 0 until 10)
+        val source = cluster.nodeOf("reported", 0)
+        val target = cluster.running.find(_ != source).get
+        val reports = new java.util.concurrent.atomic.AtomicInteger()
+        hooks.onTimings(cluster, "reported"): _ =>
+          reports.incrementAndGet()
+          throw new IllegalStateException("test: the timings consumer failed")
+        move(cluster, "reported", 0, source, target)
+        waitForSettled(cluster, "reported")
+        cluster.nodeOf("reported", 0) shouldBe target
+        reports.get shouldBe 1
+        indexDocs(cluster, "reported", 10 until 20)
+        count(cluster, "reported") shouldBe 20
+      finally hooks.reset()
 
   atest("a realtime get of a fresh document right after the move finds it"):
     withAspenCluster(2): cluster =>

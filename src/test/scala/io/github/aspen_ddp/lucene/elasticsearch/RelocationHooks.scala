@@ -33,9 +33,17 @@ object RelocationHooks:
   Relocation.afterTargetActivated = dispatch(Point.AfterTargetActivated)
   Relocation.afterStartReply = dispatch(Point.AfterStartReply)
 
+  /** The timings consumers registered, and the indices whose pre-flush is skipped, by index UUID */
+  private val timings = new ConcurrentHashMap[String, Relocation.HandoffTimings => Unit]()
+  private val skipped = ConcurrentHashMap.newKeySet[String]()
+
+  Relocation.onTimings = (shardId, t) => Option(timings.get(shardId.getIndex.getUUID)).foreach(_(t))
+  Relocation.skipPreFlush = shardId => skipped.contains(shardId.getIndex.getUUID)
+
   /** One test's registrations, forgotten together by `reset` */
   final class Registrations:
     private val mine = ConcurrentHashMap.newKeySet[(Point, String)]()
+    private val myIndices = ConcurrentHashMap.newKeySet[String]()
 
     /** Runs `action` at `point` for every shard of `cluster`'s index `index`, replacing what this test registered
       * there; an exception it throws is the hook's
@@ -45,10 +53,28 @@ object RelocationHooks:
       mine.add(key)
       actions.put(key, () => action): Unit
 
+    /** Hands each relocation's phase durations for `cluster`'s index `index` to `consumer` (`onTimings`), replacing
+      * what this test registered for it; an exception it throws is the hook's
+      */
+    def onTimings(cluster: TestCluster, index: String)(consumer: Relocation.HandoffTimings => Unit): Unit =
+      val uuid = cluster.indexUUID(index)
+      myIndices.add(uuid)
+      timings.put(uuid, consumer): Unit
+
+    /** Skips the pre-flush of `cluster`'s index `index` (`skipPreFlush`: measurement only) */
+    def skipPreFlush(cluster: TestCluster, index: String): Unit =
+      val uuid = cluster.indexUUID(index)
+      myIndices.add(uuid)
+      skipped.add(uuid): Unit
+
     /** Forgets every action this test registered */
     def reset(): Unit =
       mine.forEach(k => actions.remove(k): Unit)
       mine.clear()
+      myIndices.forEach: uuid =>
+        timings.remove(uuid)
+        skipped.remove(uuid): Unit
+      myIndices.clear()
 
   /** Holds the first thread that calls `hold` until `release` (at most a minute: a failing test never leaves a node's
     * thread blocked for good; an interrupted or expired hold throws, failing the step it holds)

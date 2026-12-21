@@ -168,6 +168,41 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       shardOn(cluster, source, "preflush").withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
       AspenHandoffs.isMarked(shardOn(cluster, source, "preflush").store()) shouldBe false
 
+  atest("a relocation cancelled during the pre-flush gives up before blocking writes; the next one goes ahead"):
+    withHooks(2): (cluster, hooks) =>
+      val (source, target) = setUp(cluster, "cancelled-early", 20)
+      val before = term(cluster, "cancelled-early")
+      val timings = new java.util.concurrent.CompletableFuture[TransportAspenPrimaryRelocationAction.HandoffTimings]()
+      hooks.onTimings(cluster, "cancelled-early")(t => timings.complete(t): Unit)
+      // Cancelled once the pre-flush is done, and applied on the source before it goes on. The cancel is followed at
+      // once by a new relocation to the same node (the move made it the shard's desired node) under a new target
+      // allocation. The reroute is not awaited: its acknowledgement needs the target to apply the cancel, and the
+      // target waits on this source
+      val cancelled = new java.util.concurrent.atomic.AtomicBoolean()
+      hooks.on(Point.AfterPreFlush, cluster, "cancelled-early"):
+        if cancelled.compareAndSet(false, true) then cancelOnce()
+      def cancelOnce(): Unit =
+        def targetAllocation = Option(shardOn(cluster, source, "cancelled-early").routingEntry())
+          .filter(_.relocating).map(_.getTargetRelocatingShard.allocationId.getId)
+        val first = targetAllocation
+        val timeout = TestCluster.timeValue(TestCluster.Timeout)
+        val cancel = new ClusterRerouteRequest(timeout, timeout).add(new CancelAllocationCommand("cancelled-early", 0,
+          cluster.nodeName(target), false, ProjectId.DEFAULT))
+        cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, cancel)
+        eventually(30.seconds)(targetAllocation != first) shouldBe true: Unit
+      move(cluster, "cancelled-early", 0, source, target)
+      val t = timings.get(TestCluster.Timeout.toMillis, TimeUnit.MILLISECONDS)
+      withClue(s"$t: "):
+        t.preFlush should be >= 0L
+        // `relocated`, which takes every operation permit before it checks the routing, was never called
+        t.permitWait shouldBe -1L
+      // The new relocation goes ahead
+      waitForSettled(cluster, "cancelled-early")
+      cluster.nodeOf("cancelled-early", 0) shouldBe target
+      indexDocs(cluster, "cancelled-early", 20 until 30)
+      count(cluster, "cancelled-early") shouldBe 30
+      term(cluster, "cancelled-early") shouldBe before
+
   atest("aborted after the swap: the source fails the shard, the primary returns at a higher term with every document"):
     withHooks(2): (cluster, hooks) =>
       val (source, target) = setUp(cluster, "swapped", 20)

@@ -245,8 +245,11 @@ explains each in full.
     the target's node. It then pre-flushes with nothing blocked (`AspenPrimaryEngine.prepareForRelocation`: a flush,
     not forced, and a refresh, which publishes and warms as any refresh; a failure aborts the relocation, the source
     keeping its writer), as Elasticsearch's stateless relocation does, so the flush under the block below has only
-    what arrived meanwhile left to commit. Then it calls `IndexShard.relocated`, which blocks every operation. With
-    every permit held:
+    what arrived meanwhile left to commit. It checks the routing again (a primary relocating to the target's node, as
+    the request's target allocation: a cancelled relocation started again to the same node has a new one), since
+    `relocated` checks it only once it holds every permit, and a relocation cancelled during a long pre-flush would
+    otherwise block the index's writes for nothing. Then it calls `IndexShard.relocated`, which blocks every
+    operation. With every permit held:
     `AspenPrimaryEngine.prepareForHandoff` (flush, refresh, the point published; a refusal aborts the relocation and
     the source keeps its writer); then the swap: the store marked in `AspenHandoffs`, `IndexShard.resetEngine` to an
     `AspenSearchEngine` (closing the `IndexWriter`, releasing `write.lock`) and `AspenHandoffs.confirmReleased`. It
@@ -298,13 +301,17 @@ explains each in full.
     unflushed documents (in-memory Aspen, median of 3), the hand-off's flush took 11 ms instead of 490 ms and the
     whole pause 63 ms instead of 564 ms; the rest of the pause is the swap (its search engine's first warm) and the
     hand-off's round trip. The source logs each phase's duration at debug when a relocation ends (pre-flush, permits,
-    hand-off flush, swap, reply). Measured by `AspenMoveSuite`'s "measure:" test, run with
+    hand-off flush, swap, reply), a phase that failed with how long it ran and one not reached as `-`; reporting
+    them never keeps the relocation from completing. Measured by `AspenMoveSuite`'s "measure:" test, run with
     `ASPEN_MEASURE_RELOCATION=true` (the spec `docs/superpowers/specs/2026-12-20-flush-before-relocation-design.md`).
 - **Aborted relocations and failover (implemented, stage 3).** How a primary relocation ends when it fails
   (`AspenRelocationFailureSuite`):
-  - Before the swap (the start refused, `prepareForHandoff` refusing): nothing was released. `relocated` aborts and
-    releases the permits; the source keeps its `AspenPrimaryEngine` and its writer, at the same term, and goes on
-    taking writes. Elasticsearch fails the target's recovery and may try the move again, as for any recovery.
+  - Before the swap (the start refused, the pre-flush failing, the relocation cancelled during it,
+    `prepareForHandoff` refusing): nothing was released. `relocated` aborts and releases the permits (or, before it
+    is called, nothing was blocked); the source keeps its `AspenPrimaryEngine` and its writer, at the same term, and
+    goes on taking writes. Elasticsearch fails the target's recovery and may try the move again, as for any recovery.
+    What the pre-flush refreshed stays visible to searches, as after any refresh, even on an index with
+    `refresh_interval: -1`, which otherwise shows new documents only when asked to refresh.
   - After the swap (the release failing, the target failing to open, the hand-off or its reply lost or timed out): the
     source fails the shard before `relocated` hears of it, and Elasticsearch fails the relocation target with it. The
     primary returns at a higher term (one higher when it is placed in the same allocation round), takes `write.lock` at

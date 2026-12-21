@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
   * On the source (`StartAction`, generic pool), once its cluster state is at least the target's: the shard must still
   * be a primary relocating to the target's node. First, with nothing blocked, `AspenPrimaryEngine.prepareForRelocation`
   * flushes, refreshes and publishes, so the flush under the block below has only what arrives meanwhile left to do; a
-  * failure aborts the relocation. Then `IndexShard.relocated` blocks every operation, and runs the hand-off with every
+  * failure aborts the relocation. The routing is checked again (the relocation may have been cancelled during a long
+  * pre-flush, and `relocated` checks it only once it holds every permit). Then `IndexShard.relocated` blocks every operation, and runs the hand-off with every
   * permit held:
   *   1. `AspenPrimaryEngine.prepareForHandoff`: flush and refresh, and the refresh's point published to Aspen. A
   *      refusal aborts the relocation before anything was released: the source keeps its writer and stays primary.
@@ -109,21 +110,20 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         val timings = Timings()
         ActionListener.run(reporting(request, timings, l), (ll: ActionListener[ActionResponse.Empty]) =>
           val shard = indicesService.indexServiceSafe(request.shardId.getIndex).getShard(request.shardId.id)
-          val routing = shard.routingEntry()
-          if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
-            throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
-              s"${request.targetNode.descriptionWithoutAttributes}: $routing")
+          checkRelocating(shard, request)
           beforeRelocated(request.shardId)
           // Before any operation is blocked: the hand-off's own flush, under the block, then has only what arrives
           // meanwhile left to do. A failure aborts the relocation, the source keeping its writer
           if !skipPreFlush(request.shardId) then
-            val started = System.nanoTime()
-            shard.withEngine[Unit]:
-              case primary: AspenPrimaryEngine => primary.prepareForRelocation()
-              case other => throw new IllegalStateException(s"${shard.shardId}: cannot relocate a primary whose " +
-                s"engine is ${other.getClass.getName}, not an AspenPrimaryEngine")
-            timings.preFlush = System.nanoTime() - started
+            timed(timings.preFlush = _):
+              shard.withEngine[Unit]:
+                case primary: AspenPrimaryEngine => primary.prepareForRelocation()
+                case other => throw new IllegalStateException(s"${shard.shardId}: cannot relocate a primary whose " +
+                  s"engine is ${other.getClass.getName}, not an AspenPrimaryEngine")
           afterPreFlush(request.shardId)
+          // Again, as the pre-flush may have run long: `relocated` checks the routing only once it holds every
+          // permit, so a relocation cancelled meanwhile would otherwise block the index's writes for nothing
+          checkRelocating(shard, request)
           val failed = new AtomicBoolean()
           // `relocated` can still fail after the hand-off succeeded: its last check under the shard's mutex finds the
           // relocation cancelled or the shard closing, puts the source back in primary mode and releases the permits.
@@ -146,11 +146,11 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
     timings.permitWait = System.nanoTime() - timings.relocatedAt
     // Before the swap: a failure here aborts the relocation, and the source keeps its writer
     beforePrepareForHandoff(request.shardId)
-    val flushStarted = System.nanoTime()
-    shard.withEngine[Unit]:
-      case primary: AspenPrimaryEngine => primary.prepareForHandoff()
-      case other => throw new IllegalStateException(s"${shard.shardId}: cannot hand off a primary whose engine is " +
-        s"${other.getClass.getName}, not an AspenPrimaryEngine")
+    timed(timings.handoffFlush = _):
+      shard.withEngine[Unit]:
+        case primary: AspenPrimaryEngine => primary.prepareForHandoff()
+        case other => throw new IllegalStateException(s"${shard.shardId}: cannot hand off a primary whose engine is " +
+          s"${other.getClass.getName}, not an AspenPrimaryEngine")
     // From the mark on, the source may have released write.lock: any failure fails the shard before `relocated` hears
     val failing = new ActionListener[Void]:
       override def onResponse(v: Void): Unit = listener.onResponse(v)
@@ -159,12 +159,10 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         listener.onFailure(e)
     try
       val store = shard.store()
-      timings.handoffFlush = System.nanoTime() - flushStarted
-      val swapStarted = System.nanoTime()
-      AspenHandoffs.mark(store)
-      shard.resetEngine(_ => ())
-      AspenHandoffs.confirmReleased(store)
-      timings.swap = System.nanoTime() - swapStarted
+      timed(timings.swap = _):
+        AspenHandoffs.mark(store)
+        shard.resetEngine(_ => ())
+        AspenHandoffs.confirmReleased(store)
       beforeHandoff(request.shardId)
       val handoff = AspenHandoffRequest(request.recoveryId, request.shardId,
         targetInSync(context, shard.routingEntry().allocationId().getId, request.targetAllocationId),
@@ -271,7 +269,8 @@ object TransportAspenPrimaryRelocationAction:
 
   /** The durations of a primary relocation's phases on its source, in nanoseconds, -1 for a phase not reached:
     * @param preFlush `prepareForRelocation`, before anything is blocked
-    * @param permitWait from calling `IndexShard.relocated` until it holds every operation permit
+    * @param permitWait from calling `IndexShard.relocated` until it holds every operation permit (or, if it fails
+    *   before, until the relocation ends)
     * @param handoffFlush `prepareForHandoff`, every permit held
     * @param swap from marking the store to confirming `write.lock` released
     * @param reply from sending the hand-off to the target's reply
@@ -283,21 +282,37 @@ object TransportAspenPrimaryRelocationAction:
   /** One relocation's phase durations as they are measured; see `HandoffTimings` */
   private final class Timings:
     @volatile var preFlush, permitWait, handoffFlush, swap, reply = -1L
+    /** When `relocated` was called; 0 until it is */
     @volatile var relocatedAt = 0L
 
-    def result: HandoffTimings = HandoffTimings(preFlush, permitWait, handoffFlush, swap, reply)
+    /** The durations; a `relocated` that failed before it held every permit waited until now */
+    def result: HandoffTimings =
+      val waited =
+        if permitWait < 0 && relocatedAt != 0 then System.nanoTime() - relocatedAt
+        else permitWait
+      HandoffTimings(preFlush, waited, handoffFlush, swap, reply)
 
-  /** `listener`, logging the relocation's phase durations (debug) and handing them to `onTimings` as it completes */
+  /** Runs `body`, recording its duration in nanoseconds whether it returns or throws */
+  private[elasticsearch] def timed[T](record: Long => Unit)(body: => T): T =
+    val started = System.nanoTime()
+    try body
+    finally record(System.nanoTime() - started)
+
+  /** `listener`, logging the relocation's phase durations (debug) and handing them to `onTimings` as it completes. The
+    * report never keeps the listener from completing: its own failure is logged
+    */
   private def reporting(request: StatelessPrimaryRelocationAction.Request, timings: Timings,
                         listener: ActionListener[ActionResponse.Empty]): ActionListener[ActionResponse.Empty] =
     def report(outcome: String): Unit =
-      val t = timings.result
-      if log.isDebugEnabled then
-        def show(nanos: Long) = if nanos < 0 then "-" else TimeValue.timeValueNanos(nanos).toString
-        log.debug("{}: primary relocation to {} {}: pre-flush [{}], permits [{}], hand-off flush [{}], swap [{}], " +
-          "reply [{}]", request.shardId, request.targetNode.descriptionWithoutAttributes, outcome, show(t.preFlush),
-          show(t.permitWait), show(t.handoffFlush), show(t.swap), show(t.reply))
-      onTimings(request.shardId, t)
+      try
+        val t = timings.result
+        if log.isDebugEnabled then
+          def show(nanos: Long) = if nanos < 0 then "-" else TimeValue.timeValueNanos(nanos).toString
+          log.debug("{}: primary relocation to {} {}: pre-flush [{}], permits [{}], hand-off flush [{}], swap [{}], " +
+            "reply [{}]", request.shardId, request.targetNode.descriptionWithoutAttributes, outcome, show(t.preFlush),
+            show(t.permitWait), show(t.handoffFlush), show(t.swap), show(t.reply))
+        onTimings(request.shardId, t)
+      catch case e: Exception => log.warn(s"${request.shardId}: reporting the primary relocation's timings failed", e)
     new ActionListener[ActionResponse.Empty]:
       override def onResponse(r: ActionResponse.Empty): Unit =
         report("done")
@@ -311,6 +326,17 @@ object TransportAspenPrimaryRelocationAction:
     if failed.compareAndSet(false, true) then
       try shard.failShard(reason, e)
       catch case inner: Exception => e.addSuppressed(inner)
+
+  /** Fails unless `shard` is a primary relocating to the request's target node and allocation. The allocation matters
+    * too: a relocation cancelled and started again to the same node (the shard's desired node) has a new target
+    */
+  private def checkRelocating(shard: IndexShard, request: StatelessPrimaryRelocationAction.Request): Unit =
+    val routing = shard.routingEntry()
+    if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId ||
+      routing.getTargetRelocatingShard.allocationId.getId != request.targetAllocationId
+    then
+      throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
+        s"${request.targetNode.descriptionWithoutAttributes} as [${request.targetAllocationId}]: $routing")
 
   private def checkAllocation(shard: IndexShard, shardId: ShardId, requested: String): Unit =
     val allocationId = shard.routingEntry().allocationId().getId
