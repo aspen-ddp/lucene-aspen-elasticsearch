@@ -263,6 +263,15 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     */
   def prepareForHandoff(): Unit = flushAndPublish("the hand-off is aborted and the primary keeps its writer")
 
+  /** The pre-flush of a primary relocation, run before `IndexShard.relocated` blocks operations, so the hand-off's own
+    * flush (`prepareForHandoff`, with every permit held) has only what arrived meanwhile left to do: a flush, not
+    * forced, and a refresh, which publishes and warms as any refresh. Unlike `prepareForHandoff` it refuses nothing: a
+    * failed publish waits to be retried, and `prepareForHandoff` checks it under the block
+    */
+  def prepareForRelocation(): Unit =
+    flush(false, true)
+    refresh("prepare-for-relocation")
+
   /** The same check as `prepareForHandoff`, run again by `IndexShard.resetEngine` as a backstop just before the swap.
     * Elasticsearch fails the shard on any exception from here ("unable to reset engine"), so a refusal at this point is
     * not retried: it fails the primary, which the cluster then reallocates at a higher term

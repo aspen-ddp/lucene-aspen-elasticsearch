@@ -6,6 +6,7 @@ import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig,
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
+import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 import org.scalatest.Assertion
@@ -73,6 +74,20 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         data.primaryTerm shouldBe Some(fixture.primaryTerm.get)
         data.localCheckpoint shouldBe 2
         data.maxSeqNo shouldBe 2
+      finally engine.close()
+
+  atest("a relocation's pre-flush commits and publishes everything indexed, leaving nothing uncommitted"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+      try
+        def committedCheckpoint =
+          engine.getLastCommittedSegmentInfos.getUserData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY).toLong
+        (0 until 5).foreach(i => fixture.index(engine, s"doc-$i"))
+        committedCheckpoint should be < 4L
+        engine.prepareForRelocation()
+        committedCheckpoint shouldBe 4L
+        engine.getProcessedLocalCheckpoint shouldBe 4L
+        published(index)._1 shouldBe 5
       finally engine.close()
 
   atest("the primary never skips a scheduled refresh for search idleness, so its replicas keep up"):
@@ -506,3 +521,13 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         engine.refresh("test")
         warm.awaitCalls(2)
       finally gate.countDown()
+
+  atest("a relocation's pre-flush warms what it brings, as any refresh"):
+    val warm = RecordingWarm()
+    withPrimaryWarming(opts, warm): (fixture, engine) =>
+      fixture.index(engine, "doc-0")
+      engine.refresh("test")
+      warm.awaitCalls(1)
+      fixture.index(engine, "doc-1")
+      engine.prepareForRelocation()
+      warm.awaitCalls(2)
