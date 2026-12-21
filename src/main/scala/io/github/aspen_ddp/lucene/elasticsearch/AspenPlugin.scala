@@ -135,10 +135,10 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * and, when `aspen.client.config` is set, builds the node's block cache (`AspenNodeCache`: a memory size over the
     * JVM's direct memory limit, or a disk tier that cannot be opened, fails startup), on a hot node its shards' mirror
     * policy (whose free-space floor follows the cluster's high disk watermark, through a `DiskThresholdSettings` over
-    * `clusterSettings` that tracks its dynamic updates), empties the mirror trash a crash left under each node data path
-    * in the background, and starts connecting to Aspen in the background: an unreachable Aspen system fails only Aspen
-    * shards, until it is reachable. On a node without `aspen.client.config` the cache, warming and tier settings have
-    * no effect, and a warning names those set
+    * `clusterSettings` that tracks its dynamic updates), empties the mirror trash a crash left under each node data
+    * path in the background, and starts connecting to Aspen in the background: an unreachable Aspen system fails only
+    * Aspen shards, until it is reachable. On a node without `aspen.client.config` the cache, warming and tier settings
+    * have no effect, and a warning names those set
     */
   private[elasticsearch] def startAspen(environment: Environment, nodeEnvironment: NodeEnvironment,
                                         clusterSettings: ClusterSettings): Unit =

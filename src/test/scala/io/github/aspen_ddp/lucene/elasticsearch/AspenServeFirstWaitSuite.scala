@@ -73,6 +73,8 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
   /** A copy whose `waitUntilLocal` takes its whole timeout, then answers `local()` */
   private final class SlowCopy(local: () => Boolean = () => false) extends AspenServeFirstWait.LocalCopy:
     val polls = new AtomicInteger
+    val nudges = new AtomicInteger
+    override def nudge(): Unit = nudges.incrementAndGet()
     override def waitUntilLocal(timeout: FiniteDuration): Boolean =
       polls.incrementAndGet()
       // Its whole timeout, rounded up, as the directory's own deadline does
@@ -149,3 +151,17 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
       assert(!done.isDone)
       done.get(30, TimeUnit.SECONDS)
       assert(copy.polls.get >= 2)
+      // Each step nudges the mirror first, so failed downloads are retried while it waits
+      assert(copy.nudges.get == copy.polls.get)
+
+  test("a step the closing node rejects fails the listener"):
+    // The pool terminates during a step: scheduling the next one is rejected
+    val pool = new TestThreadPool("aspen-serve-first-wait-closing")
+    val done = new CompletableFuture[Void]()
+    try
+      AspenServeFirstWait(enabled = true, () => 30.seconds, pool).await(shardId, SlowCopy(), 30.seconds, () => false,
+        ActionListener.wrap(done.complete(_), done.completeExceptionally(_)))
+      Thread.sleep(300)
+    finally ThreadPool.terminate(pool, 10, TimeUnit.SECONDS)
+    val e = intercept[java.util.concurrent.ExecutionException](done.get(10, TimeUnit.SECONDS))
+    assert(e.getCause.isInstanceOf[org.elasticsearch.common.util.concurrent.EsRejectedExecutionException], e.getCause)

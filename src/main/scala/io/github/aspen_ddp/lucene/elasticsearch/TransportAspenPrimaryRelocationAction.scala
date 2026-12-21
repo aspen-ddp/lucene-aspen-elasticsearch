@@ -26,8 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
   * hot node with serve-first off waits for the copy to be local (`AspenServeFirstWait`, holding no thread; here,
   * before the source is contacted, since once the source has swapped its engine the index takes no writes until the
   * target's engine opens), then `prepareForIndexRecovery` and sends `StartAction` to the source, a child of the
-  * recovery's task. Its reply ends
-  * the recovery, which peer recovery then marks done.
+  * recovery's task. Its reply ends the recovery, which peer recovery then marks done.
   *
   * On the source (`StartAction`, generic pool), once its cluster state is at least the target's: the shard must still
   * be a primary relocating to the target's node. `IndexShard.relocated` blocks every operation, then runs the hand-off

@@ -544,8 +544,16 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
       cluster.waitForGreen("promoted", 30.seconds)
       directory(cluster, replica, "promoted").waitUntilLocal(60.seconds) shouldBe true
       val before = fileIds(cluster, primary, "promoted")
-      // Every new file's download is held: the new commit's files are not known before it is written
-      holdingDownloads(id => !before.contains(id)): hold =>
+      // The new commit's files are not known before it is written, so the replica's own mirror holds every new file
+      // (this test's index only); once they are known, the JVM-wide hold takes over for them, so that the primary
+      // placed on the replica's node, a new mirror, finds them held too
+      val replicaMirror = directory(cluster, replica, "promoted").localMirror.get
+      val replicaHeld = new AtomicInteger
+      replicaMirror.beforeFile = id =>
+        if !before.contains(id) then
+          replicaHeld.incrementAndGet()
+          throw new IOException(s"test: the download of $id is held")
+      try
         // No refresh to wait for: with serve-first off the replica shows no point whose files are held
         val bulk = cluster.client().prepareBulk()
         for i <- Docs until Docs + 50 do
@@ -554,18 +562,22 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
         withClue(response.buildFailureMessage()):
           response.hasFailures shouldBe false
         cluster.client().admin().indices().prepareFlush("promoted").setForce(true).setWaitIfOngoing(true).get()
-        eventually(30.seconds, "a download of the new commit reaching the hold")(hold.held.get > 0)
-        cluster.crashNode(primary)
-        val manager = cluster.master
-        writeOnce(cluster, manager, "promoted", 30.seconds)
-        cluster.nodeOf("promoted", 0) shouldBe replica
-        dropReplicas(cluster, "promoted", manager)
-        // Every acknowledged document is searchable
-        val hits = cluster.client(manager).prepareSearch("promoted").setSize(2 * Docs).setTrackTotalHits(true).get()
-          .getHits
-        val expected = (0 until Docs + 50).map(_.toString).toSet + "after"
-        hits.getHits.map(_.getId).toSet shouldBe expected
-        hits.getTotalHits.value() shouldBe expected.size
+        eventually(30.seconds, "a download of the new commit reaching the hold")(replicaHeld.get > 0)
+        val added = fileIds(cluster, primary, "promoted") -- before
+        added should not be empty
+        holdingDownloads(added): hold =>
+          cluster.crashNode(primary)
+          val manager = cluster.master
+          writeOnce(cluster, manager, "promoted", 30.seconds)
+          cluster.nodeOf("promoted", 0) shouldBe replica
+          dropReplicas(cluster, "promoted", manager)
+          // Every acknowledged document is searchable
+          val hits = cluster.client(manager).prepareSearch("promoted").setSize(2 * Docs).setTrackTotalHits(true)
+            .get().getHits
+          val expected = (0 until Docs + 50).map(_.toString).toSet + "after"
+          hits.getHits.map(_.getId).toSet shouldBe expected
+          hits.getTotalHits.value() shouldBe expected.size
+      finally replicaMirror.beforeFile = _ => ()
 
   atest("serve-first off: a hot replica whose downloads the free-space floor holds keeps showing new writes"):
     // The floor is the high disk watermark: an absolute one larger than any disk holds every download back. The flood

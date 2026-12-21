@@ -703,7 +703,9 @@ primary is a store recovery).
   local, the floor holds the download back (`waitUntilLocal` returns before its step), the wait is overdue, the shard
   closed or its recovery cancelled (`isRecoveryCancellationRequested`). A cancelled or closed shard ends the wait
   within a step; the action's own `ensureRecoveryNotCancelled` then fails the recovery, which releases the store. The
-  wait never fails the listener itself (only a rejection by a closing node does).
+  wait never fails the listener itself (only a rejection by a closing node does: each step is an `AbstractRunnable`).
+  Each step first nudges the mirror with a `listAll`, which refreshes it and so retries a failed download once its
+  back-off has passed (lucene-aspen's "Refresh"): a one-second step ends before `waitUntilLocal`'s own nudge.
 - **Its length** is `AspenNodeSettings.effectiveWait`: `aspen.mirror.wait_timeout`, at most one minute under
   `indices.recovery.recovery_activity_timeout` (read from the cluster settings at each wait, as it is dynamic), at
   least 0, counted from the action's start (the directory's open included). A waiting recovery holds its node's
@@ -713,9 +715,13 @@ primary is a store recovery).
 - **Promotion and lost primaries.** A primary placed on a hot node after its node was lost recovers from its store and
   never waits; taking `write.lock` makes the mirror show the newest commit, local or not, so its engine starts from
   the newest commit's sequence numbers whatever its mirror held.
-- **Known behaviour.** With serve-first off a hot replica shows a new point only once its files are local (except
-  while the floor holds its downloads: then at once, read remotely), so a write with `refresh=wait_for` waits for the
-  hot replicas' downloads of its new segments, which are normally small.
+- **Known limitation: refreshes wait for downloads.** With serve-first off a hot replica shows a new point only once
+  its files are local, unless the free-space floor holds them back (then it shows it at once, read remotely). So a
+  write with `refresh=wait_for` waits until every hot replica has downloaded the refresh's new files, and a search on
+  a hot replica that waits for a refresh (a search-idle replica's next search) waits for them too; searches that do
+  not wait for a refresh see the replica's previous point meanwhile. New segments are normally small, but a slow or
+  failing download delays these writes and searches for as long as it lasts (a test holding the downloads saw a
+  `wait_for` bulk hang until it was abandoned).
 
 ### Serve-first off is a preference, not a guarantee
 

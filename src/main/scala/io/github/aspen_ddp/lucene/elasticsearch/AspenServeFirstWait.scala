@@ -6,6 +6,7 @@ import org.elasticsearch.action.ActionListener
 import org.elasticsearch.action.support.ContextPreservingActionListener
 import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.{RecoverySource, ShardRouting}
+import org.elasticsearch.common.util.concurrent.AbstractRunnable
 import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.IndexSettings
 import org.elasticsearch.index.shard.{IndexShard, IndexShardState, ShardId}
@@ -23,7 +24,8 @@ import scala.util.control.NonFatal
   * commit it shows, so that it serves from local files from the start and a relocation hands off only once its copy
   * is local. Past the wait, or while the free-space floor holds the download back, it serves anyway, reading remotely,
   * and logs a warning: the setting is a preference, never a failed recovery. Promotion and a primary's recovery from
-  * its store never wait (neither is a peer recovery). See "Serve-first off is a preference, not a guarantee" in docs/Design.md.
+  * its store never wait (neither is a peer recovery). See "Serve-first off is a preference, not a guarantee" in
+  * docs/Design.md.
   *
   * Every Aspen peer recovery runs through one of the plugin's two recovery actions, which call `beforeServing`:
   * `TransportAspenReplicaRecoveryAction` before it opens the engine (it contacts no source), and
@@ -35,7 +37,13 @@ import scala.util.control.NonFatal
   * The wait holds no thread: it awaits the shard's pending open without blocking, then polls `waitUntilLocal` in steps
   * of at most `PollStep` on the generic pool, rescheduled between steps, and completes the listener once the copy is
   * local, the floor holds, the wait is overdue, the shard is closed or its recovery cancelled. It never fails the
-  * listener for these: the action's own checks (`ensureRecoveryNotCancelled`) fail a cancelled recovery after it
+  * listener for these: once it completes, the action's own check (`ensureRecoveryNotCancelled`) fails a cancelled
+  * recovery. Only a step the closing node rejects fails it (`step`).
+  *
+  * Each step first nudges the mirror with a `listAll`, which refreshes it, retrying a failed download once its
+  * back-off has passed (lucene-aspen's `docs/Design.md`, "Refresh"): a step of `PollStep` ends before
+  * `waitUntilLocal`'s own nudge, which comes only after a second of waiting, so without it the wait would rely on the
+  * mirror's own retry alone.
   *
   * @param enabled  whether this node's copies wait: a hot node (one whose shards mirror) with serve-first off
   * @param waitFor  the longest wait, read at each wait
@@ -54,7 +62,8 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
       // From now, not from the open: the recovery's activity timeout counts from its start
       val deadline = wait.fromNow
       val ended = () => shard.state() == IndexShardState.CLOSED || shard.isRecoveryCancellationRequested
-      val l = ContextPreservingActionListener.wrapPreservingContext(listener, threadPool.getThreadContext)
+      val l = ContextPreservingActionListener.wrapPreservingContext(ActionListener.notifyOnce(listener),
+        threadPool.getThreadContext)
       def poll(dir: Directory): Unit =
         FilterDirectory.unwrap(dir) match
           case aspen: AspenDirectory => await(shard.shardId, DirectoryCopy(aspen), wait, deadline, ended, l)
@@ -71,7 +80,8 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
   private[elasticsearch] def await(shardId: ShardId, copy: LocalCopy, wait: FiniteDuration, ended: () => Boolean,
                                    listener: ActionListener[Void]): Unit =
     val deadline = wait.fromNow
-    fork(listener, () => await(shardId, copy, wait, deadline, ended, listener))
+    val l = ActionListener.notifyOnce(listener)
+    fork(l, () => await(shardId, copy, wait, deadline, ended, l))
 
   /** One step of the wait, on the generic pool: polls `copy` for at most `PollStep`, then ends the wait or schedules
     * the next step
@@ -80,6 +90,7 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
                     ended: () => Boolean, listener: ActionListener[Void]): Unit =
     val done =
       try
+        copy.nudge()
         val step = deadline.timeLeft.max(Duration.Zero).min(PollStep)
         val start = System.nanoTime()
         val local = copy.waitUntilLocal(step)
@@ -110,15 +121,26 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
     if done then
       listener.onResponse(null)
     else
-      // A rejection (the node closing) ends the recovery
-      try threadPool.schedule(() => await(shardId, copy, wait, deadline, ended, listener), StepPause,
+      // A rejection by the closing node, of the schedule or of the step when it is due, fails the listener
+      try threadPool.schedule(step(listener, () => await(shardId, copy, wait, deadline, ended, listener)), StepPause,
         threadPool.generic())
       catch case e: Exception => listener.onFailure(e)
 
   /** Runs `body` on the generic pool; a rejection fails `listener` */
   private def fork(listener: ActionListener[Void], body: () => Unit): Unit =
-    try threadPool.generic().execute(() => body())
+    try threadPool.generic().execute(step(listener, body))
     catch case e: Exception => listener.onFailure(e)
+
+  /** `body` as an `AbstractRunnable`: a rejection, or a failure `body` lets through, fails `listener`. As a plain
+    * `Runnable`, a scheduled step rejected by a shut-down executor would be dropped (`ThreadPool.schedule` logs it at
+    * debug), leaving the listener incomplete. Today's generic pool queues rather than rejects after shutdown, and the
+    * scheduler discards delayed steps when it shuts down, so a wait under way as the node closes may still never
+    * complete its listener: the recovery ends with the node (crash-only)
+    */
+  private def step(listener: ActionListener[Void], body: () => Unit): AbstractRunnable =
+    new AbstractRunnable:
+      override protected def doRun(): Unit = body()
+      override def onFailure(e: Exception): Unit = listener.onFailure(e)
 
 object AspenServeFirstWait:
   private val log = LogManager.getLogger(classOf[AspenServeFirstWait])
@@ -138,10 +160,17 @@ object AspenServeFirstWait:
     def waitUntilLocal(timeout: FiniteDuration): Boolean
     /** The bytes still remote, best effort */
     def remoteBytes: Option[Long]
+    /** Lets a failed download be retried once its back-off has passed; never throws */
+    def nudge(): Unit = ()
 
   /** An `AspenDirectory`'s local copy */
   private final class DirectoryCopy(dir: AspenDirectory) extends LocalCopy:
     override def waitUntilLocal(timeout: FiniteDuration): Boolean = dir.waitUntilLocal(timeout)
+
+    /** A `listAll`, which refreshes the mirror (a closed directory refuses it) */
+    override def nudge(): Unit =
+      try dir.listAll()
+      catch case NonFatal(_) => ()
 
     /** The total length of the directory's files less `localBytes` */
     override def remoteBytes: Option[Long] =
