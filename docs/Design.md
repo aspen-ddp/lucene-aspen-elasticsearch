@@ -196,7 +196,8 @@ explains each in full.
 - **Replica recovery (implemented, stage 3).** Elasticsearch's peer recovery of an unpromotable copy, a first
   recovery or a relocation, runs `StatelessUnpromotableRelocationAction` on the target node; the plugin registers
   `TransportAspenReplicaRecoveryAction` for it. On the generic pool, holding the recovery, it checks the request is for
-  the shard's current allocation, runs the shard's pre-recovery listeners (`preRecovery`), then
+  the shard's current allocation, on a hot node with serve-first off waits for its local copy (stage 5, "Serve-first
+  off"), runs the shard's pre-recovery listeners (`preRecovery`), then
   `prepareForIndexRecovery`, moves the recovery state to its translog stage, opens the engine
   (`openEngineAndSkipTranslogRecovery`: an `AspenSearchEngine` on the newest point), and
   `notifyEngineOpenedForUnpromotableRecovery`, checking between steps that the recovery was not cancelled; peer
@@ -234,8 +235,9 @@ explains each in full.
   all on the generic pool:
   `internal:index/shard/recovery/aspen_primary_relocation/start`, handled on the source, and
   `internal:index/shard/recovery/aspen_primary_relocation/handoff`, handled on the target.
-  - The target, holding the recovery, checks the request is for its allocation, runs `prepareForIndexRecovery` and
-    sends the start request to the source, a child of the recovery's task.
+  - The target, holding the recovery, checks the request is for its allocation, on a hot node with serve-first off
+    waits for its local copy (stage 5, "Serve-first off"; the source keeps taking writes meanwhile), runs
+    `prepareForIndexRecovery` and sends the start request to the source, a child of the recovery's task.
   - The source waits until it has applied the target's cluster state, checks the shard is a primary relocating to the
     target's node, and calls `IndexShard.relocated`, which blocks every operation. With every permit held:
     `AspenPrimaryEngine.prepareForHandoff` (flush, refresh, the point published; a refusal aborts the relocation and
@@ -624,15 +626,15 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
 
 Ported from lucene-aspen-opensearch; the decisions are in `docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`.
 A hot node keeps a local mirror of the shards it hosts, a warm node reads from Aspen through the block cache. **The
-settings, the mirror's folder, leftovers and local size are implemented; serve-first off (the wait of new hot copies)
-is planned.**
+settings, the mirror's folder, leftovers, local size and serve-first off (the wait of new hot copies) are
+implemented.**
 
 - `aspen.node.tier` (`hot` or `warm`; any other value fails node startup). Unset, the tier comes from the node's roles
   (`DiscoveryNode.getRolesFromSettings`): hot when they include `data_hot` and none of `data`, `data_warm`,
   `data_cold`, `data_frozen` (`data_content` does not count), warm otherwise. A node with the default roles carries
   `data`, a member of every tier, so it is warm.
 - `aspen.mirror.serve_first` (default `true`): whether a hot copy serves before its mirror is complete. Serve-first off
-  is a preference with a bounded wait, not a guarantee (planned).
+  is a preference with a bounded wait, not a guarantee (below).
 - `aspen.mirror.wait_timeout` (default `20m`): the longest a new replica or relocation target waits for its local copy
   with serve-first off, capped at one minute under `indices.recovery.recovery_activity_timeout`
   (`AspenNodeSettings.effectiveWait`).
@@ -679,6 +681,67 @@ came from (`aspen.node.tier` or the node's roles).
   The data-set size stays the index's size. Known gap, as on OpenSearch: a shard moving from a warm node to a hot one is
   charged its source copy's local size, 0, so the decider admits it without counting its download; the floor keeps the
   node safe, and the decider sees the real size once it is local.
+
+**Serve-first off (implemented).** With `aspen.mirror.serve_first: false` a hot node opens its mirrors with
+`showBeforeLocal = false`, and every peer recovery target of an open Aspen index there (a new replica, or a relocation
+target, replica or primary) waits for its local copy before it serves (`AspenServeFirstWait`); never a primary's own
+store recovery, a restore, or a lost primary placed again (Elasticsearch never promotes a search replica: a lost
+primary is a store recovery).
+
+- **Where the wait sits: in the plugin's two recovery actions**, not in an `IndexEventListener` as on OpenSearch. Every
+  Aspen peer recovery already runs through one of them, as Aspen copies are never recovered by file copy, and neither
+  path goes through Elasticsearch's own `preRecovery` call in `PeerRecoveryTargetService` (the plugin runs the shard's
+  pre-recovery listeners itself). `TransportAspenReplicaRecoveryAction` (every search replica) waits before it runs the
+  pre-recovery listeners and opens the engine; it contacts no source. `TransportAspenPrimaryRelocationAction` waits on
+  the target, in `doExecute`, before it sends its start request to the source: not later, as the target runs its
+  pre-recovery listeners only after the source has swapped its engine to a search engine that refuses writes, so a
+  wait there would block the index's writes for its whole length. Waiting first, the source keeps its writer and takes
+  writes throughout, and the relocation hands off only once the target's copy is local. No fork change.
+- **It holds no thread.** The wait first awaits the shard's pending directory open (`AspenPendingDirectory.opening`)
+  without blocking, then polls `AspenDirectory.waitUntilLocal` in steps of at most one second on the generic pool,
+  rescheduled through the thread pool's scheduler between steps, and completes the action's listener once the copy is
+  local, the floor holds the download back (`waitUntilLocal` returns before its step), the wait is overdue, the shard
+  closed or its recovery cancelled (`isRecoveryCancellationRequested`). A cancelled or closed shard ends the wait
+  within a step; the action's own `ensureRecoveryNotCancelled` then fails the recovery, which releases the store. The
+  wait never fails the listener itself (only a rejection by a closing node does).
+- **Its length** is `AspenNodeSettings.effectiveWait`: `aspen.mirror.wait_timeout`, at most one minute under
+  `indices.recovery.recovery_activity_timeout` (read from the cluster settings at each wait, as it is dynamic), at
+  least 0, counted from the action's start (the directory's open included). A waiting recovery holds its node's
+  incoming recovery slot (and, for a relocation, the source's outgoing one) meanwhile.
+- **At the limit, or under the floor,** the copy serves anyway with one warning naming the shard, about how many bytes
+  are still remote (the directory's file lengths less `localBytes`) and why; never a failed recovery.
+- **Promotion and lost primaries.** A primary placed on a hot node after its node was lost recovers from its store and
+  never waits; taking `write.lock` makes the mirror show the newest commit, local or not, so its engine starts from
+  the newest commit's sequence numbers whatever its mirror held.
+- **Known behaviour.** With serve-first off a hot replica shows a new point only once its files are local (except
+  while the floor holds its downloads: then at once, read remotely), so a write with `refresh=wait_for` waits for the
+  hot replicas' downloads of its new segments, which are normally small.
+
+### Serve-first off is a preference, not a guarantee
+
+Operators may read `aspen.mirror.serve_first: false` as "a hot copy never serves until it is fully local". It does not
+mean that, for three reasons (as on OpenSearch):
+
+- **A bounded wait.** A new hot copy (a new replica or a relocation target) waits at most `aspen.mirror.wait_timeout`
+  (20 minutes by default) for its local copy, capped at one minute under `indices.recovery.recovery_activity_timeout`,
+  as Elasticsearch fails a recovery idle that long (30 minutes by default). Without a bound, a shard larger than the
+  node's free space, a download held back by the disk floor, or a slow Aspen system would leave a relocation or a new
+  replica stuck for good, with nothing to show the operator but a recovery that never ends. 20 minutes covers about
+  120 GB at 100 MB/s; the setting raises it up to the cap, and raising `indices.recovery.recovery_activity_timeout`
+  raises the cap.
+- **Serve, not fail, at the limit.** Past the wait, or while the disk floor holds the download back, the copy serves
+  anyway, reading what is not local from Aspen as every warm copy does, and logs a warning naming the shard and how
+  much is still remote. Later, while the floor holds its downloads back, a serving hot replica shows each refresh at
+  once, read remotely, rather than staying on an old point. Failing the recovery instead would make Elasticsearch
+  retry the allocation up to `index.allocation.max_retries` times, each retry on a hot node meeting the same download
+  and the same disk, then leave the shard unassigned until `_cluster/reroute?retry_failed`: a stuck relocation stays
+  on its source (harmless), but a new replica leaves the index yellow, with less search capacity. Remote reads are
+  always correct, so serving is the safer failure.
+- **Never on a primary's recovery.** A primary recovering after a restart and a lost primary placed on another node
+  never wait, whatever the setting: until they finish the shard takes no writes and, without started replicas, serves
+  nothing, so a wait of up to 20 minutes would turn a failover of seconds into an outage. Only new replicas and
+  relocation targets wait, as the existing copy keeps serving meanwhile; only the moment the new copy takes over is
+  delayed.
 
 ## Constraints
 

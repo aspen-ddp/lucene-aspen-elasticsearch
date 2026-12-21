@@ -4,6 +4,9 @@ import io.github.aspen_ddp.lucene.{AspenDirectory, DirectoryOptions}
 import io.github.aspen_ddp.lucene.impl.LocalMirror
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.{aspenIndex, count, indexDocs, move, waitForSettled}
 import org.apache.lucene.store.{Directory, FilterDirectory}
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
+import org.elasticsearch.action.index.IndexRequest
+import org.elasticsearch.cluster.routing.allocation.command.CancelAllocationCommand
 import org.elasticsearch.cluster.{ClusterInfoServiceUtils, InternalClusterInfoService, MockInternalClusterInfoService}
 import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.cluster.ClusterInfoService
@@ -24,7 +27,8 @@ import scala.jdk.CollectionConverters.*
   * placed by `index.routing.allocation.include._name` (a list of names matches any; `DataTierAllocationDecider` is
   * x-pack). A hot node mirrors its shards under their shard folders, a warm node reads Aspen; a shard moving between
   * them, a deleted index and a node restarted on another tier leave no mirror behind.
-  * These are the serve-first tests (the default)
+  * The first tests serve first (the default); those named "serve-first off" set `aspen.mirror.serve_first: false` on
+  * the hot nodes
   *
   * Downloads are held with `LocalMirror.beforeAnyFile`, for the files of the test's own index only (other suites'
   * mirrors share the JVM). The hook runs on the directories' `ExecutionContext`, which here is the suite's serial one,
@@ -48,19 +52,20 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
   /** Node `i`'s settings: its roles by `roleTier(i)` (by default its place), and node 1 hot by `aspen.node.tier` over
     * warm roles
     */
-  private def tierSettings(roleTier: Int => String)(i: Int): Settings =
+  private def tierSettings(roleTier: Int => String, hot: Settings)(i: Int): Settings =
     val b = Settings.builder().putList("node.roles", roles(roleTier(i)).asJava)
     if i == 1 then b.put(AspenNodeSettings.NodeTier.getKey, "hot")
+    if Hot.contains(i) then b.put(hot)
     b.build()
 
   private def place(i: Int): String = if Hot.contains(i) then "hot" else "warm"
 
   private def withTiers[T](roleTier: Int => String = place,
                            plugins: Seq[Class[? <: org.elasticsearch.plugins.Plugin]] = Seq.empty,
-                           settings: Settings = Settings.EMPTY)
+                           settings: Settings = Settings.EMPTY, hot: Settings = Settings.EMPTY)
                           (body: TestCluster => T) =
-    // Node 1 is hot by its setting over warm roles, wherever `roleTier` puts it
-    withAspenCluster(3, hotOptions, nodeSettings = tierSettings(i => if i == 1 then "warm" else roleTier(i)),
+    // Node 1 is hot by its setting over warm roles, wherever `roleTier` puts it; nodes 0 and 1 also get `hot`
+    withAspenCluster(3, hotOptions, nodeSettings = tierSettings(i => if i == 1 then "warm" else roleTier(i), hot),
       plugins = plugins, settings = settings)(body)
 
   /** The names of the nodes of `tier` */
@@ -310,3 +315,313 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
         Option(info.getShardSize(shardId, true)).map(_.longValue).getOrElse(fail(s"no size for $index"))
       size("hot") should be > 0L
       size("warm") shouldBe 0L
+
+  /** Hot node settings with serve-first off, waiting at most `wait` */
+  private def serveFirstOff(wait: FiniteDuration = 20.minutes): Settings =
+    Settings.builder()
+      .put(AspenNodeSettings.MirrorServeFirst.getKey, false)
+      .put(AspenNodeSettings.MirrorWaitTimeout.getKey, s"${wait.toMillis}ms")
+      .build()
+
+  /** Whether `messages` hold the warning that `index`'s shard serves before it is local, for `reason` */
+  private def servedWarning(messages: Seq[String], index: String, reason: String): Boolean =
+    val pattern = s"(?s).*\\[$index\\]\\[0\\].*serves before it is local.*$reason.*bytes.*".r
+    messages.exists(pattern.matches)
+
+  /** `index`'s primary routing entry, as the master sees it */
+  private def primaryRouting(cluster: TestCluster, index: String) =
+    cluster.state(cluster.master).routingTable(ProjectId.DEFAULT).index(index).shard(0).primaryShard
+
+  /** Sets `index`'s placement to the `tier` nodes, without waiting */
+  private def place(cluster: TestCluster, index: String, tier: String): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.routing.allocation.include._name", names(tier))).get()
+
+  /** Sets `index`'s replica count */
+  private def replicas(cluster: TestCluster, index: String, n: Int): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.number_of_replicas", n)).get()
+
+  /** Waits up to `timeout` until `index` has no relocating or initializing shard, then until it has settled: held
+    * downloads are retried after a back-off that grows with each failure, past `waitForSettled`'s own timeout
+    */
+  private def settle(cluster: TestCluster, index: String, timeout: FiniteDuration = 120.seconds): Unit =
+    eventually(timeout, s"$index settling"):
+      AspenClusterOps.shardsOf(cluster, index).forall(_.started)
+    waitForSettled(cluster, index)
+
+  /** Starts the relocation of `index`'s shard from the warm node to a hot one with every download of its files held,
+    * and waits until a download reaches the hold; the relocation's id
+    */
+  private def startHeldMove(cluster: TestCluster, index: String, hold: DownloadHold): String =
+    place(cluster, index, "hot")
+    eventually(30.seconds, s"$index relocating to a hot node")(primaryRouting(cluster, index).relocating())
+    eventually(30.seconds, "a download of the moved shard reaching the hold")(hold.held.get > 0)
+    primaryRouting(cluster, index).allocationId.getRelocationId
+
+  atest("serve-first off: a relocation to a hot node hands off only once the copy is local"):
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "moving", "warm")
+      val ids = fileIds(cluster, Warm, "moving")
+      holdingDownloads(ids): hold =>
+        val relocation = startHeldMove(cluster, "moving", hold)
+        // Still relocating, to the same target, and searchable on its source, while the download is held
+        val until = 4.seconds.fromNow
+        while until.hasTimeLeft() do
+          val routing = primaryRouting(cluster, "moving")
+          withClue(s"$routing: "):
+            routing.relocating() shouldBe true
+            routing.currentNodeId shouldBe cluster.nodeId(Warm)
+            routing.allocationId.getRelocationId shouldBe relocation
+          Thread.sleep(100)
+        count(cluster, "moving") shouldBe Docs
+        hold.release()
+        // The held downloads are retried after their back-off, then the hand-off completes: to the same target, so its
+        // recovery never failed
+        settle(cluster, "moving")
+        val hot = cluster.nodeOf("moving", 0)
+        Hot should contain(hot)
+        primaryRouting(cluster, "moving").allocationId.getId shouldBe relocation
+        directory(cluster, hot, "moving").waitUntilLocal(1.second) shouldBe true
+        count(cluster, "moving") shouldBe Docs
+
+  atest("serve-first off: a primary relocation's wait happens before the source swaps"):
+    // The source keeps its writer, and the index takes writes, throughout the target's wait
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "writable", "warm")
+      val ids = fileIds(cluster, Warm, "writable")
+      holdingDownloads(ids): hold =>
+        startHeldMove(cluster, "writable", hold)
+        AspenClusterOps.indexing(cluster, "writable", cluster.master): indexer =>
+          indexer.await(20)
+          primaryRouting(cluster, "writable").relocating() shouldBe true
+          AspenClusterOps.shardOn(cluster, Warm, "writable")
+            .withEngine[Boolean](_.isInstanceOf[AspenPrimaryEngine]) shouldBe true
+          hold.release()
+          settle(cluster, "writable")
+          indexer.await(5)
+          indexer.verify(others = Docs)
+        Hot should contain(cluster.nodeOf("writable", 0))
+
+  atest("serve-first off: a cancelled relocation ends its wait"):
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "cancelled", "warm")
+      val ids = fileIds(cluster, Warm, "cancelled")
+      holdingDownloads(ids): hold =>
+        startHeldMove(cluster, "cancelled", hold)
+        val target = cluster.state(cluster.master).nodes.get(primaryRouting(cluster, "cancelled").relocatingNodeId)
+        val hot = Hot.find(i => cluster.nodeId(i) == target.getId).get
+        val folder = mirrorFolder(cluster, hot, "cancelled")
+        AspenMirrors.inUse(folder) shouldBe true
+        // Placed back on the warm node, and the relocation cancelled (Elasticsearch does not cancel a relocation whose
+        // target a filter no longer allows): the target shard is removed, and its recovery cancelled
+        place(cluster, "cancelled", "warm")
+        val timeout = TestCluster.timeValue(TestCluster.Timeout)
+        cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE,
+          new ClusterRerouteRequest(timeout, timeout).add(new CancelAllocationCommand("cancelled", 0,
+            cluster.nodeName(hot), false, ProjectId.DEFAULT))).get()
+        // The wait ends with its recovery, which releases the store: its directory closes, its mirror no longer in use
+        eventually(5.seconds, "the target shard removed, its wait ended and its directory closed"):
+          !primaryRouting(cluster, "cancelled").relocating() && !AspenMirrors.inUse(folder)
+        cluster.nodeOf("cancelled", 0) shouldBe Warm
+        AspenClusterOps.shardOn(cluster, Warm, "cancelled")
+          .withEngine[Boolean](_.isInstanceOf[AspenPrimaryEngine]) shouldBe true
+        indexDocs(cluster, "cancelled", Docs until Docs + 10)
+        count(cluster, "cancelled") shouldBe Docs + 10
+
+  atest("serve-first off: at the time limit the copy serves anyway, with a warning"):
+    withTiers(hot = serveFirstOff(2.seconds)): cluster =>
+      create(cluster, "limited", "hot")
+      val primary = cluster.nodeOf("limited", 0)
+      directory(cluster, primary, "limited").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "limited")
+      LogCapture(classOf[AspenServeFirstWait]): messages =>
+        holdingDownloads(ids): hold =>
+          // A new replica, on the other hot node
+          replicas(cluster, "limited", 1)
+          cluster.waitForGreen("limited", 30.seconds)
+          hold.held.get should be > 0
+          val replica = Hot.find(_ != primary).get
+          directory(cluster, replica, "limited").waitUntilLocal(200.millis) shouldBe false
+          count(cluster, "limited") shouldBe Docs
+          withClue(messages()):
+            servedWarning(messages(), "limited", "time limit") shouldBe true
+
+  atest("serve-first off: the wait follows a dynamic update of the recovery activity timeout"):
+    withTiers(hot = serveFirstOff()): cluster =>
+      create(cluster, "capped", "hot")
+      val primary = cluster.nodeOf("capped", 0)
+      directory(cluster, primary, "capped").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "capped")
+      // A minute and two seconds: the wait is capped at two seconds, not the 20 minutes of the node settings
+      cluster.client().admin().cluster().prepareUpdateSettings(TestCluster.timeValue(TestCluster.Timeout),
+          TestCluster.timeValue(TestCluster.Timeout))
+        .setPersistentSettings(Settings.builder().put("indices.recovery.recovery_activity_timeout", "62s")).get()
+      LogCapture(classOf[AspenServeFirstWait]): messages =>
+        holdingDownloads(ids): hold =>
+          replicas(cluster, "capped", 1)
+          cluster.waitForGreen("capped", 30.seconds)
+          hold.held.get should be > 0
+          count(cluster, "capped") shouldBe Docs
+          withClue(messages()):
+            servedWarning(messages(), "capped", "time limit") shouldBe true
+
+  /** Writes through node `node` until a write is acknowledged, each attempt bounded, for at most `within` */
+  private def writeOnce(cluster: TestCluster, node: Int, index: String, within: FiniteDuration): Unit =
+    val deadline = within.fromNow
+    var written = false
+    while !written do
+      written =
+        try
+          cluster.client(node).prepareIndex(index).setId("after").setSource(Map[String, Any]("n" -> -1).asJava)
+            .setTimeout(TimeValue.timeValueSeconds(5)).execute().actionGet(10, java.util.concurrent.TimeUnit.SECONDS)
+          true
+        catch
+          case _: Exception if deadline.hasTimeLeft() =>
+            Thread.sleep(100)
+            false
+
+  /** Creates `index` with its primary on `primary` only, and `Docs` documents in a flushed commit */
+  private def createOn(cluster: TestCluster, index: String, primary: Int): Unit =
+    AspenClusterOps.create(cluster, index, aspenIndex(1, "index.number_of_replicas" -> "0",
+      "index.routing.allocation.require._name" -> cluster.nodeName(primary)))
+    indexDocs(cluster, index, 0 until Docs)
+    cluster.client().admin().indices().prepareFlush(index).setForce(true).setWaitIfOngoing(true).get()
+
+  /** Lets `index` have a replica on either hot node */
+  private def addHotReplica(cluster: TestCluster, index: String): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index).setSettings(Settings.builder()
+      .putNull("index.routing.allocation.require._name").put("index.routing.allocation.include._name", HotNames)
+      .put("index.number_of_replicas", 1)).get()
+
+  /** After the primary's node is lost the search replica is unassigned with it and, the primary now on the only other
+    * hot node, cannot be placed: without replicas, searches go to the primary
+    */
+  private def dropReplicas(cluster: TestCluster, index: String, manager: Int): Unit =
+    cluster.client(manager).admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.number_of_replicas", 0)).get()
+    cluster.waitForGreen(index, 30.seconds)
+    cluster.client(manager).admin().indices().prepareRefresh(index).get()
+
+  atest("serve-first off never delays a lost primary's placement on a hot node"):
+    // Elasticsearch never promotes a search replica: a lost primary is placed again, here on the replica's hot node, as
+    // a recovery from its store, which never waits. The replica served at its 1 s limit, its downloads still held
+    withTiers(hot = serveFirstOff(1.second)): cluster =>
+      // The primary on a hot node that is not the master, so the cluster keeps one through the crash
+      val primary = Hot.find(_ != cluster.master).get
+      val replica = Hot.find(_ != primary).get
+      createOn(cluster, "promoted", primary)
+      directory(cluster, primary, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      val ids = fileIds(cluster, primary, "promoted")
+      holdingDownloads(ids): hold =>
+        addHotReplica(cluster, "promoted")
+        cluster.waitForGreen("promoted", 30.seconds)
+        directory(cluster, replica, "promoted").waitUntilLocal(200.millis) shouldBe false
+        val crashed = System.nanoTime()
+        cluster.crashNode(primary)
+        val manager = cluster.master
+        writeOnce(cluster, manager, "promoted", 15.seconds)
+        val took = (System.nanoTime() - crashed).nanos
+        info(s"placed again and written ${took.toMillis} ms after the crash began")
+        took should be < 20.seconds
+        cluster.nodeOf("promoted", 0) shouldBe replica
+        hold.held.get should be > 0
+        directory(cluster, replica, "promoted").waitUntilLocal(200.millis) shouldBe false
+        dropReplicas(cluster, "promoted", manager)
+        count(cluster, "promoted") shouldBe Docs + 1
+
+  atest("serve-first off: a primary placed while the newest commit's download is held keeps every acknowledged write"):
+    // The replica is local and started; then the primary flushes a new commit whose download to the replica's node is
+    // held, and the primary's node crashes. The primary placed on the replica's node must start from that newest
+    // commit, not the older one its mirror shows: its writer opens the newest, and its sequence numbers must agree
+    // (lucene-aspen shows the newest commit once the write lock is taken)
+    withTiers(hot = serveFirstOff()): cluster =>
+      val primary = Hot.find(_ != cluster.master).get
+      val replica = Hot.find(_ != primary).get
+      createOn(cluster, "promoted", primary)
+      directory(cluster, primary, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      addHotReplica(cluster, "promoted")
+      cluster.waitForGreen("promoted", 30.seconds)
+      directory(cluster, replica, "promoted").waitUntilLocal(60.seconds) shouldBe true
+      val before = fileIds(cluster, primary, "promoted")
+      // Every new file's download is held: the new commit's files are not known before it is written
+      holdingDownloads(id => !before.contains(id)): hold =>
+        // No refresh to wait for: with serve-first off the replica shows no point whose files are held
+        val bulk = cluster.client().prepareBulk()
+        for i <- Docs until Docs + 50 do
+          bulk.add(new IndexRequest("promoted").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+        val response = bulk.get()
+        withClue(response.buildFailureMessage()):
+          response.hasFailures shouldBe false
+        cluster.client().admin().indices().prepareFlush("promoted").setForce(true).setWaitIfOngoing(true).get()
+        eventually(30.seconds, "a download of the new commit reaching the hold")(hold.held.get > 0)
+        cluster.crashNode(primary)
+        val manager = cluster.master
+        writeOnce(cluster, manager, "promoted", 30.seconds)
+        cluster.nodeOf("promoted", 0) shouldBe replica
+        dropReplicas(cluster, "promoted", manager)
+        // Every acknowledged document is searchable
+        val hits = cluster.client(manager).prepareSearch("promoted").setSize(2 * Docs).setTrackTotalHits(true).get()
+          .getHits
+        val expected = (0 until Docs + 50).map(_.toString).toSet + "after"
+        hits.getHits.map(_.getId).toSet shouldBe expected
+        hits.getTotalHits.value() shouldBe expected.size
+
+  atest("serve-first off: a hot replica whose downloads the free-space floor holds keeps showing new writes"):
+    // The floor is the high disk watermark: an absolute one larger than any disk holds every download back. The flood
+    // stage stays at one byte, so no index is made read-only
+    def thresholds(enabled: Boolean): Settings =
+      Settings.builder()
+        .put("cluster.routing.allocation.disk.threshold_enabled", enabled)
+        .put("cluster.routing.allocation.disk.watermark.low", "1000tb")
+        .put("cluster.routing.allocation.disk.watermark.high", "1000tb")
+        .put("cluster.routing.allocation.disk.watermark.flood_stage", "1b")
+        .put("cluster.routing.allocation.disk.watermark.flood_stage.frozen", "1b")
+        .build()
+    withTiers(hot = serveFirstOff()): cluster =>
+      def updateThresholds(enabled: Boolean): Unit =
+        cluster.client().admin().cluster().prepareUpdateSettings(TestCluster.timeValue(TestCluster.Timeout),
+          TestCluster.timeValue(TestCluster.Timeout)).setPersistentSettings(thresholds(enabled)).get()
+      create(cluster, "floored", "hot")
+      val primary = cluster.nodeOf("floored", 0)
+      val replica = Hot.find(_ != primary).get
+      replicas(cluster, "floored", 1)
+      cluster.waitForGreen("floored", 30.seconds)
+      val replicaDir = directory(cluster, replica, "floored")
+      replicaDir.waitUntilLocal(60.seconds) shouldBe true
+      updateThresholds(true)
+
+      def countOnReplica: Long =
+        cluster.client().prepareSearch("floored").setSize(0).setTrackTotalHits(true)
+          .setPreference(s"_only_nodes:${cluster.nodeId(replica)}").get().getHits.getTotalHits.value()
+      def write(from: Int, until: Int, flush: Boolean): Unit =
+        val bulk = cluster.client().prepareBulk()
+        for i <- from until until do
+          bulk.add(new IndexRequest("floored").id(i.toString).source(Map[String, Any]("n" -> i).asJava))
+        val response = bulk.get()
+        withClue(response.buildFailureMessage()):
+          response.hasFailures shouldBe false
+        if flush then
+          cluster.client().admin().indices().prepareFlush("floored").setForce(true).setWaitIfOngoing(true).get()
+      def shows(expected: Long): Unit =
+        eventually(30.seconds, s"the replica showing $expected documents"):
+          cluster.client().admin().indices().prepareRefresh("floored").get()
+          countOnReplica == expected
+
+      // An NRT point, then a commit: each is shown at a refresh, read remotely while the floor holds its download
+      write(Docs, Docs + 50, flush = false)
+      shows(Docs + 50)
+      write(Docs + 50, Docs + 100, flush = true)
+      shows(Docs + 100)
+      eventually(30.seconds, "the floor holding the replica's downloads")(replicaDir.localMirror.get.heldByFloor)
+      replicaDir.waitUntilLocal(200.millis) shouldBe false
+      // Once the floor is lifted the copy becomes local on its own: the mirror retries the held download after its
+      // back-off. Nothing here lists, refreshes or waits on the replica's directory meanwhile (with no new write,
+      // nothing else does either), so only the mirror's own retry can make it local
+      updateThresholds(false)
+      val mirror = replicaDir.localMirror.get
+      eventually(90.seconds, "the replica's copy becoming local on its own"):
+        mirror.shown.exists(_.files.values.forall(mirror.store.isLocal))
+      mirror.heldByFloor shouldBe false
+      replicaDir.waitUntilLocal(1.second) shouldBe true
+      countOnReplica shouldBe Docs + 100

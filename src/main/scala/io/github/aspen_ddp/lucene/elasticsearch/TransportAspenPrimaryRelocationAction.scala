@@ -22,8 +22,11 @@ import java.util.concurrent.atomic.AtomicBoolean
   * `sharesStoreAcrossCopies` (`AspenDirectoryFactory`) to `StatelessPrimaryRelocationAction`, run on the target node;
   * Elasticsearch registers a handler for it only in stateless mode, so the plugin registers this one.
   *
-  * On the target (`doExecute`, holding the recovery): checks the request is for the shard's current allocation,
-  * `prepareForIndexRecovery`, then sends `StartAction` to the source, a child of the recovery's task. Its reply ends
+  * On the target (`doExecute`, holding the recovery): checks the request is for the shard's current allocation, on a
+  * hot node with serve-first off waits for the copy to be local (`AspenServeFirstWait`, holding no thread; here,
+  * before the source is contacted, since once the source has swapped its engine the index takes no writes until the
+  * target's engine opens), then `prepareForIndexRecovery` and sends `StartAction` to the source, a child of the
+  * recovery's task. Its reply ends
   * the recovery, which peer recovery then marks done.
   *
   * On the source (`StartAction`, generic pool), once its cluster state is at least the target's: the shard must still
@@ -58,6 +61,7 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
                                                              indicesService: IndicesService,
                                                              clusterService: ClusterService,
                                                              peerRecoveryTargetService: PeerRecoveryTargetService,
+                                                             serveFirstWait: AspenServeFirstWait,
                                                              threadPool: ThreadPool)
     extends TransportAction[StatelessPrimaryRelocationAction.Request, ActionResponse.Empty](
       StatelessPrimaryRelocationAction.TYPE.name(), actionFilters, transportService.getTaskManager,
@@ -83,11 +87,16 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
       val shard = target.indexShard()
       checkAllocation(shard, request.shardId, request.targetAllocationId)
       shard.ensureRecoveryNotCancelled()
-      shard.prepareForIndexRecovery()
-      transportService.sendChildRequest(target.sourceNode(), StartAction, request, task, TransportRequestOptions.EMPTY,
-        new ActionListenerResponseHandler[ActionResponse.Empty](l.map((r: ActionResponse.Empty) =>
-          afterStartReply(request.shardId)
-          r), (_: StreamInput) => ActionResponse.Empty.INSTANCE, threadPool.generic())))
+      // On a hot node with serve-first off, waits (holding no thread) for the copy to be local before the source is
+      // asked to hand off: the source keeps its writer and takes writes meanwhile
+      serveFirstWait.beforeServing(shard, l.delegateFailureAndWrap((l2, _: Void) =>
+        shard.ensureRecoveryNotCancelled()
+        shard.prepareForIndexRecovery()
+        transportService.sendChildRequest(target.sourceNode(), StartAction, request, task,
+          TransportRequestOptions.EMPTY, new ActionListenerResponseHandler[ActionResponse.Empty](
+            l2.map((r: ActionResponse.Empty) =>
+              afterStartReply(request.shardId)
+              r), (_: StreamInput) => ActionResponse.Empty.INSTANCE, threadPool.generic())))))
 
   /** On the source: hands the primary over once this node has applied the target's cluster state */
   private def start(task: Task, request: StatelessPrimaryRelocationAction.Request,

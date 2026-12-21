@@ -15,7 +15,8 @@ import org.elasticsearch.transport.TransportService
   * contacts the source node, and it never reaches `RecoveryTarget`'s file-based bootstrap, which would create an empty
   * translog and take `write.lock`, fencing the primary.
   *
-  * On the generic pool, holding the recovery: checks the request is for the shard's current allocation, then runs the
+  * On the generic pool, holding the recovery: checks the request is for the shard's current allocation, on a hot node
+  * with serve-first off waits for the copy to be local (`AspenServeFirstWait`, holding no thread), then runs the
   * shard's pre-recovery listeners, moves the recovery to its translog stage, opens the engine (`AspenSearchEngine`,
   * showing the newest point in Aspen; a failure fails the recovery, and Elasticsearch retries the allocation) and lets
   * waiters on the engine go on, checking between steps that the recovery was not cancelled. Peer recovery then marks it
@@ -24,6 +25,7 @@ import org.elasticsearch.transport.TransportService
 final class TransportAspenReplicaRecoveryAction @Inject() (transportService: TransportService,
                                                            actionFilters: ActionFilters,
                                                            peerRecoveryTargetService: PeerRecoveryTargetService,
+                                                           serveFirstWait: AspenServeFirstWait,
                                                            threadPool: ThreadPool)
     extends TransportAction[StatelessUnpromotableRelocationAction.Request, ActionResponse.Empty](
       StatelessUnpromotableRelocationAction.TYPE.name(), actionFilters, transportService.getTaskManager,
@@ -42,16 +44,19 @@ final class TransportAspenReplicaRecoveryAction @Inject() (transportService: Tra
         throw new IllegalStateException(s"${request.getShardId}: recovery for allocation " +
           s"[${request.getTargetAllocationId}], but the shard's allocation is [$allocationId]")
       shard.ensureRecoveryNotCancelled()
-      shard.preRecovery(new ThreadedActionListener[Void](threadPool.generic(), l.map((_: Void) =>
+      // On a hot node with serve-first off, first waits (holding no thread) for the copy to be local
+      serveFirstWait.beforeServing(shard, l.delegateFailureAndWrap((l2, _: Void) =>
         shard.ensureRecoveryNotCancelled()
-        shard.prepareForIndexRecovery()
-        // Nothing to copy or verify: on to the translog stage, at which the engine opens
-        val state = target.state()
-        state.setStage(RecoveryState.Stage.VERIFY_INDEX)
-        state.setStage(RecoveryState.Stage.TRANSLOG)
-        shard.openEngineAndSkipTranslogRecovery()
-        state.getIndex.setFileDetailsComplete()
-        state.setStage(RecoveryState.Stage.FINALIZE)
-        shard.notifyEngineOpenedForUnpromotableRecovery()
-        shard.ensureRecoveryNotCancelled()
-        ActionResponse.Empty.INSTANCE))))
+        shard.preRecovery(new ThreadedActionListener[Void](threadPool.generic(), l2.map((_: Void) =>
+          shard.ensureRecoveryNotCancelled()
+          shard.prepareForIndexRecovery()
+          // Nothing to copy or verify: on to the translog stage, at which the engine opens
+          val state = target.state()
+          state.setStage(RecoveryState.Stage.VERIFY_INDEX)
+          state.setStage(RecoveryState.Stage.TRANSLOG)
+          shard.openEngineAndSkipTranslogRecovery()
+          state.getIndex.setFileDetailsComplete()
+          state.setStage(RecoveryState.Stage.FINALIZE)
+          shard.notifyEngineOpenedForUnpromotableRecovery()
+          shard.ensureRecoveryNotCancelled()
+          ActionResponse.Empty.INSTANCE))))))

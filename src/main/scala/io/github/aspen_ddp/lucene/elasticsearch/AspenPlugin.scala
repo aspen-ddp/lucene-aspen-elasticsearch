@@ -22,7 +22,8 @@ import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, Ind
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy
-import org.elasticsearch.indices.recovery.{StatelessPrimaryRelocationAction, StatelessUnpromotableRelocationAction}
+import org.elasticsearch.indices.recovery.{RecoverySettings, StatelessPrimaryRelocationAction,
+  StatelessUnpromotableRelocationAction}
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
@@ -109,7 +110,15 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())
     services.clusterService().addListener(cleaner)
-    Collections.emptyList[Object]()
+    // A hot node with serve-first off: new hot copies wait for their local copy, in the recovery actions
+    val settings = services.environment().settings
+    val clusterSettings = services.clusterService().getClusterSettings
+    val waits = nodeMirror.isDefined && !AspenNodeSettings.MirrorServeFirst.get(settings)
+    val serveFirstWait = AspenServeFirstWait(waits,
+      () => AspenNodeSettings.effectiveWait(AspenNodeSettings.MirrorWaitTimeout.get(settings),
+        clusterSettings.get(RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING)),
+      services.threadPool())
+    Collections.singletonList[Object](serveFirstWait)
 
   /** `AspenDeletions`, the project custom of pending deletions of Aspen indexes, and its diff */
   override def getNamedWriteables: java.util.List[NamedWriteableRegistry.Entry] =
