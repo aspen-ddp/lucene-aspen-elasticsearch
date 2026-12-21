@@ -64,3 +64,55 @@ an item moves there when it is decided.
    warming the first reader, or to warm it in the background, which the plugin would use for a hand-off's search
    engine only. Ordinary replica opens keep warming first.
    Cost: a lucene-aspen change and its tests; nothing here measures the pause today.
+
+4. Propose the fork's changes upstream
+   Each fork change (docs/ElasticsearchForkDesign.md) as its own pull request with its tests, under Elastic's
+   contributor agreement; then target a stock Elasticsearch release that includes them. Item 1 and item 7 here are
+   best raised alongside, and Todo.txt item 3's fork change with them.
+
+5. Builds for released Elasticsearch 9.x versions
+   A branch of the fork's changes on a release branch, and a plugin built for each version (a classic plugin must match
+   the running version exactly). Once the upstream proposals (item 4) settle what the changes look like.
+
+6. Lucene 10.6
+   When Elasticsearch main moves to Lucene 10.6, rebase the fork, rerun everything, and drop the Lucene note in
+   docs/Design.md, "Constraints".
+
+7. Charge a warm-to-hot move its real size
+   Today: ExpectedShardSizeEstimator sizes a shard moving from a warm node to a hot one by its source copy's local
+   size, 0, so DiskThresholdDecider admits it without counting its download (docs/Design.md, "Hot and warm tiers",
+   "Local size"; no plugin-only fix exists).
+   Possible behaviour: a small, general fork change: the estimator uses shardDataSetSizes for a copy whose store
+   shares its data across copies (fork change 14's sharesStoreAcrossCopies), or asks the directory factory for the
+   size a copy will take on its target.
+   Advantages: hot nodes' disk accounting is right before the download, not only after it.
+   Drawbacks: touches allocation code used by every index; behaviour must stay unchanged for other stores.
+
+8. Orphan sweep for leaked Aspen indexes
+   Today: two known gaps leak a deleted index's Aspen indexes (docs/Design.md, "The store", "Known gaps": a master
+   crash between the deletion and its entry; a shard opened from a stale cluster state).
+   Possible behaviour: the master periodically deletes any elasticsearch/<uuid>/* Aspen index whose UUID is neither an
+   index of the cluster nor pending in aspen_deletions, after a grace period.
+   Advantages: closes both gaps.
+   Drawbacks: needs lucene-aspen's registry listed by name prefix (a general library feature); clusters sharing one
+   Aspen system must not sweep each other's indexes (a per-cluster prefix, or the cluster UUID in the name).
+
+9. Translog group commit across shards
+   Today: under index.translog.durability: request, each shard's bulk request is its own Aspen transaction; stateless
+   Elasticsearch batches its translog per node for this reason.
+   Possible behaviour: one Aspen transaction carrying several shards' AspenLog batches, each with its own fence check
+   (a general lucene-aspen feature).
+   Advantages: fewer transactions under many-shard bulks.
+   Drawbacks: a failed or unknown-outcome transaction breaks every log in it; measure per-shard sync cost under
+   many-shard bulks first.
+
+10. An aspen snapshot repository
+   Possible behaviour: a RepositoryPlugin whose blob store is Aspen, so snapshots need no separate object store; with
+   chunk sharing (Todo.txt item 6's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
+   API does not offer today.
+   Drawbacks: snapshots then share the failure domain of the indices they protect.
+
+11. Read-only mounts of another cluster's Aspen indexes
+   Possible behaviour: an index whose shards follow another cluster's Aspen index read-only, a copy-free alternative to
+   Elastic-licensed cross-cluster replication and searchable snapshots on clusters sharing one Aspen system.
+   Drawbacks: large; needs a way for an index to exist without a writing primary, and a lifecycle across clusters.

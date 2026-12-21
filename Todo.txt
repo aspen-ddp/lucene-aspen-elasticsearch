@@ -1,105 +1,84 @@
 lucene-aspen-elasticsearch: what is left, in order
 
-The goal is parity with lucene-aspen-opensearch (../lucene-aspen-opensearch, its README and docs/Design.md) on
-Elasticsearch: each shard's Lucene index and translog stored once, in Aspen, through lucene-aspen; every copy of a
-shard opening that one index in place; no local file a shard needs. The plan is
-docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md: a plugin plus a small fork of Elasticsearch
-(branch lucene-on-aspen of ../elasticsearch). Stage 0 is built: the build, a plugin zip that loads in the fork's
-distribution with entitlements enforced, an in-process test cluster, and these documents (docs/Design.md,
-docs/ElasticsearchForkDesign.md). Stage 1 is built: the fork's translog provider, the translog over an AspenLog and the
-engine factory (docs/superpowers/specs/2026-12-18-translog-design.md). Stage 2 is built: the aspen store,
-allocator and move refusal, deletion, snapshots and restores (docs/superpowers/specs/2026-12-18-store-design.md).
-Stages 3, 4 and 5 are built: copy-free replicas and relocation, caches and warming, and hot and warm tiers (items 3
-to 5 below). Each stage below gets its own spec and plan in docs/superpowers/, updates both
-documents, and ends tested.
+Stages 0 to 5 are built (docs/Design.md, its "Status"; their specs and plans are in docs/superpowers/). The items below
+change approaches the first design took from lucene-aspen-opensearch where Elasticsearch's own architecture, mostly its
+stateless mode, has a better fit, then add features beyond parity. Each gets its own spec and plan in
+docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested. Ideas not yet scheduled,
+with their reasoning, are in Backlog.txt.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
-published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen".
+published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
+"Needs from the fork".
 
-1. Translog (stage 1) -- DONE (docs/superpowers/plans/2026-12-18-translog.md)
-   Gap: Elasticsearch's InternalEngine writes the concrete, file-based Translog, and shard-level code reads and creates
-   local translog files outside the engine (Store.trimUnsafeCommits, IndexShard.readGlobalCheckpointForRecovery,
-   StoreRecovery and RecoveryTarget bootstraps, ReadOnlyEngine and NoOpEngine).
-   Fix: in the fork, a translog provider on EnginePlugin, carried on EngineConfig, with an interface extracted from
-   what InternalEngine needs of Translog (the existing Translog its local implementation), and every shard-level call
-   routed through it. In the plugin, the translog over an AspenLog ported from lucene-aspen-opensearch (records,
-   locations over log positions, trim markers, oversized-op chunks, the global-checkpoint record), the engine plugin,
-   and engine-level tests (crash, takeover, acknowledgements waiting for durability).
-   Needs from lucene-aspen: nothing new expected (AspenLog, lock tokens).
+1. Flush before a primary relocation freezes writes
+   Gap: TransportAspenPrimaryRelocationAction.start calls IndexShard.relocated directly, so all of prepareForHandoff's
+   flush (everything indexed since the last flush) runs with every operation permit held: the index's writes pause for
+   it. Elasticsearch's stateless relocation flushes once before blocking, so the flush under the block is small.
+   Fix: on the source, flush (and refresh, publishing) before relocated; prepareForHandoff keeps its flush and checks
+   under the block, now with little left to do. Measure the write pause before and after in AspenMoveSuite.
+   Needs from lucene-aspen: nothing. Needs from the fork: nothing.
 
-2. Store (stage 2) -- DONE (docs/superpowers/plans/2026-12-18-store.md)
-   Outcome: the checks below found the closed-index trim already fenced by the directory factory's token (it now
-   refuses to write below the shard's term), the empty-store commit fenced the same way, no translog/ folder made, and
-   the flush cap harmless (it only lowers the threshold). The fork gained two changes: the in-sync check for any
-   non-gateway allocator, and Setting.Property.UnmodifiableOnRestore. Entitlements suffice at runtime and Netty's
-   JVM-wide settings do not break the Aspen client.
-   Gap: no index is stored in Aspen yet.
-   Fix: index.aspen.enabled and an IndexSettingProvider (store type aspen, existing-shards allocator aspen, zero
-   node-left delay; auto-expanded replicas and resize targets refused); the aspen directory factory over one Aspen
-   client per node, its directories ByteSizeDirectory; the aspen allocator declining every shard; the fork's
-   generalised in-sync assertion in IndexMetadataUpdater; restarts; index deletion by the elected master; snapshots and
-   restores; in-process cluster suites, which also check that a shard of an Aspen index never creates its local
-   translog/ folder (Elasticsearch's shard path code may still make it: if so, the fork stops it for a plugin
-   provider); scripts/check-plugin-aspen.sh against a real Aspen system, which also shows
-   whether the entitlement policy is enough at runtime, and how Elasticsearch's JVM-wide Netty settings
-   (io.netty.noUnsafe, noKeySetOptimization, recycler.maxCapacityPerThread=0; docs/Design.md, "Packaging") affect the
-   Aspen client there.
-   Check, from stage 1's review: a closed index's NoOpEngine trims through the provider without AspenEngineFactory's
-   fencing by primary term; StoreRecovery's empty store commits (store.createEmpty) before createEmptyTranslog sets
-   the term as the lock token; and the flush threshold is capped by the local shard path's disk size
-   (totalDiskSpace), which says nothing of Aspen's space.
-   Needs from lucene-aspen: nothing new expected.
+2. Search-idle primaries without search copies
+   Gap: AspenPrimaryEngine.allowSearchIdleOptimization is always false, so a primary written but never searched still
+   refreshes every interval: each refresh writes small segments to Aspen, publishes one fenced transaction, and later
+   costs merges. An Aspen index has no replicas by default, and Elasticsearch's commonest workload (logs, data streams:
+   heavy writes, rare searches) is exactly this case, where nothing reads the published points.
+   Fix: allow search-idle while the shard's replication group has no search (unpromotable) copies; Elasticsearch's own
+   search-idle behaviour then applies unchanged on the primary. Decide how the engine learns of its copies (the shard's
+   replication group, through an IndexEventListener or a per-shard handle) and that a replica added later wakes it.
+   Later, with item 4: a replica waking from search-idle asks the primary to refresh, so the whole group can idle.
+   Needs from lucene-aspen: nothing. Needs from the fork: nothing expected.
 
-3. Copy-free primary relocation and failover (rest of stage 3) -- DONE
-   (docs/superpowers/specs/2026-12-19-primary-relocation-design.md, plan
-   docs/superpowers/plans/2026-12-19-primary-relocation.md)
-   Done: copy-free search replicas (docs/superpowers/specs/2026-12-18-search-replicas-design.md, plan
-   docs/superpowers/plans/2026-12-18-search-replicas.md) and copy-free primary relocation: the fork's change 14
-   (a directory factory's sharesStoreAcrossCopies sends a searchable primary's relocation to
-   StatelessPrimaryRelocationAction), the plugin's handler for it, its hand-off of write.lock, aborted relocations and
-   failover tests, and AspenMoveDecider deleted, so every kind of move works for Aspen shards.
-   scripts/check-plugin-aspen.sh runs a replica and a primary move on a real Aspen system. auto_expand_replicas stays
-   refused (a non-goal), and the provider's replica default stays 0.
-   Dropped: fork change 5, search replicas kept serving while a lost primary is reallocated (the outage is documented
-   in docs/Design.md; Backlog.txt item 1 holds the possible change), and fork change 6, a non-blocking engine reset
-   (not needed: a hand-off aborted after the swap fails the shard instead of reopening a writer).
+3. A 5 s refresh default for Aspen indices
+   Gap: an Aspen index refreshes every second by default, each refresh producing remote segments and a publish.
+   IndexSettings.INDEX_REFRESH_INTERVAL_SETTING already defaults to STATELESS_DEFAULT_REFRESH_INTERVAL (5 s), but only
+   when the existing-shards allocator is "stateless": Elastic chose 5 s for the same reason.
+   Fix: in the fork, generalise that condition to any shared-store existing-shards allocator (as fork change 6
+   generalised the in-sync check), or a default an engine or index-store plugin can supply; the plugin-only fallback
+   is the IndexSettingProvider setting it when unset (explicit in the index's settings, so less clean).
+   Needs from lucene-aspen: nothing. Needs from the fork: the generalised default.
 
-4. Caches and warming (stage 4) -- DONE (docs/superpowers/specs/2026-12-20-caches-and-warming-design.md, plan
-   docs/superpowers/plans/2026-12-20-caches-and-warming.md)
-   Outcome: no fork or lucene-aspen change. The disk tier's entitlement is read-write on data/aspen-cache only; the
-   direct-memory check reads MaxDirectMemorySize from the JDK, as JvmInfo does (JvmInfo.Mem has no getter for it).
-   Fix: aspen.cache.* (an off-heap block cache with an optional disk tier under the data path), and warming new
-   segments before searches see them, ported from lucene-aspen-opensearch. The disk tier writes under the data path:
-   add the files entitlement (read-write, relative to data) then, with the need it meets.
-   Needs from lucene-aspen: nothing new expected.
+4. Pushed refreshes to search replicas
+   Gap: replicas poll Aspen at their scheduled refresh, as on OpenSearch: each poll lists the shard's file table
+   (O(files)) and reads the checkpoint object even when nothing changed, a load of shards x replicas / interval, and a
+   replica lags by up to two intervals after a write. Stateless search shards never poll; the indexing shard notifies
+   them of each new commit.
+   Fix: after each publish that changes the point, the primary sends TransportUnpromotableShardRefreshAction (primary
+   term and segment generation) to the search copies of its replication group; replicas refresh on it, and fall back
+   to a slow poll (around 30 s) only against a lost message. Lag drops to a round trip after the primary's refresh,
+   idle replicas read almost nothing from Aspen. The publish is in the engine and the group in IndexShard: connect
+   them as for item 2.
+   Needs from lucene-aspen: nothing expected. Needs from the fork: nothing expected.
 
-5. Hot and warm tiers (stage 5) -- DONE (docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md, plan
-   docs/superpowers/plans/2026-12-20-hot-and-warm-tiers.md)
-   Outcome: no fork change. aspen.node.tier defaults from the node's roles; lucene-aspen needed one general option,
-   MirrorOptions.usableSpace (its commit 9f1ada2). Entitlements: files on indices and aspen-mirror-trash. Known
-   gap: a warm-to-hot move is charged 0 by the disk decider (ExpectedShardSizeEstimator reads the store size, not the
-   data-set size), documented in docs/Design.md.
-   Fix: aspen.node.tier (hot nodes mirror their shards with lucene-aspen's serve-first mirror mode), indices moving
-   between tiers with Elasticsearch's data-tier allocation and ILM as copy-free relocations, and disk accounting
-   through ByteSizeDirectory. The stage's spec decides whether aspen.node.tier defaults from the node's data-tier
-   roles.
-   Needs from lucene-aspen: MirrorOptions' minFreeBytes and usableSpace (the free-space floor and where usable space
-   is read: Elasticsearch's Environment, as a plugin cannot be granted read_store_attributes). Both are built.
+5. Indexing and search separated per index (INDEX_ONLY primaries)
+   Gap: an Aspen primary is a DEFAULT (searchable) copy, so ingest and search share its node, heap and block cache.
+   Elasticsearch has ShardRouting.Role.INDEX_ONLY (promotable, not searchable), and DesiredBalanceComputer places it.
+   Fix: an index setting (say index.aspen.primary_searchable: false) giving the index an INDEX_ONLY primary and
+   SEARCH_ONLY replicas: ingest and search nodes that scale and fail independently, primaries without warming or
+   block-cache use, heavy queries never slowing indexing. Realtime get through the primary (getFromTranslog) and the
+   unpromotable refresh already work. Needs the role strategy, a primary engine without searches, at least one replica
+   required (or searches fail), and a review of which INDEX_ONLY paths assume stateless mode.
+   Needs from lucene-aspen: nothing expected. Needs from the fork: whatever INDEX_ONLY paths outside stateless mode
+   need, found by the review.
 
-Later:
+6. Shrink, split and clone of Aspen indices
+   Gap: refused since stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters
+   more on Elasticsearch: a policy with shrink stalls on an Aspen index.
+   Fix: StoreRecovery.recoverFromLocalShards skips its hardlink wrapper for a target implementing Elasticsearch's
+   NoHardLinksDirectory, so addIndexes calls the target directory's copyFrom directly. Have AspenShardDirectory
+   implement it, and lift the refusal: a first version copies bytes through Aspen. Then a lucene-aspen copyFrom that
+   links the source file's chunks (copy the chunk pointers, raise their Aspen refcounts) when both directories are on
+   one Aspen system makes clone and shrink metadata-only. ILM's move of every shard to one node before a shrink is
+   already copy-free. Check split (addIndexes then deletes) and the resize deciders.
+   Needs from lucene-aspen: copyFrom sharing chunks between indexes of one Aspen system (second step).
+   Needs from the fork: nothing expected.
 
-6. Propose the fork's changes upstream
-   Each as its own pull request with its tests, under Elastic's contributor agreement; then target a stock
-   Elasticsearch release that includes them.
-
-7. Builds for released Elasticsearch 9.x versions
-   A branch of the fork's changes on a release branch, and a plugin built for each version (a classic plugin must
-   match the running version exactly). Once the upstream proposals settle what the changes look like.
-
-8. Shrink, split and clone of Aspen indices
-   Refused in stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters more
-   on Elasticsearch than it did on OpenSearch.
-
-9. Lucene 10.6
-   When Elasticsearch main moves to Lucene 10.6, rebase the fork, rerun everything, and drop the Lucene note in
-   docs/Design.md, "Constraints".
+7. Health indicators and metrics
+   Gap: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
+   only in logs.
+   Fix: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending aspen_deletions, shards
+   waiting on their directory open, mirrors held back by the floor), and APM metrics through
+   PluginServices.telemetryProvider() (block cache hit ratio, publish and translog sync latency, mirror download
+   backlog).
+   Needs from lucene-aspen: counters it may not expose yet (cache hits, publish timings, mirror backlog).
+   Needs from the fork: nothing expected.

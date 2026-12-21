@@ -24,8 +24,8 @@ distribution with entitlements enforced, and an in-process test cluster. Stage 1
 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog over an `AspenLog`,
 and the engine factory, tested at the engine level. Stage 2 (`docs/superpowers/specs/2026-12-18-store-design.md`): the
 `aspen` store, its settings and interim refusals, the allocator, deletion, snapshots and restores, tested in process and
-against a real Aspen system. What remains (builds for released Elasticsearch versions, and the gaps found along the way)
-is in `Todo.txt`.
+against a real Aspen system. What remains (approaches to align with Elasticsearch's own architecture, and features
+beyond parity) is in `Todo.txt`, in order; ideas not yet scheduled are in `Backlog.txt`.
 
 ## What it is
 
@@ -789,7 +789,7 @@ stops writing at its close, and Elasticsearch then removes the folder.
   itself is x-pack and not run by any test here. Its actions that act on the index through Elasticsearch's own APIs
   (`forcemerge`, `readonly`, `rollover`, `delete`) are not affected by the store.
 - **ILM steps that stall on Aspen indices.** `shrink` is refused for Aspen indices (stage 2's refusal of a shrink, split
-  or clone: `Todo.txt` item 8), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
+  or clone: `Todo.txt` item 6), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
   Aspen index. A policy using either stalls at that step. They are documented, not refused: leave them out of the
   policies of Aspen indices. Cold and frozen nodes are warm for Aspen shards (nothing but hot mirrors).
 
@@ -835,7 +835,7 @@ stops writing at its close, and Elasticsearch then removes the folder.
 ## Constraints
 
 - **Elasticsearch version.** The fork tracks Elasticsearch main, now 9.7.0-SNAPSHOT, built with JDK 21. Builds for
-  released 9.x versions are not planned yet (`Todo.txt`).
+  released 9.x versions are not planned yet (`Backlog.txt` item 5).
 - **Lucene.** Elasticsearch main is on Lucene 10.5.2; lucene-aspen builds against 10.6.1 and runs on 10.5 and later
   10.x, so the plugin runs it on Elasticsearch's Lucene. Stage 0 found that it did not: its NRT reader matched on
   `CorruptSegmentInfoException`, which only 10.6 has, and on 10.5.2 its NRT reader and mirror suites hung. lucene-aspen
@@ -1007,4 +1007,4 @@ the test system).
 
 ## Open work
 
-`Todo.txt` lists the later items, in order (all five stages are built).
+All five stages are built. `Todo.txt` lists the next items, in order; `Backlog.txt` holds ideas not yet scheduled.
