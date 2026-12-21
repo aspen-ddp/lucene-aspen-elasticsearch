@@ -101,7 +101,7 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
     */
   private def returnedAtHigherTerm(cluster: TestCluster, index: String, before: Long, docs: Int,
                                    indexer: Option[Indexer] = None): org.scalatest.Assertion =
-    waitForSettled(cluster, index)
+    waitForSettled(cluster, index, if indexer.isDefined then MoveWhileIndexingTimeout else TestCluster.Timeout)
     term(cluster, index) should be > before
     indexer match
       case None =>
@@ -128,7 +128,7 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
   /** Keeps `gate`, once reached, held until a write of `indexer` is in flight in the window it holds, then releases it
     */
   private def writeDuring(gate: Gate, indexer: Indexer): Unit =
-    gate.awaitReached()
+    gate.awaitReached(MoveWhileIndexingTimeout)
     try indexer.awaitInFlight()
     finally gate.release()
 

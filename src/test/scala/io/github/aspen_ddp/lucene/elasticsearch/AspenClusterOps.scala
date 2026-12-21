@@ -44,8 +44,8 @@ object AspenClusterOps:
     * master: since primaries move, the balancer may still be moving a shard of a green index (a restarted node's share,
     * or a shard placed off its desired node after a failed allocation)
     */
-  def waitForSettled(cluster: TestCluster, index: String): Unit =
-    val timeout = TestCluster.timeValue(TestCluster.Timeout)
+  def waitForSettled(cluster: TestCluster, index: String, within: FiniteDuration = TestCluster.Timeout): Unit =
+    val timeout = TestCluster.timeValue(within)
     val health = cluster.client(cluster.master).admin().cluster().prepareHealth(timeout, index)
       .setWaitForGreenStatus().setWaitForNoRelocatingShards(true).setWaitForNoInitializingShards(true)
       .setWaitForEvents(Priority.LANGUID).setTimeout(timeout).get()
@@ -179,6 +179,14 @@ object AspenClusterOps:
       if stopOnFailure then
         cluster.client(cluster.master).prepareSearch(index).setSize(0).setTrackTotalHits(true).get()
           .getHits.getTotalHits.value() shouldBe acked.size + others
+
+  /** The bound on a primary relocation run while an `Indexer` writes. The source's pre-flush then runs alongside the
+    * indexer's writes, each of which syncs the translog to Aspen; the in-memory Aspen system runs on its suite's
+    * single (serial) thread, so the pre-flush's Aspen operations queue behind those syncs and every other node's work.
+    * Under the whole test run's load that has taken a pre-flush past 30 s (with no transaction conflicts: queueing
+    * alone), while an idle one takes milliseconds
+    */
+  val MoveWhileIndexingTimeout: FiniteDuration = 90.seconds
 
   /** Runs `body` with an `Indexer` of `index` through node `node`'s client, stopped when `body` ends */
   def indexing[T](cluster: TestCluster, index: String, node: Int, stopOnFailure: Boolean = true)

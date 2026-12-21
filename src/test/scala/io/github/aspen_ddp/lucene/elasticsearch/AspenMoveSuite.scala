@@ -87,7 +87,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       indexing(cluster, "moved", cluster.master): indexer =>
         indexer.await(20)
         move(cluster, "moved", 0, source, target)
-        waitForSettled(cluster, "moved")
+        waitForSettled(cluster, "moved", MoveWhileIndexingTimeout)
         indexer.await(20)
         indexer.verify()
       cluster.nodeOf("moved", 0) shouldBe target
@@ -113,7 +113,7 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       val acked = indexing(cluster, "moved", cluster.master): indexer =>
         indexer.await(20)
         move(cluster, "moved", 0, source, target)
-        waitForSettled(cluster, "moved")
+        waitForSettled(cluster, "moved", MoveWhileIndexingTimeout)
         indexer.await(20)
         indexer.verify()
         indexer.acked.size.toLong
@@ -252,6 +252,50 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
         relocatedCopyingNothing(cluster, "preflushed", target)
         refreshedCount(cluster, "preflushed") shouldBe 500
       finally hooks.reset()
+
+  // A measurement, not a check: canceled unless ASPEN_MEASURE_RELOCATION=true (the tests run in a forked JVM, which
+  // inherits the environment). Prints the median hand-off flush and write pause of moves with and without the pre-flush
+  atest("measure: the write pause of a move with and without the pre-flush"):
+    assume(sys.env.get("ASPEN_MEASURE_RELOCATION").contains("true"))
+    val docs = 20000
+    val runs = 3
+    withAspenCluster(2): cluster =>
+      def moveOnce(name: String, skip: Boolean): TransportAspenPrimaryRelocationAction.HandoffTimings =
+        create(cluster, name, aspenIndex(1, "index.refresh_interval" -> "-1"))
+        for from <- 0 until docs by 5000 do
+          val bulk = cluster.client(cluster.master).prepareBulk()
+          for i <- from until from + 5000 do
+            bulk.add(new IndexRequest(name).id(s"$i").source(Map[String, Any]("n" -> i).asJava))
+          bulk.get(timeout).hasFailures shouldBe false
+        val uuid = cluster.indexUUID(name)
+        val result = new CompletableFuture[TransportAspenPrimaryRelocationAction.HandoffTimings]()
+        TransportAspenPrimaryRelocationAction.skipPreFlush = id => skip && id.getIndex.getUUID == uuid
+        TransportAspenPrimaryRelocationAction.onTimings = (id, t) =>
+          if id.getIndex.getUUID == uuid then result.complete(t): Unit
+        try
+          val source = cluster.nodeOf(name, 0)
+          val target = cluster.running.find(_ != source).get
+          move(cluster, name, 0, source, target)
+          waitForSettled(cluster, name)
+          cluster.nodeOf(name, 0) shouldBe target
+          refreshedCount(cluster, name) shouldBe docs
+          val timings = result.get(TestCluster.Timeout.toMillis, TimeUnit.MILLISECONDS)
+          // One index at a time: with several, the balancer would undo the next move
+          cluster.client(cluster.master).admin().indices().prepareDelete(name).get(timeout)
+          timings
+        finally
+          TransportAspenPrimaryRelocationAction.skipPreFlush = _ => false
+          TransportAspenPrimaryRelocationAction.onTimings = (_, _) => ()
+      def ms(nanos: Long) = if nanos < 0 then "-" else f"${nanos / 1e6}%.1f ms"
+      def median(xs: Seq[Long]) = xs.sorted.apply(xs.size / 2)
+      val modes = Seq("without the pre-flush" -> true, "with the pre-flush" -> false)
+      for (label, skip) <- modes do
+        val prefix = if skip then "measured-skipped" else "measured-preflushed"
+        val timings = (0 until runs).map(r => moveOnce(s"$prefix-$r", skip))
+        println(s"MEASURE $label ($docs documents, $runs runs): hand-off flush median " +
+          s"${ms(median(timings.map(_.handoffFlush)))}, write pause median ${ms(median(timings.map(_.pause)))}, " +
+          s"pre-flush median ${ms(median(timings.map(_.preFlush)))}; all: $timings")
+      modes.size shouldBe 2
 
   atest("a realtime get of a fresh document right after the move finds it"):
     withAspenCluster(2): cluster =>

@@ -67,9 +67,9 @@ object RelocationHooks:
     /** Lets the held thread go on; idempotent */
     def release(): Unit = released.countDown()
 
-    def awaitReached(): Unit =
+    def awaitReached(within: scala.concurrent.duration.FiniteDuration = TestCluster.Timeout): Unit =
       withClue("the gate was never reached: "):
-        reached.await(30, TimeUnit.SECONDS) shouldBe true
+        reached.await(within.toMillis, TimeUnit.MILLISECONDS) shouldBe true
 
   /** A hook that throws once, then does nothing; `calls` counts its calls */
   final class FailOnce(what: String):

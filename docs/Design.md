@@ -241,8 +241,12 @@ explains each in full.
   - The target, holding the recovery, checks the request is for its allocation, on a hot node with serve-first off
     waits for its local copy (stage 5, "Serve-first off"; the source keeps taking writes meanwhile), runs
     `prepareForIndexRecovery` and sends the start request to the source, a child of the recovery's task.
-  - The source waits until it has applied the target's cluster state, checks the shard is a primary relocating to the
-    target's node, and calls `IndexShard.relocated`, which blocks every operation. With every permit held:
+  - The source waits until it has applied the target's cluster state and checks the shard is a primary relocating to
+    the target's node. It then pre-flushes with nothing blocked (`AspenPrimaryEngine.prepareForRelocation`: a flush,
+    not forced, and a refresh, which publishes and warms as any refresh; a failure aborts the relocation, the source
+    keeping its writer), as Elasticsearch's stateless relocation does, so the flush under the block below has only
+    what arrived meanwhile left to commit. Then it calls `IndexShard.relocated`, which blocks every operation. With
+    every permit held:
     `AspenPrimaryEngine.prepareForHandoff` (flush, refresh, the point published; a refusal aborts the relocation and
     the source keeps its writer); then the swap: the store marked in `AspenHandoffs`, `IndexShard.resetEngine` to an
     `AspenSearchEngine` (closing the `IndexWriter`, releasing `write.lock`) and `AspenHandoffs.confirmReleased`. It
@@ -289,6 +293,13 @@ explains each in full.
     interrupts it; the hand-off's start handler is not on such a thread, so a cancel does not cut the wait short. It
     matters only when an operation in flight is itself stuck (a write waiting on an unreachable Aspen, say): the
     relocation waits for it, as it would for any in-flight operation.
+  - The write pause: writes wait from the moment `relocated` blocks new operations (and waits for those in flight)
+    until the target replies. The pre-flush keeps the flush under the block small: moving a primary holding 20,000
+    unflushed documents (in-memory Aspen, median of 3), the hand-off's flush took 11 ms instead of 490 ms and the
+    whole pause 63 ms instead of 564 ms; the rest of the pause is the swap (its search engine's first warm) and the
+    hand-off's round trip. The source logs each phase's duration at debug when a relocation ends (pre-flush, permits,
+    hand-off flush, swap, reply). Measured by `AspenMoveSuite`'s "measure:" test, run with
+    `ASPEN_MEASURE_RELOCATION=true` (the spec `docs/superpowers/specs/2026-12-20-flush-before-relocation-design.md`).
 - **Aborted relocations and failover (implemented, stage 3).** How a primary relocation ends when it fails
   (`AspenRelocationFailureSuite`):
   - Before the swap (the start refused, `prepareForHandoff` refusing): nothing was released. `relocated` aborts and
@@ -608,9 +619,11 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   a whole-index warm. Searches may meet cold segments until it finishes: on a promoted replica most blocks are already
   in the node's cache, from serving as a replica; a relocation target's node has usually never read the index, so
   its cache starts cold.
-- **The hand-off's source (implemented).** A primary readying a hand-off (`prepareForHandoff`, and
-  `prepareForEngineReset` again just before the swap) flushes and refreshes with operations blocked, and those
-  refreshes do not warm: the source is about to give up its writer, and a warm would only lengthen the write pause.
+- **The hand-off's source (implemented).** A relocating primary first pre-flushes with nothing blocked
+  (`prepareForRelocation`), and that refresh warms as any refresh does, outside the pause. Readying the hand-off
+  itself (`prepareForHandoff`, and `prepareForEngineReset` again just before the swap) it flushes and refreshes with
+  operations blocked, and those refreshes do not warm: the source is about to give up its writer, and a warm would
+  only lengthen the write pause.
   If the hand-off is aborted, searches' next refresh warms what they brought. The swap itself does warm: the source's
   new `AspenSearchEngine` opens an `AspenNrtReaderManager`, whose constructor warms its first reader whole, inside the
   pause (stage 3's behaviour, now within the node's limits). Its blocks are mostly in the node's cache already, since
@@ -937,6 +950,13 @@ into several modules. Left alone, sbt kept 4.1's `netty-codec` and `netty-codec-
 in both, so which copy loaded depended on classpath order. `build.sbt` moves those two to 4.2 for the tests, so the
 test classpath has one Netty line (`TestClasspathSuite` checks it) and Elasticsearch's transport runs on 4.2 there. In
 a real node the two never meet: the transport module and the plugin have their own class loaders.
+
+The in-memory Aspen system runs on its suite's single (serial) execution context, shared by every node of the test's
+cluster, so its operations queue behind each other: Aspen work that runs alongside a busy writer (whose every write
+syncs the translog) takes many times longer than it would alone, and far longer under the whole test run's load. A
+primary relocation's pre-flush, run while a test's indexer writes, has taken over 30 s that way (queueing alone: no
+transaction conflicts were counted), so moves made while an `Indexer` writes are bounded by
+`MoveWhileIndexingTimeout` (90 s) rather than the usual 30 s; a real Aspen system runs such operations in parallel.
 
 The translog and engine suites drive Elasticsearch's own classes without its test bases: the translog suites drive
 `AspenTranslog` directly, as `TranslogTests` drives `Translog`, and `EngineFixture` builds `InternalEngine` through

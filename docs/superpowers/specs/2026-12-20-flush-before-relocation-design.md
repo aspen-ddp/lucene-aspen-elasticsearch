@@ -60,4 +60,31 @@ The hook names and where they sit; how the measurement drives the indexing clien
 
 ## Results
 
-To be filled in with the measurement.
+`AspenMoveSuite`, "measure: the write pause of a move with and without the pre-flush", run with
+`ASPEN_MEASURE_RELOCATION=true` (an environment variable: the tests run in a forked JVM). Two nodes, in-memory Aspen,
+one-shard index, `refresh_interval: -1`, 20,000 documents indexed unflushed, then moved; 3 runs per mode, each on a
+fresh index deleted afterwards (with several indices the balancer undid the next move). Medians:
+
+| | hand-off flush (under the block) | write pause | pre-flush (nothing blocked) |
+|---|---|---|---|
+| without the pre-flush | 490 ms | 564 ms | - |
+| with the pre-flush | 11 ms | 63 ms | 215 ms |
+
+The write pause is from `relocated` blocking new operations to the target's reply (permit wait, hand-off flush, swap,
+reply). What remains with the pre-flush is mostly the swap (the source's new search engine warming its first reader,
+`Backlog.txt` item 3) and the hand-off's round trip. A real Aspen system's absolute numbers are larger; the ratio is the
+point. The runs without the pre-flush ran first, in a cold JVM, which flatters the change somewhat: their fastest run
+(248 ms flush) still far exceeds the slowest with it (16 ms).
+
+Choices made in building, beyond the design above: the tests check "nothing left to commit" as the last commit's local
+checkpoint equal to the processed one (the translog's uncommitted-operations count is measured from the safe commit,
+which the global checkpoint holds back); the measurement is gated by an environment variable rather than a system
+property.
+
+Under the whole test run's load, three relocation tests that keep an indexer writing through the move timed out
+(30 s): the pre-flush, now concurrent with the indexer, took 22 to 24 s to flush and 11 to 14 s to refresh. Isolated on
+the engine, a flush of 30 unrefreshed documents takes about 150 ms alone or with scheduled refreshes, and 0.7 to 1.3 s
+with an indexer writing every 10 ms. lucene-aspen's retry loops counted no transaction conflicts in either case, nor
+more than a handful across the whole test run: the in-memory Aspen system runs on its suite's single thread, and the
+pre-flush's operations queue behind the indexer's translog syncs. The tests' bound for a move made while indexing is
+now 90 s (`MoveWhileIndexingTimeout`); a real Aspen system runs these operations in parallel.
