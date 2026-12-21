@@ -1,17 +1,18 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.cmdline.ClientSession
-import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.common.settings.{ClusterSettings, Setting, Settings}
 import org.elasticsearch.env.{Environment, NodeEnvironment}
 import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, Metadata}
 import org.elasticsearch.index.{IndexModule, IndexSettingProvider, IndexSettings}
 import org.elasticsearch.index.engine.EngineFactory
 import org.elasticsearch.index.translog.TranslogProvider
 import org.elasticsearch.logging.LogManager
-import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, PrewarmOptions}
+import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, MirrorOptions, PrewarmOptions}
 import org.elasticsearch.cluster.node.DiscoveryNode
 import org.apache.lucene.store.{Directory, FilterDirectory}
-import org.elasticsearch.index.shard.{IndexEventListener, IndexShard, ShardId}
+import org.elasticsearch.index.shard.{IndexEventListener, IndexShard, ShardId, ShardPath}
+import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import org.elasticsearch.cluster.NamedDiff
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
@@ -52,6 +53,11 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * failed attempt's cache
     */
   @volatile private var nodeCache: Option[AspenPlugin.NodeCache] = None
+
+  /** On a hot node with `aspen.client.config`, each shard's mirror (`AspenMirrors.mirrorOptions`), set once by
+    * `startAspen` before the connection starts; `None` on a warm node
+    */
+  @volatile private var nodeMirror: Option[ShardPath => MirrorOptions] = None
 
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenPlugin.daemonThreads("aspen-node"))
@@ -99,7 +105,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
         (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
-    startAspen(services.environment(), services.nodeEnvironment())
+    startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())
     services.clusterService().addListener(cleaner)
@@ -118,11 +124,15 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
 
   /** Validates the node settings (bad values, and a client config file outside the config directory, fail startup),
     * and, when `aspen.client.config` is set, builds the node's block cache (`AspenNodeCache`: a memory size over the
-    * JVM's direct memory limit, or a disk tier that cannot be opened, fails startup) and starts connecting to Aspen in
-    * the background: an unreachable Aspen system fails only Aspen shards, until it is reachable. On a node without
-    * `aspen.client.config` the cache, warming and tier settings have no effect, and a warning names those set
+    * JVM's direct memory limit, or a disk tier that cannot be opened, fails startup), on a hot node its shards' mirror
+    * policy (whose free-space floor follows the cluster's high disk watermark, through a `DiskThresholdSettings` over
+    * `clusterSettings` that tracks its dynamic updates), empties the mirror trash a crash left under each node data path
+    * in the background, and starts connecting to Aspen in the background: an unreachable Aspen system fails only Aspen
+    * shards, until it is reachable. On a node without `aspen.client.config` the cache, warming and tier settings have
+    * no effect, and a warning names those set
     */
-  private[elasticsearch] def startAspen(environment: Environment, nodeEnvironment: NodeEnvironment): Unit =
+  private[elasticsearch] def startAspen(environment: Environment, nodeEnvironment: NodeEnvironment,
+                                        clusterSettings: ClusterSettings): Unit =
     val settings = environment.settings
     if AspenNodeSettings.ClientConfig.get(settings).nonEmpty then
       AspenNodeSettings.clientConfigPath(settings, environment.configDir)
@@ -131,6 +141,16 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
       nodeCache = Some(AspenPlugin.NodeCache(AspenNodeCache.build(settings, nodeEnvironment.nodeDataPaths()(0),
         DiscoveryNode.canContainData(settings), AspenNodeCache.directMemoryMax()),
         AspenNodeSettings.prewarmOptions(settings)))
+      if AspenNodeSettings.isHot(settings) then
+        val thresholds = new DiskThresholdSettings(settings, clusterSettings)
+        nodeMirror = Some(AspenMirrors.mirrorOptions(AspenNodeSettings.MirrorServeFirst.get(settings), thresholds))
+        val source =
+          if AspenNodeSettings.NodeTier.exists(settings) then AspenNodeSettings.NodeTier.getKey
+          else "the node's roles"
+        AspenPlugin.log.info(s"This node's Aspen tier is hot (from $source): its Aspen shards of open indices keep a " +
+          "local mirror under their shard folders")
+      // Leftover mirrors a crash left in the trash, deleted in the background
+      AspenMirrors.sweepTrash(nodeEnvironment.nodeDataPaths().toSeq)
       given ExecutionContext = aspenContext
       val connection = AspenNodeConnection(
         () => newAspenNode(settings, environment, nodeId).getOrElse(throw new IllegalStateException(
@@ -151,6 +171,9 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     val node = nodeCache.getOrElse(throw new IllegalStateException(
       "the node's block cache is built by startAspen, on a node with aspen.client.config"))
     AspenNode.directoryOptions(nodeId, node.cache.getOrElse(BlockCache.shared), node.prewarm)
+
+  /** On a hot node, each shard's mirror (`AspenNode.mirror`); `None` on a warm node, and before `startAspen` */
+  protected final def nodeMirrorOptions: Option[ShardPath => MirrorOptions] = nodeMirror
 
   /** The least time between a failed connection attempt and the next; tests shorten it */
   protected def aspenRetryFloor: FiniteDuration = 5.seconds
@@ -182,7 +205,8 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
         // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
         // nothing reaches a pool other than the bootstrap pool
         network.startIoThread(client)
-        Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release)(using aspenContext))
+        Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release, nodeMirrorOptions)(
+          using aspenContext))
       catch
         case e: Throwable =>
           release()
@@ -206,12 +230,12 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     AspenDirectoryFactory.openOrCreate(node, name, options, mayCreate)
 
   /** The `aspen` store type: an `AspenDirectory` per shard over the node's client, opened off the cluster applier
-    * thread, waiting up to `aspenConnectWait` for the node's connection
+    * thread, waiting up to `aspenConnectWait` for the node's connection; mirrored on a hot node
     */
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
       AspenDirectoryFactory(aspenNode(_), () => aspenConnection.isDefined, aspenConnectWait,
-        aspenOpenDirectory))
+        aspenOpenDirectory, hot = () => nodeMirror.isDefined))
 
   /** Refuses, before anything changes, a restore that would give an Aspen index another store type
     * (`AspenStoreSettings.checkRestore`)

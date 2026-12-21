@@ -1,21 +1,23 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, NoSuchIndex}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, MirrorOptions, NoSuchIndex}
 import org.apache.lucene.store.{Directory, FilterDirectory, IOContext}
 import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.{RecoveryPriority, RecoverySource, ShardRouting, UnassignedInfo}
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.IOUtils
+import org.elasticsearch.env.ShardLock
 import org.elasticsearch.index.{IndexSettings, IndexVersion}
 import org.elasticsearch.index.shard.{ShardId, ShardPath}
-import org.elasticsearch.index.store.ByteSizeDirectory
+import org.elasticsearch.index.store.{ByteSizeDirectory, Store}
 
 import java.io.IOException
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.concurrent.{Await, ExecutionContext, Future, Promise, blocking}
 
@@ -24,9 +26,20 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
     new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096),
       AspenNode.directoryOptions("node-a"))(using executionContext)
 
-  /** Index settings of a one-shard Aspen index whose shard 0 has primary term `term` */
-  private def indexSettings(term: Long = 1, uuid: String = UUID.randomUUID().toString): IndexSettings =
+  /** A hot node: each shard's mirror options from `mirror` */
+  private def hotNode(mirror: ShardPath => MirrorOptions): AspenNode =
+    new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096), AspenNode.directoryOptions("node-a"),
+      mirror = Some(mirror))(using executionContext)
+
+  /** A hot node's mirror under the shard's folder, with the free-space floor `floor` */
+  private def hotNode(floor: Long = 0L): AspenNode =
+    hotNode(sp => MirrorOptions(os.Path(AspenMirrors.folder(sp)), waitOnOpen = false, minFreeBytes = () => floor))
+
+  /** Index settings of a one-shard Aspen index whose shard 0 has primary term `term` (closed if `closed`) */
+  private def indexSettings(term: Long = 1, uuid: String = UUID.randomUUID().toString, closed: Boolean = false)
+      : IndexSettings =
     val md = IndexMetadata.builder("aspen-index")
+      .state(if closed then IndexMetadata.State.CLOSE else IndexMetadata.State.OPEN)
       .settings(Settings.builder()
         .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
         .put(IndexMetadata.SETTING_INDEX_UUID, uuid)
@@ -52,6 +65,55 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       factory.newDirectory(settings, new ShardPath(false, path, path, shardId), routing)
     finally IOUtils.rm(root)
 
+  /** A primary's routing of shard 0 of `settings`' index, initializing on node-a */
+  private def primaryRouting(settings: IndexSettings): ShardRouting =
+    ShardRouting.newUnassigned(new ShardId(settings.getIndex, 0), true,
+      RecoverySource.EmptyStoreRecoverySource.INSTANCE, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "test"),
+      ShardRouting.Role.DEFAULT, RecoveryPriority.UNASSIGNED_EXPECTED)
+      .initialize("node-a", null, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE)
+
+  /** Opens shard 0 of `settings`' index through `factory` at `path` (which the caller keeps), as a primary */
+  private def openAt(factory: AspenDirectoryFactory, settings: IndexSettings, path: ShardPath): Directory =
+    factory.newDirectory(settings, path, primaryRouting(settings))
+
+  /** Runs `body` with the shard path of shard 0 of index `uuid` under a temp dir laid out as a node's data path, then
+    * deletes the dir
+    */
+  private def withShardPath[T](uuid: String)(body: ShardPath => T): T =
+    val root = Files.createTempDirectory("aspen-shard-path")
+    try body(AspenMirrorsSuite.shardPath(root, uuid, 0))
+    finally AspenMirrorsSuite.cleanUp(root)
+
+  /** Leaves a mirror folder with a file under shard `path`, as a node that was hot leaves it */
+  private def leaveMirror(path: ShardPath): Path =
+    val folder = AspenMirrors.folder(path)
+    Files.write(Files.createDirectories(folder.resolve("old-index-id")).resolve("file-1"), Array.fill[Byte](64)(1))
+    folder
+
+  /** The entries of the trash folder under `path`'s root data path */
+  private def trashEntries(path: ShardPath): Seq[String] =
+    val trash = AspenMirrors.trash(path.getRootDataPath)
+    if !Files.exists(trash) then Seq.empty
+    else
+      val s = Files.list(trash)
+      try s.iterator.asScala.map(_.getFileName.toString).toSeq
+      finally s.close()
+
+  /** Commits one document to shard 0 of `settings`' index at `path` through a remote directory */
+  private def commitDoc(n: AspenNode, settings: IndexSettings, path: ShardPath): Unit =
+    import org.apache.lucene.document.{Document, Field, StringField}
+    import org.apache.lucene.index.{IndexWriter, IndexWriterConfig}
+    val dir = openAt(factory(n), settings, path)
+    try
+      val w = new IndexWriter(dir, new IndexWriterConfig())
+      try
+        val d = new Document()
+        d.add(new StringField("id", "1", Field.Store.YES))
+        w.addDocument(d)
+        w.commit()
+      finally w.close()
+    finally dir.close()
+
   /** The `AspenDirectory` under `d`, waiting for a pending open */
   private def aspenOf(d: Directory): AspenDirectory =
     FilterDirectory.unwrap(d) match
@@ -61,11 +123,11 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
   test("a shard's Aspen index is named elasticsearch/<index UUID>/<shard>"):
     assert(AspenDirectoryFactory.indexName("u1", 3) == "elasticsearch/u1/3")
 
-  /** A factory over `n`, with the test's open */
+  /** A factory over `n`, with the test's open; hot when `n` has a mirror */
   private def factory(n: AspenNode,
                       openDirectory: AspenDirectoryFactory.Opener =
                         AspenDirectoryFactory.openOrCreate): AspenDirectoryFactory =
-    AspenDirectoryFactory(_ => Some(n), () => true, 5.seconds, openDirectory)
+    AspenDirectoryFactory(_ => Some(n), () => true, 5.seconds, openDirectory, hot = () => n.mirror.isDefined)
 
   /** Runs `body` and returns how long it took */
   private def timed[T](body: => T): (T, FiniteDuration) =
@@ -382,3 +444,158 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       val dirs = scala.concurrent.Await.result(both, 30.seconds)
       try dirs.map(d => aspenOf(d).index.name) shouldBe Seq(name, name)
       finally dirs.foreach(_.close())
+
+  atest("on a hot node an open index's shard opens with a mirror under its shard folder, without waiting"):
+    val settings = indexSettings()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        commitDoc(aspenNode, settings, path)
+        // The node asks to wait on open, and the floor holds every download back: the open never waits for it
+        val held = hotNode(sp => MirrorOptions(os.Path(AspenMirrors.folder(sp)), waitOnOpen = true,
+          minFreeBytes = () => Long.MaxValue))
+        val seen = AtomicReference[DirectoryOptions]()
+        val f = factory(held, (n, name, o, mayCreate) =>
+          seen.set(o)
+          AspenDirectoryFactory.openOrCreate(n, name, o, mayCreate))
+        val (dir, took) = timed(openAt(f, settings, path))
+        try
+          took should be < 1.second
+          dir.listAll().exists(_.startsWith("segments_")) shouldBe true
+          val mirror = seen.get.mirror.getOrElse(fail("the hot node's directory has no mirror"))
+          mirror.path shouldBe os.Path(path.getDataPath.resolve("aspen-mirror"))
+          mirror.waitOnOpen shouldBe false
+          assert(Files.isDirectory(AspenMirrors.folder(path)))
+          aspenOf(dir).localBytes shouldBe 0L
+          AspenMirrors.inUse(AspenMirrors.folder(path)) shouldBe true
+        finally dir.close()
+
+  atest("a closed index's shard on a hot node opens remote, and its leftover mirror moves to the trash"):
+    val settings = indexSettings()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        val folder = leaveMirror(path)
+        val seen = AtomicReference[DirectoryOptions]()
+        val f = factory(hotNode(), (n, name, o, mayCreate) =>
+          seen.set(o)
+          AspenDirectoryFactory.openOrCreate(n, name, o, mayCreate))
+        val dir = openAt(f, indexSettings(uuid = settings.getUUID, closed = true), path)
+        try
+          dir.listAll()
+          seen.get.mirror shouldBe None
+          assert(!Files.exists(folder))
+          AspenMirrors.inUse(folder) shouldBe false
+        finally dir.close()
+
+  atest("a closed index's shard on a hot node, reopened, mirrors again"):
+    val settings = indexSettings()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        commitDoc(aspenNode, settings, path)
+        val f = factory(hotNode())
+        val folder = AspenMirrors.folder(path)
+        val first = openAt(f, settings, path)
+        try assert(aspenOf(first).waitUntilLocal(30.seconds))
+        finally first.close()
+        assert(Files.isDirectory(folder))
+        val closed = openAt(f, indexSettings(uuid = settings.getUUID, closed = true), path)
+        try closed.listAll().exists(_.startsWith("segments_")) shouldBe true
+        finally closed.close()
+        assert(!Files.exists(folder))
+        val reopened = openAt(f, indexSettings(term = 2, uuid = settings.getUUID), path)
+        try
+          aspenOf(reopened).options.mirror.map(_.path) shouldBe Some(os.Path(folder))
+          assert(aspenOf(reopened).waitUntilLocal(30.seconds))
+          aspenOf(reopened).localBytes should be > 0L
+        finally reopened.close()
+        // A second mirrored open of the same folder, once the first closed
+        val again = openAt(f, indexSettings(term = 3, uuid = settings.getUUID), path)
+        try assert(aspenOf(again).waitUntilLocal(30.seconds))
+        finally again.close()
+
+  atest("a warm node's shard opens remote and moves a leftover mirror out, never one open in this JVM"):
+    val settings = indexSettings()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        val folder = AspenMirrors.folder(path)
+        val hot = openAt(factory(hotNode()), settings, path)
+        try
+          hot.listAll()
+          val warm = openAt(factory(aspenNode), settings, path)
+          // Opened remote while the hot directory still holds the folder: the open's own failure (its lock) is not
+          // the point here, only that the folder stays
+          Try(warm.listAll())
+          warm.close()
+          assert(Files.isDirectory(folder))
+        finally hot.close()
+        val warm = openAt(factory(aspenNode), indexSettings(term = 2, uuid = settings.getUUID), path)
+        try
+          warm.listAll()
+          aspenOf(warm).options.mirror shouldBe None
+          assert(!Files.exists(folder))
+        finally warm.close()
+
+  atest("the leftover move happens off the applier thread"):
+    val settings = indexSettings()
+    val connected = new CountDownLatch(1)
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        val folder = leaveMirror(path)
+        val n = aspenNode
+        val f = AspenDirectoryFactory(_ =>
+          connected.await()
+          Some(n), () => true, 5.seconds)
+        val dir = openAt(f, settings, path)
+        try
+          // newDirectory returned while the open's thread is held: the folder has not moved yet
+          assert(Files.exists(folder))
+          trashEntries(path) shouldBe empty
+          connected.countDown()
+          dir.listAll()
+          assert(!Files.exists(folder))
+        finally dir.close()
+
+  /** A store over `dir`, as Elasticsearch builds a shard's */
+  private def store(settings: IndexSettings, dir: Directory): Store =
+    val shardId = new ShardId(settings.getIndex, 0)
+    new Store(shardId, settings, dir, new ShardLock(shardId):
+      override protected def closeInternal(): Unit = ())
+
+  atest("estimateSizeInBytes reports the mirror's local bytes through the store's wrappers"):
+    val settings = indexSettings()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        commitDoc(aspenNode, settings, path)
+        // Wrapped, as the test plugin's directories are
+        val f = factory(hotNode(), (n, name, o, mayCreate) =>
+          AspenDirectoryFactory.openOrCreate(n, name, o, mayCreate)
+            .map(d => new FilterDirectory(d) {}: Directory)(using executionContext))
+        val dir = openAt(f, settings, path)
+        val s = store(settings, dir)
+        try
+          val aspen = aspenOf(dir)
+          assert(aspen.waitUntilLocal(30.seconds))
+          aspen.localBytes should be > 0L
+          dir.asInstanceOf[ByteSizeDirectory].estimateSizeInBytes() shouldBe aspen.localBytes
+          s.stats(0L, identity).sizeInBytes shouldBe aspen.localBytes
+        finally s.close()
+        // A remote shard's directory: nothing local
+        val remote = openAt(factory(aspenNode), indexSettings(term = 2, uuid = settings.getUUID), path)
+        try
+          remote.listAll()
+          remote.asInstanceOf[ByteSizeDirectory].estimateSizeInBytes() shouldBe 0L
+        finally remote.close()
+
+  atest("estimateSizeInBytes is 0 at once while the open is pending"):
+    val settings = indexSettings()
+    val late = Promise[Directory]()
+    blockingly:
+      withShardPath(settings.getUUID): path =>
+        val dir = openAt(factory(hotNode(), (_, _, _, _) => late.future), settings, path)
+        val s = store(settings, dir)
+        try
+          val (stats, took) = timed(s.stats(0L, identity))
+          stats.sizeInBytes shouldBe 0L
+          took should be < 100.millis
+        finally
+          s.close()
+          late.tryFailure(new IOException("test over"))

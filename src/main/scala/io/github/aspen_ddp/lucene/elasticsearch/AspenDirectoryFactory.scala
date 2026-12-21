@@ -2,6 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexNameInUse, NoSuchIndex}
 import org.apache.lucene.store.{Directory, FilterDirectory}
+import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.index.IndexSettings
 import org.elasticsearch.index.shard.ShardPath
@@ -35,6 +36,13 @@ import scala.util.Try
   * no lock token, as a replica never writes nor takes `write.lock` (its `AspenShardDirectory` answers `write.lock`
   * without reaching Aspen).
   *
+  * On a hot node, an open index's shard mirrors its index under its shard folder (`AspenMirrors.mirrorOptions` through
+  * `AspenNode.mirror`, never waiting on open for a download); a shard on a warm node, or of a closed index (which serves
+  * no searches), opens remote and moves a leftover mirror out of its folder (`AspenMirrors.deleteLeftover`). Both
+  * happen in the open, off the cluster applier thread; a mirrored open is registered (`AspenMirrors.opening`) before
+  * `newDirectory` returns, so a leftover move never takes a folder about to be opened. See "Mirrored shards" in
+  * docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md
+  *
   * @param node          the node's Aspen client and options (`AspenPlugin.aspenNode`), waiting at most the given time
   *                      for the connection: `None` on a node without `aspen.client.config`, and an `IOException` while
   *                      the node cannot reach Aspen, which fails the shard
@@ -50,7 +58,8 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
                                   configured: () => Boolean,
                                   connectWait: FiniteDuration,
                                   openDirectory: AspenDirectoryFactory.Opener = AspenDirectoryFactory.openOrCreate,
-                                  openTimeout: DirectoryOptions => FiniteDuration = AspenDirectoryFactory.openTimeout)
+                                  openTimeout: DirectoryOptions => FiniteDuration = AspenDirectoryFactory.openTimeout,
+                                  hot: () => Boolean = () => false)
     extends IndexStorePlugin.DirectoryFactory:
 
   /** The wait for the node's connection in progress, shared by every shard opened meanwhile: a node given many shards
@@ -80,23 +89,42 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shard)
     // A replica reads its primary's index in place: it never creates it, nor fences anyone
     val term = if shardRouting.primary then Some(indexSettings.getIndexMetadata.primaryTerm(shard)) else None
-    AspenShardDirectory(AspenPendingDirectory(name, wanted =>
-      given ExecutionContext = AspenDirectoryFactory.openers
-      val mayCreate = if shardRouting.primary then wanted else () => false
-      connection()
-        .map(_.getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage)))
-        .flatMap(n => AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options, mayCreate),
-          openTimeout(n.options)))
-        .map: directory =>
-          try
-            val aspen = aspenOf(directory)
-            term.foreach(aspen.setLockToken)
-            directory
-          catch
-            case e: Throwable =>
-              // Not returned, so nothing else would close it: its lease would be renewed for as long as the node runs
-              Try(directory.close())
-              throw e), replica = !shardRouting.primary)
+    // A closed index's shards serve no searches: remote, as on a warm node
+    val mirrored = hot() && indexSettings.getIndexMetadata.getState != IndexMetadata.State.CLOSE
+    // Registered before the open starts, so a leftover move never takes the folder from under it
+    val opened = Promise[Directory]()
+    if mirrored then
+      AspenMirrors.opening(AspenMirrors.folder(shardPath), opened.future)(using ExecutionContext.parasitic)
+    val pending =
+      try AspenPendingDirectory(name, wanted =>
+        given ExecutionContext = AspenDirectoryFactory.openers
+        val mayCreate = if shardRouting.primary then wanted else () => false
+        connection()
+          .map(_.getOrElse(throw new IllegalStateException(AspenDirectoryFactory.NoNodeMessage)))
+          .flatMap: n =>
+            val mirror = n.mirror.filter(_ => mirrored).map(_(shardPath).copy(waitOnOpen = false))
+            if mirror.isEmpty then
+              AspenMirrors.deleteLeftover(shardPath)
+            else
+              AspenMirrors.sweepTrash(Seq(shardPath.getRootDataPath))
+            AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options.copy(mirror = mirror), mayCreate),
+              openTimeout(n.options))
+          .map: directory =>
+            try
+              val aspen = aspenOf(directory)
+              term.foreach(aspen.setLockToken)
+              directory
+            catch
+              case e: Throwable =>
+                // Not returned, so nothing else would close it: its lease would be renewed as long as the node runs
+                Try(directory.close())
+                throw e)
+      catch
+        case e: Throwable =>
+          opened.tryFailure(e)
+          throw e
+    opened.completeWith(pending.opening)
+    AspenShardDirectory(pending, replica = !shardRouting.primary)
 
   private def aspenOf(directory: Directory): AspenDirectory =
     FilterDirectory.unwrap(directory) match

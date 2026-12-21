@@ -38,6 +38,9 @@ final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future
   def abandon(): Unit =
     abandoned.tryFailure(new IOException(s"The shard was closed before the Aspen directory of $name opened"))
 
+  /** The open: the shard's directory, or its failure. Never waits */
+  def opening: Future[Directory] = opened
+
   /** Whether the open has completed successfully */
   def isOpen: Boolean = opened.value.exists(_.isSuccess)
 

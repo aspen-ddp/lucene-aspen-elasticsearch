@@ -344,7 +344,7 @@ explains each in full.
   change the primary's live index. Before the local lock, Aspen refused such a writer at `write.lock`; now the directory
   refuses it at its first write (tested in `AspenDirectoryFactorySuite`).
 - **Caches and warming (implemented, stage 4: see "Caches and warming"); hot and warm tiers with disk accounting
-  (planned, stage 5).**
+  (stage 5, in progress: see "Hot and warm tiers").**
 
 ## The translog (implemented, stage 1)
 
@@ -459,12 +459,14 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   made on an applier thread across creation, indexing, a restart and deletion, that a node given 20 Aspen shards whose
   opens hang keeps applying cluster states, and that an index deleted while its shard's open hangs leaves no Aspen
   index once the open goes on. lucene-aspen-opensearch still opens on its applier thread, within 2 s and 10 s bounds.
-- **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting 0
-  bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's full size
-  as its data-set size. Store stats show both (`size_in_bytes` 0, `total_data_set_size_in_bytes` the index's size);
-  `ClusterInfo`'s shard sizes, and so the disk threshold decider's expected shard sizes, are the 0, so an Aspen shard
-  never counts against a node's disk; `ClusterInfo`'s data-set sizes are the index's size. No `index/` or `translog/` folder is made under a shard path (tested,
-  and checked against a real Aspen system).
+- **No local shard folders.** The directory is wrapped in `AspenShardDirectory`, a `ByteSizeDirectory` reporting the
+  shard's bytes on the node's disk (`estimateSizeInBytes`, which disk accounting charges to the node) and the index's
+  full size as its data-set size. On a warm node the bytes on disk are 0: store stats show `size_in_bytes` 0 and
+  `total_data_set_size_in_bytes` the index's size, and `ClusterInfo`'s shard sizes, and so the disk threshold
+  decider's expected shard sizes, are the 0, so a warm Aspen shard never counts against a node's disk. On a hot node
+  they are the mirror's local bytes (see "Hot and warm tiers"). `ClusterInfo`'s data-set sizes are the index's size.
+  No `index/` or `translog/` folder is made under a shard path (tested, and checked against a real Aspen system); a
+  hot shard's only local folder is its mirror's, `aspen-mirror`.
 - **Allocation.** `AspenShardsAllocator` (`aspen`) declines every shard (`NOT_TAKEN`, no shard-listing fetches), so
   the balancer places it on any eligible node at once, under every decider. Every placement of a primary from
   unassigned raises its term, so the new holder takes `write.lock` at once by lucene-aspen's token rule, without
@@ -621,8 +623,9 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
 ## Hot and warm tiers (stage 5, in progress)
 
 Ported from lucene-aspen-opensearch; the decisions are in `docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`.
-A hot node keeps a local mirror of the shards it hosts, a warm node reads from Aspen through the block cache. **Only
-the settings are implemented so far; the mirror, serve-first and recovery behaviour below them are planned.**
+A hot node keeps a local mirror of the shards it hosts, a warm node reads from Aspen through the block cache. **The
+settings, the mirror's folder, leftovers and local size are implemented; serve-first off (the wait of new hot copies)
+is planned.**
 
 - `aspen.node.tier` (`hot` or `warm`; any other value fails node startup). Unset, the tier comes from the node's roles
   (`DiscoveryNode.getRolesFromSettings`): hot when they include `data_hot` and none of `data`, `data_warm`,
@@ -635,7 +638,43 @@ the settings are implemented so far; the mirror, serve-first and recovery behavi
   (`AspenNodeSettings.effectiveWait`).
 
 All three are node-scoped and not dynamic. On a node without an Aspen client, setting any of them (a derived tier is not
-set) logs the same "ignored" warning as the cache settings.
+set) logs the same "ignored" warning as the cache settings. A hot node logs its tier at info at startup, naming where it
+came from (`aspen.node.tier` or the node's roles).
+
+**Mirrored shards (implemented).**
+
+- **The folder.** On a hot node, an open index's shard opens its `AspenDirectory` with lucene-aspen's `MirrorOptions`
+  on `<shard data path>/aspen-mirror` (`AspenMirrors.mirrorOptions`, carried by `AspenNode.mirror`), beside the shard's
+  `_state`: `waitOnOpen = false` whatever the node's options (the open never waits for a download),
+  `showBeforeLocal` from `aspen.mirror.serve_first`, and a free-space floor read at each check, the high disk
+  watermark's free bytes on the mirror's file system (`DiskThresholdSettings.getFreeBytesThresholdHighStage`, its
+  `max_headroom` included, tracking the cluster setting's updates; no floor with
+  `cluster.routing.allocation.disk.threshold_enabled: false`). Remote reads still go through the node's block cache.
+  Being under the shard folder, the mirror is Elasticsearch's to clean up: `IndicesStore` deletes a no-longer-assigned
+  copy's shard folder once the shard is active elsewhere (`NodeEnvironment.deleteShardDirectoryUnderLock`, its
+  custom-data-path location too), and index deletion removes the index's folders on every node. A shard that comes back
+  to a node whose folder is still there reuses its complete files. The tier is read once (node startup), the index's
+  state when the shard is created (closing or opening an index recreates its shards).
+- **Off the applier thread.** `newDirectory` decides only whether the shard mirrors (the node's tier, the index's
+  state), registers a mirrored open with `AspenMirrors.opening` before the open starts, and returns its
+  `AspenPendingDirectory` at once; the mirror's options, and the leftover move below, are applied inside the open, on
+  the factory's own threads.
+- **Warm nodes, closed indices and leftovers.** Shards on a warm node, and a closed index's shards on any node (they
+  serve no searches), open remote. Such a shard moves a leftover `aspen-mirror` (a node switched from hot to warm, an
+  index closed) out of its shard folder with one atomic rename into `<root data path>/aspen-mirror-trash/<index
+  UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path, or the custom `index.data_path` root, so
+  the rename never crosses file systems), never while a mirror in that folder is open, or opening, in this JVM
+  (`AspenMirrors.inUse`: a closed shard's late close, a reopened index's new copy). One daemon thread
+  (`aspen-mirror-delete`) empties the trash: at node start for every node data path, and at each shard's open for its
+  root data path. A failed move or delete is logged at debug and retried at the next open, or left for Elasticsearch's
+  removal of the shard folder.
+- **Local size.** `AspenShardDirectory.estimateSizeInBytes` is the opened `AspenDirectory`'s `localBytes` (a running
+  total, downloads in flight included), found through any wrappers; 0 for a remote shard, while the open is pending or
+  after it failed (stats never wait on Aspen), and for any other directory; it never throws. Elasticsearch reads it for
+  store stats and `ClusterInfo`'s shard sizes, so `DiskThresholdDecider` sees a hot node's real use, with no fork change.
+  The data-set size stays the index's size. Known gap, as on OpenSearch: a shard moving from a warm node to a hot one is
+  charged its source copy's local size, 0, so the decider admits it without counting its download; the floor keeps the
+  node safe, and the decider sees the real size once it is local.
 
 ## Constraints
 

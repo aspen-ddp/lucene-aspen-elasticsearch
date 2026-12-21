@@ -20,7 +20,8 @@ import scala.jdk.CollectionConverters.*
   * `aspen.client.config`. That setting must still be non-empty (any value) for the plugin to connect at all, and the
   * `aspen.index.*` allocator settings must parse: `TestCluster` sets them. The index configuration and options come
   * from the registry, with leases naming the node's id, and the node's block cache and warming limits (its
-  * `aspen.cache.*` and `aspen.prewarm.*` settings). Releasing a node never shuts down the shared client.
+  * `aspen.cache.*` and `aspen.prewarm.*` settings), and on a hot node its shards' mirror. Releasing a node never shuts
+  * down the shared client.
   *
   * Each shard's `AspenDirectory` is wrapped in a `TestAspenSystems.CrashableDirectory`, registered under the system
   * and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`)
@@ -37,8 +38,8 @@ class TestAspenPlugin extends AspenPlugin:
     val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
     val node = nodeDirectoryOptions(nodeId)
     Some(new AspenNode(system.client, system.config,
-      system.options.copy(holder = nodeId, blockCache = node.blockCache, prewarm = node.prewarm))(
-      using system.executionContext))
+      system.options.copy(holder = nodeId, blockCache = node.blockCache, prewarm = node.prewarm),
+      mirror = nodeMirrorOptions)(using system.executionContext))
 
   override protected def aspenOpenDirectory(node: AspenNode, name: String, options: DirectoryOptions,
                                             mayCreate: () => Boolean): Future[Directory] =

@@ -1,15 +1,16 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenDirectory
-import org.apache.lucene.store.{Directory, IOContext, IndexOutput, Lock, NoLockFactory}
+import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexOutput, Lock, NoLockFactory}
 import org.elasticsearch.index.store.{ByteSizeDirectory, ImmutableDirectoryException, Store}
 
 import java.io.IOException
 import java.nio.file.NoSuchFileException
+import scala.util.Try
 
-/** An Aspen shard's directory as Elasticsearch's store sees it: it reports no bytes on the node's disk
-  * (`estimateSizeInBytes`, which disk accounting and watermarks charge to the node), since the data is in Aspen, and
-  * the index's full size as its data-set size. Store stats report both. Stage 5 adds a hot node's mirror bytes as local
+/** An Aspen shard's directory as Elasticsearch's store sees it: its bytes on the node's disk (`estimateSizeInBytes`,
+  * which store stats, disk accounting and watermarks charge to the node) are its mirror's on a hot node, none on a warm
+  * one, since the data is in Aspen; its data-set size is the index's full size. Store stats report both
   *
   * A search replica's directory answers `write.lock` with a lock of its own that guards nothing (Lucene's
   * `NoLockFactory`), never reaching Aspen: a replica never fences its primary. Elasticsearch asks for it where it opens
@@ -31,7 +32,19 @@ import java.nio.file.NoSuchFileException
   * @param replica whether the shard is a search replica
   */
 final class AspenShardDirectory(aspen: Directory, replica: Boolean = false) extends ByteSizeDirectory(aspen):
-  override def estimateSizeInBytes(): Long = 0L
+  /** The bytes of a hot shard's mirror on the node's disk (`AspenDirectory.localBytes`, a running total that counts
+    * downloads in flight), under the test plugin's wrappers: 0 for a remote shard, while the open is pending (stats run
+    * on management threads, which must not wait on Aspen) or after it failed, and for any other directory. Cheap, and
+    * never throws
+    */
+  override def estimateSizeInBytes(): Long =
+    def localBytes(d: Directory): Long =
+      Try(FilterDirectory.unwrap(d) match
+        case dir: AspenDirectory => dir.localBytes
+        case _ => 0L).getOrElse(0L)
+    in match
+      case p: AspenPendingDirectory => if p.isOpen then localBytes(p.directory) else 0L
+      case other => localBytes(other)
 
   override def obtainLock(name: String): Lock =
     if replica && name == AspenDirectory.WriteLock then

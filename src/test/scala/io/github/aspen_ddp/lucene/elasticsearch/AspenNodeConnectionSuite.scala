@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{BlockCache, IndexConfig, PrewarmOptions}
-import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.common.settings.{ClusterSettings, Settings}
 import org.elasticsearch.core.IOUtils
 import org.elasticsearch.env.{Environment, NodeEnvironment, TestEnvironment}
 
@@ -28,7 +28,7 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
       if failing.get then
         throw new java.net.ConnectException("injected: Aspen is unreachable")
       Some(new AspenNode(client, IndexConfig(poolAllocatorId, poolAllocatorId, 4096),
-        nodeDirectoryOptions(nodeId))(using executionContext))
+        nodeDirectoryOptions(nodeId), mirror = nodeMirrorOptions)(using executionContext))
 
   private def allocator: String = s"pool:${radicle.poolId.uuid}"
 
@@ -45,7 +45,7 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
     val env = TestEnvironment.newEnvironment(s)
     val nodeEnv = new NodeEnvironment(s, env)
     try
-      plugin.startAspen(env, nodeEnv)
+      plugin.startAspen(env, nodeEnv, new ClusterSettings(s, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS))
       body(plugin, nodeEnv)
     finally
       Try(plugin.close())
@@ -202,6 +202,45 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
         .put("aspen.node.tier", "hot").put("aspen.mirror.serve_first", "false"))
       set.size shouldBe 1
       set.head should include("aspen.mirror.serve_first")
+
+  atest("a hot node's shards mirror under their shard folders, and its tier is logged with its source"):
+    blockingly:
+      def started(builder: Settings.Builder): (Option[AspenNode], Seq[String], Path) =
+        LogCapture(classOf[AspenPlugin]): logged =>
+          withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()), builder): (plugin, nodeEnv) =>
+            (plugin.aspenNode(), logged().filter(_.contains("tier is hot")), nodeEnv.nodeDataPaths()(0))
+      val (fromSetting, settingLog, root) = started(configured.put("aspen.node.tier", "hot"))
+      val path = AspenMirrorsSuite.shardPath(root, "uuid", 0)
+      fromSetting.flatMap(_.mirror).map(_(path).path) shouldBe Some(os.Path(path.getDataPath.resolve("aspen-mirror")))
+      settingLog.size shouldBe 1
+      settingLog.head should include("aspen.node.tier")
+      val (fromRoles, rolesLog, _) = started(configured.putList("node.roles", "master", "data_hot"))
+      fromRoles.flatMap(_.mirror) should not be empty
+      rolesLog.size shouldBe 1
+      rolesLog.head should include("roles")
+      val (warm, warmLog, _) = started(configured)
+      warm.flatMap(_.mirror) shouldBe None
+      warmLog shouldBe empty
+
+  atest("a node's start empties the mirror trash a crash left under its data paths"):
+    blockingly:
+      val home = Files.createTempDirectory("aspen-node-home")
+      val s = configured.put(Environment.PATH_HOME_SETTING.getKey, home.toString).build()
+      val env = TestEnvironment.newEnvironment(s)
+      val nodeEnv = new NodeEnvironment(s, env)
+      val plugin = TestPlugin(AtomicBoolean(false), AtomicInteger())
+      try
+        val trash = AspenMirrors.trash(nodeEnv.nodeDataPaths()(0))
+        Files.write(Files.createDirectories(trash.resolve("crashed")).resolve("file-1"), Array.fill[Byte](16)(1))
+        plugin.startAspen(env, nodeEnv, new ClusterSettings(s, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS))
+        val deadline = 10.seconds.fromNow
+        def left = { val l = Files.list(trash); try l.count() finally l.close() }
+        while left > 0 && deadline.hasTimeLeft() do Thread.sleep(50)
+        left shouldBe 0L
+      finally
+        Try(plugin.close())
+        Try(nodeEnv.close())
+        IOUtils.rm(home)
 
   atest("close closes the node's own cache, freeing its disk tier"):
     blockingly:

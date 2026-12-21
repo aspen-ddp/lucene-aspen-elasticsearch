@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.aspen.client.AspenClient
-import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, IndexConfig, PrewarmOptions}
+import io.github.aspen_ddp.lucene.{BlockCache, DirectoryOptions, IndexConfig, MirrorOptions, PrewarmOptions}
+import org.elasticsearch.index.shard.ShardPath
 
 import scala.concurrent.ExecutionContext
 import scala.util.Try
@@ -10,9 +11,12 @@ import scala.util.Try
   * the options of their directories. Crash-only: nothing depends on `close`, which only releases the client early
   *
   * @param release closes the client and what it runs on, best-effort; run once by `close`
+  * @param mirror  on a hot node, the local mirror of the shard at a shard path (`AspenMirrors.mirrorOptions`); `None`
+  *                on a warm node, whose shards are remote
   */
 final class AspenNode(val client: AspenClient, val config: IndexConfig, val options: DirectoryOptions,
-                      release: () => Unit = () => ())(using val executionContext: ExecutionContext):
+                      release: () => Unit = () => (), val mirror: Option[ShardPath => MirrorOptions] = None)
+                     (using val executionContext: ExecutionContext):
   private val released = java.util.concurrent.atomic.AtomicBoolean(false)
 
   /** Releases the client, best-effort; later calls do nothing */
