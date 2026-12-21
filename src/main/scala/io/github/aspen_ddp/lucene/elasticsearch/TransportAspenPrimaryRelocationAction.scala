@@ -33,8 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean
   * be a primary relocating to the target's node. First, with nothing blocked, `AspenPrimaryEngine.prepareForRelocation`
   * flushes, refreshes and publishes, so the flush under the block below has only what arrives meanwhile left to do; a
   * failure aborts the relocation. The routing is checked again (the relocation may have been cancelled during a long
-  * pre-flush, and `relocated` checks it only once it holds every permit). Then `IndexShard.relocated` blocks every operation, and runs the hand-off with every
-  * permit held:
+  * pre-flush, and `relocated` checks it only once it holds every permit). Then `IndexShard.relocated` blocks every
+  * operation, and runs the hand-off with every permit held:
   *   1. `AspenPrimaryEngine.prepareForHandoff`: flush and refresh, and the refresh's point published to Aspen. A
   *      refusal aborts the relocation before anything was released: the source keeps its writer and stays primary.
   *   1. The swap: the store is marked in `AspenHandoffs`, `IndexShard.resetEngine` replaces the primary engine by an
