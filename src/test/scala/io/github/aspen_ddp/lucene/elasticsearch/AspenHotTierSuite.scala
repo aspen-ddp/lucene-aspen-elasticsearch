@@ -265,6 +265,33 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
       restartAndCheck("crash")(cluster.crashNode(victim))
       succeed
 
+  atest("closing and reopening an index on a hot node keeps its mirror: nothing downloads again"):
+    withTiers(): cluster =>
+      create(cluster, "closing", "hot")
+      val node = cluster.nodeOf("closing", 0)
+      // Pinned, so that the closed and the reopened shard come back to the same node
+      cluster.client().admin().indices().prepareUpdateSettings("closing")
+        .setSettings(Settings.builder().put("index.routing.allocation.include._name", cluster.nodeName(node))).get()
+      waitForSettled(cluster, "closing")
+      directory(cluster, node, "closing").waitUntilLocal(60.seconds) shouldBe true
+      val folder = mirrorFolder(cluster, node, "closing")
+
+      def check(state: String): Unit =
+        waitForSettled(cluster, "closing")
+        withClue(s"$state: "):
+          cluster.nodeOf("closing", 0) shouldBe node
+          val dir = directory(cluster, node, "closing")
+          dir.options.mirror.map(_.path) shouldBe Some(os.Path(folder))
+          dir.waitUntilLocal(60.seconds) shouldBe true
+          dir.localMirror.get.downloadsStarted shouldBe 0L
+          isEmptyOrAbsent(trashFolder(cluster, node)) shouldBe true
+
+      cluster.client(cluster.master).admin().indices().prepareClose("closing").get().isAcknowledged shouldBe true
+      check("closed")
+      cluster.client(cluster.master).admin().indices().prepareOpen("closing").get().isAcknowledged shouldBe true
+      check("reopened")
+      count(cluster, "closing") shouldBe Docs
+
   atest("a node restarted from hot to warm deletes its leftover mirror"):
     // Node 0 is pinned by name, so the index's shard returns to it, but restarts warm (the roles are read again)
     val tiers = new AtomicReference(Map(0 -> "hot", 1 -> "hot", 2 -> "warm"))

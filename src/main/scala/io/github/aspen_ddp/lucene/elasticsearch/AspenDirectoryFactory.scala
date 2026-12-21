@@ -2,7 +2,6 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexNameInUse, NoSuchIndex}
 import org.apache.lucene.store.{Directory, FilterDirectory}
-import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.index.IndexSettings
 import org.elasticsearch.index.shard.ShardPath
@@ -36,9 +35,10 @@ import scala.util.Try
   * no lock token, as a replica never writes nor takes `write.lock` (its `AspenShardDirectory` answers `write.lock`
   * without reaching Aspen).
   *
-  * On a hot node, an open index's shard mirrors its index under its shard folder (`AspenMirrors.mirrorOptions` through
-  * `AspenNode.mirror`, never waiting on open for a download); a shard on a warm node, or of a closed index (which serves
-  * no searches), opens remote and moves a leftover mirror out of its folder (`AspenMirrors.deleteLeftover`). Both
+  * On a hot node, a shard mirrors its index under its shard folder (`AspenMirrors.mirrorOptions` through
+  * `AspenNode.mirror`, never waiting on open for a download), a closed index's shard too, so that closing and reopening
+  * an index never downloads it again; a shard on a warm node, or with a custom `index.data_path`, opens remote and moves
+  * a leftover mirror out of its folder (`AspenMirrors.deleteLeftover`). Both
   * happen in the open, off the cluster applier thread; a mirrored open is registered (`AspenMirrors.opening`) before
   * `newDirectory` returns, so a leftover move never takes a folder about to be opened. See "Mirrored shards" in
   * docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md
@@ -89,10 +89,10 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shard)
     // A replica reads its primary's index in place: it never creates it, nor fences anyone
     val term = if shardRouting.primary then Some(indexSettings.getIndexMetadata.primaryTerm(shard)) else None
-    // A closed index's shards serve no searches: remote, as on a warm node. So is a custom `index.data_path` shard's:
-    // its mirror folder, under `path.shared_data`, is outside the plugin's entitlements
-    val mirrored = hot() && indexSettings.getIndexMetadata.getState != IndexMetadata.State.CLOSE &&
-      !shardPath.isCustomDataPath
+    // Every shard on a hot node mirrors, a closed index's too: its commit does not change, so a complete mirror
+    // downloads nothing and stays counted on the node's disk, and reopening the index reuses it. A custom
+    // `index.data_path` shard is remote: its mirror folder, under `path.shared_data`, is outside the entitlements
+    val mirrored = hot() && !shardPath.isCustomDataPath
     // Registered before the open starts, so a leftover move never takes the folder from under it
     val opened = Promise[Directory]()
     if mirrored then

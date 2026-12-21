@@ -666,12 +666,18 @@ came from (`aspen.node.tier` or the node's roles).
   whether its path is a custom `index.data_path`), registers a mirrored open with `AspenMirrors.opening` before the open
   starts, and returns its `AspenPendingDirectory` at once; the mirror's options, and the leftover move below, are
   applied inside the open, on the factory's own threads.
-- **Warm nodes, closed indices and leftovers.** Shards on a warm node, a closed index's shards on any node (they serve
-  no searches), and shards with a custom `index.data_path` (below) open remote. Such a shard moves a leftover
-  `aspen-mirror` (a node switched from hot to warm, an index closed) out of its shard folder with one atomic rename into
-  `<root data path>/aspen-mirror-trash/<index UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path,
+- **Closed indices keep their mirror (a departure from lucene-aspen-opensearch).** On a hot node a closed index's
+  shards (`NoOpEngine`) open mirrored too. A closed index's commit does not change, so a complete mirror downloads
+  nothing, its bytes stay counted on the node's disk, and reopening the index (which Elasticsearch requires to change
+  a static index setting, such as analysis) shows its mirror at once, with nothing to download again. lucene-aspen-
+  opensearch opened closed shards remote and moved their mirror out, so every close and reopen downloaded each hot copy
+  in full. The cost: a closed index allocated to a hot node where it has no mirror (a relocation while closed)
+  downloads it, as an open index's shard would.
+- **Warm nodes and leftovers.** Shards on a warm node, and shards with a custom `index.data_path` (below), open
+  remote. Such a shard moves a leftover `aspen-mirror` (a node switched from hot to warm) out of its shard folder with
+  one atomic rename into `<root data path>/aspen-mirror-trash/<index UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path,
   or the custom `index.data_path` root, so the rename never crosses file systems), never while a mirror in that folder
-  is open, or opening, in this JVM (`AspenMirrors.inUse`: a closed shard's late close, a reopened index's new copy). The
+  is open, or opening, in this JVM (`AspenMirrors.inUse`: an earlier copy's late close, a new copy's open). The
   check and the rename run under the folder's entry in `AspenMirrors`' registry, which a mirrored open's registration
   also takes, so no mirror starts opening in a folder between the check and the rename. One daemon thread
   (`aspen-mirror-delete`) empties the trash: at node start for every node data path, and at each shard's open for its
@@ -807,9 +813,9 @@ stops writing at its close, and Elasticsearch then removes the folder.
 - `AspenHotTierSuite` (the in-process cluster, two hot nodes, one by role and one by `aspen.node.tier` over warm roles,
   and one warm): a hot shard mirrors under its shard folder and a warm one does not; warm to hot hands off without
   waiting and its reads end local; hot to warm and index deletion remove the mirror folder, a move mid-download
-  included; a restarted hot node reuses its files; a node restarted from hot to warm deletes its leftover mirror; the
-  cluster info records a mirrored shard's local size; serve-first off: a relocation hands off only once the copy is
-  local, a primary relocation's wait happens before the source swaps, a cancelled relocation ends its wait, the copy
+  included; a restarted hot node reuses its files; closing and reopening an index on a hot node keeps its mirror,
+  downloading nothing; a node restarted from hot to warm deletes its leftover mirror; the cluster info records a
+  mirrored shard's local size; serve-first off: a relocation hands off only once the copy is local, a primary relocation's wait happens before the source swaps, a cancelled relocation ends its wait, the copy
   serves at the limit with a warning, the wait follows a dynamic update of `indices.recovery.recovery_activity_timeout`,
   a lost primary's placement is never delayed, a primary placed while the newest commit's download is held keeps every
   acknowledged write, and a hot replica whose downloads the floor holds keeps showing new writes.
@@ -819,8 +825,8 @@ stops writing at its close, and Elasticsearch then removes the folder.
 - `AspenMirrorsSuite` (the folder, the floor from each watermark form and its dynamic update, leftovers moved to the
   trash and never while a mirror is open or opening, the sweep, a custom data path), `AspenServeFirstWaitSuite` (which
   recoveries wait, the warning, the pool's thread free between steps, an abandoned open ending the wait, a rejected
-  step) and `AspenDirectoryFactorySuite` (a hot shard's open returns while its download is held, closed indices, custom
-  data paths and warm nodes open remote, `estimateSizeInBytes` through the store's wrappers and 0 while the open is
+  step) and `AspenDirectoryFactorySuite` (a hot shard's open returns while its download is held, a closed index's shard
+  keeps its mirror and a reopened one reuses it, custom data paths and warm nodes open remote, `estimateSizeInBytes` through the store's wrappers and 0 while the open is
   pending).
 - `scripts/check-plugin-aspen.sh`: the hot node's mirror holds every file of the shard whole, within 30 s, with
   entitlements enforced; the moves by `_tier_preference` and back; the restart as warm deleting the leftover. It is

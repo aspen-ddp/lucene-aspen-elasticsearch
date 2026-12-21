@@ -130,8 +130,7 @@ object AspenMirrors:
     t.setDaemon(true)
     t)
 
-  /** Deletes the leftover mirror of a shard that opens without one (a node switched from hot to warm, a closed
-    * index), best effort: never while a mirror in its folder is open in this JVM, nor once `wanted` answers false. Runs
+  /** Deletes the leftover mirror of a shard that opens without one (a node switched from hot to warm), best effort: never while a mirror in its folder is open in this JVM, nor once `wanted` answers false. Runs
     * in the shard's open, on the directory factory's own threads, so possibly after the shard was closed and its
     * `ShardLock` released: an open no longer wanted (`AspenPendingDirectory`'s flag: the shard closed or abandoned)
     * moves nothing, as a new copy of the shard may be opening a mirror in that folder. Does one rename: the folder
