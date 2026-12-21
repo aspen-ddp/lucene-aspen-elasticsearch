@@ -153,16 +153,18 @@ explains each in full.
   primary would leave them behind for good. Without one (an Aspen index's default, and the usual case for logs and data
   streams), nothing reads its published points but its own searches, and Elasticsearch's search-idle applies unchanged:
   scheduled refreshes are skipped, so nothing is written or published, and its next search, `wait_for` write or explicit
-  refresh refreshes it (a publish waiting to be retried waits with them). The engine asks `AspenSearchCopies` at each
-  scheduled refresh, which reads the node's applied cluster state: assigned unpromotable copies count, initializing ones
-  included, so a replica being added makes the primary's next scheduled refresh run and publish what it held back; a
-  shard missing from the state counts as having one. The applied state may trail the shard's replication group by one
-  application, so the primary may idle one interval more. For a primary relocation's hand-off, `prepareForHandoff`
-  flushes and refreshes, and refuses (`IllegalStateException`) while a publish waits to be retried or nothing is
-  published yet, so the source never swaps its engine with a refresh its replicas and the target cannot see; run before
-  the swap, its refusal aborts the hand-off and the primary keeps its writer. `prepareForEngineReset` repeats the check
-  as a backstop when `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal. Each
-  refresh of searches' readers also warms the segments it adds, after publishing (stage 4: see "Caches and warming").
+  refresh refreshes it; a publish waiting to be retried waits too, until the first scheduled refresh after the next
+  search (a search with nothing new to show refreshes nothing, but ends the idleness) or a `wait_for` write or explicit
+  refresh. The engine asks `AspenSearchCopies` at each scheduled refresh, which reads the node's applied cluster state:
+  assigned unpromotable copies count, initializing ones included, so a replica being added makes the primary's next
+  scheduled refresh run and publish what it held back; a shard missing from the state counts as having one. The applied
+  state may trail the shard's replication group by one application, so the primary may idle one interval more. For a
+  primary relocation's hand-off, `prepareForHandoff` flushes and refreshes, and refuses (`IllegalStateException`) while
+  a publish waits to be retried or nothing is published yet, so the source never swaps its engine with a refresh its
+  replicas and the target cannot see; run before the swap, its refusal aborts the hand-off and the primary keeps its
+  writer. `prepareForEngineReset` repeats the check as a backstop when `IndexShard.resetEngine` swaps the engine, where
+  Elasticsearch fails the shard on any refusal. Each refresh of searches' readers also warms the segments it adds, after
+  publishing (stage 4: see "Caches and warming").
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -990,25 +992,29 @@ a shown point's state failing to read, force merges as no-ops, a corruption fail
 itself (the corruption marker refused without a warning), and that the replica never locks, sets a token or writes.
 `AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new writer took the index over, which
 fails its engine for the fence, and the primary's warming (through a recording warm, and the real one filling a block
-cache): the first warm whole and in the background (a close and the next engine's open not waiting for it), later
-warms against the previous reader, none for a refresh with nothing new, a flush, a hand-off or translog recovery, none with
-warming off, failing and interrupted warms, and every reader released when the engine closes or fails mid-warm.
+cache): the first warm whole and in the background (a close and the next engine's open not waiting for it), later warms
+against the previous reader, none for a refresh with nothing new, a flush, a hand-off or translog recovery, none with
+warming off, failing and interrupted warms, and every reader released when the engine closes or fails mid-warm, and
+whether the primary may go search-idle as its shard gains and loses a search copy. `AspenSearchCopiesSuite` checks which
+copies in a routing table count as search copies: assigned unpromotable ones (initializing, started, relocating), not an
+unassigned one or a promotable replica, and a shard missing from the state (another index uuid, a shard id past the
+count) counting as having one.
 `AspenNodeCacheSuite` covers the node's cache from its settings (none: the shared cache; the direct-memory check; the
 disk tier, on data nodes only, and one in use), and `AspenNodeConnectionSuite` its wiring: one cache across connection
 retries, the warming limits reaching the directories, settings on a node without a client ignored with a warning, and
 the cache closed with the plugin. `AspenReplicaSuite` runs Aspen indices with replicas on three nodes: roles from the
 routing table, recoveries that copy nothing, no `write.lock` or token on a replica's directory, searches on each replica
 after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
-five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
-also on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, a search-idle
-primary without replicas (scheduled refreshes skipped, found at its next search, a `wait_for` write, a replica added or
-removed, a relocation with unshown writes), replica count changes, a plain index's `DEFAULT` replicas recovered by
-copying files, `auto_expand_replicas` still refused, replica moves by reroute, by an exclusion filter and by the
-balancer onto a new node (copying nothing), a replica's node lost, the primary's node lost (a higher term, no document lost, an explicit refresh reaching the reallocated replica), Aspen
-unreachable from a replica's node (through the search engine's refresh hook: the replica keeps serving and catches up)
-and at a replica's open on one node (the test plugin's per-node `failOpensOn`: the allocation is retried), closing and
-reopening, deleting, restoring a snapshot with a replica, and `_forcemerge` to one segment failing no copy, the replicas
-then showing one segment.
+five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors also
+on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, a search-idle primary
+without replicas (scheduled refreshes skipped, found at its next search, a `wait_for` write, a replica added or removed,
+an unassigned replica not counting, a relocation with unshown writes), replica count changes, a plain index's `DEFAULT`
+replicas recovered by copying files, `auto_expand_replicas` still refused, replica moves by reroute, by an exclusion
+filter and by the balancer onto a new node (copying nothing), a replica's node lost, the primary's node lost (a higher
+term, no document lost, an explicit refresh reaching the reallocated replica), Aspen unreachable from a replica's node
+(through the search engine's refresh hook: the replica keeps serving and catches up) and at a replica's open on one node
+(the test plugin's per-node `failOpensOn`: the allocation is retried), closing and reopening, deleting, restoring a
+snapshot with a replica, and `_forcemerge` to one segment failing no copy, the replicas then showing one segment.
 
 The store suites run `TestCluster`s over the in-memory Aspen system (`withAspenCluster`): each node's plugin is
 `TestAspenPlugin`, whose client is the suite's in-memory system (`TestAspenSystems`, by the node setting

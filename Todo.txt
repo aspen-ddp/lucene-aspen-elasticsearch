@@ -15,8 +15,11 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    IndexSettings.INDEX_REFRESH_INTERVAL_SETTING already defaults to STATELESS_DEFAULT_REFRESH_INTERVAL (5 s), but only
    when the existing-shards allocator is "stateless": Elastic chose 5 s for the same reason.
    Fix: in the fork, generalise that condition to any shared-store existing-shards allocator (as fork change 6
-   generalised the in-sync check), or a default an engine or index-store plugin can supply; the plugin-only fallback
-   is the IndexSettingProvider setting it when unset (explicit in the index's settings, so less clean).
+   generalised the in-sync check), or a default an engine or index-store plugin can supply. Not the plugin-only
+   fallback (an IndexSettingProvider setting it when unset): it makes index.refresh_interval explicit in every Aspen
+   index's settings, and IndexShard.scheduledRefresh never skips a refresh for search idleness when the interval is
+   explicit (IndexSettings.isExplicitRefresh), so it would silently end search-idle primaries without search copies.
+   A test should pin that an Aspen index's primary still goes search-idle under the new default.
    Needs from lucene-aspen: nothing. Needs from the fork: the generalised default.
 
 2. Pushed refreshes to search replicas

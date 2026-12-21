@@ -304,9 +304,11 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     * refresh: with one, an idle primary would leave every replica behind for good, however much they are searched, so
     * it never skips a scheduled refresh for idleness. Without one, nothing reads its published points but its own
     * searches, and Elasticsearch's search-idle applies as for any primary: scheduled refreshes are skipped, and the
-    * next search, `wait_for` write or explicit refresh refreshes it (a publish waiting to be retried waits with them).
-    * A search copy added later makes its next scheduled refresh run, publishing what it held back. A primary with
-    * nothing new to show still skips the refresh (`refreshNeeded`)
+    * next search, `wait_for` write or explicit refresh refreshes it. A publish waiting to be retried waits too, until
+    * the first scheduled refresh after the next search (a search with nothing new to show refreshes nothing, but ends
+    * the idleness) or a `wait_for` write or explicit refresh. A search copy added later makes its next scheduled
+    * refresh run, publishing what it held back. A primary with nothing new to show still skips the refresh
+    * (`refreshNeeded`)
     */
   override def allowSearchIdleOptimization(): Boolean = !hasSearchCopy()
 

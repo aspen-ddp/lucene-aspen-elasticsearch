@@ -362,8 +362,21 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       putHeldBack(cluster, "aspen", primary, "a")
       setReplicas(cluster, "aspen", 1)
       val replica = replicaNodes(cluster, "aspen").head
-      // No explicit refresh: the primary, now with a search copy, publishes at its next scheduled refresh
-      eventually(30.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
+      // No explicit refresh: the primary, now with a search copy, publishes at its next scheduled refresh (1 s), and the
+      // started replica's search polls. A few intervals, not 30 s: a primary that kept idling, or woke late, fails here
+      eventually(5.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
+
+  atest("an unassigned search replica does not keep a primary from going search-idle"):
+    withAspenCluster(1): cluster =>
+      create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      // One node: the search replica can never be placed beside its primary, so it stays unassigned (no green wait)
+      cluster.client().admin().indices().prepareUpdateSettings("aspen")
+        .setSettings(Settings.builder().put("index.number_of_replicas", 1)).get()
+      val replicas = shardsOf(cluster, "aspen").filterNot(_.primary)
+      replicas.map(r => (r.role, r.unassigned)) shouldBe Seq((ShardRouting.Role.SEARCH_ONLY, true))
+      val primary = idlePrimary(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "u")
+      foundOn(cluster, primary, "aspen", "u") shouldBe 1
 
   atest("removing the replicas lets the primary idle again"):
     withAspenCluster(3): cluster =>
