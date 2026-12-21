@@ -486,6 +486,32 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
           AspenMirrors.inUse(folder) shouldBe false
         finally dir.close()
 
+  atest("a custom index.data_path shard on a hot node opens remote, with no mirror"):
+    val settings = indexSettings()
+    blockingly:
+      val root = Files.createTempDirectory("aspen-custom-data-path")
+      try
+        val uuid = settings.getUUID
+        val dataPath = Files.createDirectories(root.resolve("custom").resolve(uuid).resolve("0"))
+        val statePath = Files.createDirectories(root.resolve("node").resolve("indices").resolve(uuid).resolve("0"))
+        val path = new ShardPath(true, dataPath, statePath, new ShardId(settings.getIndex, 0))
+        val seen = AtomicReference[DirectoryOptions]()
+        val f = factory(hotNode(), (n, name, o, mayCreate) =>
+          seen.set(o)
+          AspenDirectoryFactory.openOrCreate(n, name, o, mayCreate))
+        val dir = openAt(f, settings, path)
+        try
+          dir.listAll()
+          seen.get.mirror shouldBe None
+          aspenOf(dir).localMirror shouldBe empty
+          AspenMirrors.inUse(AspenMirrors.folder(path)) shouldBe false
+          assert(!Files.exists(AspenMirrors.folder(path)))
+        finally dir.close()
+      finally
+        // The background sweep of the custom root's trash may still be running
+        Thread.sleep(200)
+        IOUtils.rm(root)
+
   atest("a closed index's shard on a hot node, reopened, mirrors again"):
     val settings = indexSettings()
     blockingly:

@@ -6,14 +6,13 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** all five stages are implemented. Stage 5
-(`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`, see "Hot and warm tiers"): hot nodes mirror their shards locally,
-serving first, with the mirror counted in disk accounting; it needed no fork change, and one general option from
-lucene-aspen (`MirrorOptions.usableSpace`, below). Stage 4
-(`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for the
-block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's copy-free search replicas
-(`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the search
-engine, replica recovery, moves and failures) and its copy-free primary relocation
+**Status:** all five stages are implemented. Stage 5 (`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`,
+see "Hot and warm tiers"): hot nodes mirror their shards locally, serving first, with the mirror counted in disk
+accounting; it needed no fork change, and one general option from lucene-aspen (`MirrorOptions.usableSpace`, below).
+Stage 4 (`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for
+the block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's
+copy-free search replicas (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the
+fork guide, the search engine, replica recovery, moves and failures) and its copy-free primary relocation
 (`docs/superpowers/specs/2026-12-19-primary-relocation-design.md`: fork change 14, the relocation handler and the
 lifting of the move refusal) are implemented, and checked against a real Aspen system by
 `scripts/check-plugin-aspen.sh`. Two fork changes the master spec planned for stage 3 are not built: search replicas
@@ -22,12 +21,11 @@ documented under "Failures with replicas"; `Backlog.txt` item 1 holds the possib
 reset (not needed: a hand-off aborted after the swap fails the shard instead of reopening a writer). Stage 0
 (`docs/superpowers/plans/2026-12-17-skeleton.md`): the build, a plugin zip that installs and loads in the fork's
 distribution with entitlements enforced, and an in-process test cluster. Stage 1
-(`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog over an
-`AspenLog`, and the engine factory, tested at the engine level. Stage 2
-(`docs/superpowers/specs/2026-12-18-store-design.md`): the `aspen` store, its settings and interim refusals, the
-allocator, deletion, snapshots and restores, tested in process and against a real Aspen system. Every
-part below marked planned is still to come, in the stages of
-`docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`.
+(`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog over an `AspenLog`,
+and the engine factory, tested at the engine level. Stage 2 (`docs/superpowers/specs/2026-12-18-store-design.md`): the
+`aspen` store, its settings and interim refusals, the allocator, deletion, snapshots and restores, tested in process and
+against a real Aspen system. What remains (builds for released Elasticsearch versions, and the gaps found along the way)
+is in `Todo.txt`.
 
 ## What it is
 
@@ -664,16 +662,18 @@ came from (`aspen.node.tier` or the node's roles).
   custom-data-path location too), and index deletion removes the index's folders on every node. A shard that comes back
   to a node whose folder is still there reuses its complete files. The tier is read once (node startup), the index's
   state when the shard is created (closing or opening an index recreates its shards).
-- **Off the applier thread.** `newDirectory` decides only whether the shard mirrors (the node's tier, the index's
-  state), registers a mirrored open with `AspenMirrors.opening` before the open starts, and returns its
-  `AspenPendingDirectory` at once; the mirror's options, and the leftover move below, are applied inside the open, on
-  the factory's own threads.
-- **Warm nodes, closed indices and leftovers.** Shards on a warm node, and a closed index's shards on any node (they
-  serve no searches), open remote. Such a shard moves a leftover `aspen-mirror` (a node switched from hot to warm, an
-  index closed) out of its shard folder with one atomic rename into `<root data path>/aspen-mirror-trash/<index
-  UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path, or the custom `index.data_path` root, so
-  the rename never crosses file systems), never while a mirror in that folder is open, or opening, in this JVM
-  (`AspenMirrors.inUse`: a closed shard's late close, a reopened index's new copy). One daemon thread
+- **Off the applier thread.** `newDirectory` decides only whether the shard mirrors (the node's tier, the index's state,
+  whether its path is a custom `index.data_path`), registers a mirrored open with `AspenMirrors.opening` before the open
+  starts, and returns its `AspenPendingDirectory` at once; the mirror's options, and the leftover move below, are
+  applied inside the open, on the factory's own threads.
+- **Warm nodes, closed indices and leftovers.** Shards on a warm node, a closed index's shards on any node (they serve
+  no searches), and shards with a custom `index.data_path` (below) open remote. Such a shard moves a leftover
+  `aspen-mirror` (a node switched from hot to warm, an index closed) out of its shard folder with one atomic rename into
+  `<root data path>/aspen-mirror-trash/<index UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path,
+  or the custom `index.data_path` root, so the rename never crosses file systems), never while a mirror in that folder
+  is open, or opening, in this JVM (`AspenMirrors.inUse`: a closed shard's late close, a reopened index's new copy). The
+  check and the rename run under the folder's entry in `AspenMirrors`' registry, which a mirrored open's registration
+  also takes, so no mirror starts opening in a folder between the check and the rename. One daemon thread
   (`aspen-mirror-delete`) empties the trash: at node start for every node data path, and at each shard's open for its
   root data path. A failed move or delete is logged at debug and retried at the next open, or left for Elasticsearch's
   removal of the shard folder. The move runs in the shard's open, possibly after the shard closed and released its
@@ -713,10 +713,13 @@ primary is a store recovery).
   pre-recovery listeners only after the source has swapped its engine to a search engine that refuses writes, so a
   wait there would block the index's writes for its whole length. Waiting first, the source keeps its writer and takes
   writes throughout, and the relocation hands off only once the target's copy is local. No fork change.
-- **It holds no thread.** The wait first awaits the shard's pending directory open (`AspenPendingDirectory.opening`)
-  without blocking, then polls `AspenDirectory.waitUntilLocal` in steps of at most one second on the generic pool,
-  rescheduled through the thread pool's scheduler between steps, and completes the action's listener once the copy is
-  local, the floor holds the download back (`waitUntilLocal` returns before its step), the wait is overdue, the shard
+- **Its threads.** The wait first awaits the shard's pending directory open without blocking
+  (`AspenPendingDirectory.openedOrAbandoned`: a shard closed while its open is pending abandons it, which ends the wait
+  at once rather than at the open's bound, so a closed target does not keep its recovery slots), then polls
+  `AspenDirectory.waitUntilLocal` in steps on the generic pool: each step holds a generic thread for up to one second
+  (`PollStep`), and the thread is free between steps, which the thread pool's scheduler reschedules. It completes the
+  action's listener once the copy is local, the floor holds the download back (`waitUntilLocal` returns before its
+  step: timed, as lucene-aspen's public API does not expose `LocalMirror.heldByFloor`), the wait is overdue, the shard
   closed or its recovery cancelled (`isRecoveryCancellationRequested`). A cancelled or closed shard ends the wait
   within a step; the action's own `ensureRecoveryNotCancelled` then fails the recovery, which releases the store. The
   wait never fails the listener itself (only a rejection by a closing node does: each step is an `AbstractRunnable`).
@@ -793,9 +796,11 @@ stops writing at its close, and Elasticsearch then removes the folder.
 - Give hot nodes the role `data_hot` without `data` (and without `data_warm`, `data_cold`, `data_frozen`); `data_content`
   may stay. A node with the default roles carries `data` and is warm; `aspen.node.tier: hot` makes it hot anyway.
 - The mirror needs Linux (lucene-aspen's mirror mode) and one mirror directory per shard folder per JVM.
-- The entitlements are relative to the node's data path (see "Packaging"); a custom `index.data_path` outside it is not
-  covered by them, and not checked against a real system (in process, a custom data path's mirror and leftover are
-  tested, entitlements not being enforced there).
+- A shard with a custom `index.data_path` never mirrors, even on a hot node: it opens remote, as on a warm node. Its
+  mirror folder would be under `path.shared_data`, which the plugin's entitlements (relative to the node's data path,
+  see "Packaging") do not cover, so the mirror's first write would fail and the shard never start. Its leftover move is
+  attempted as for any remote shard, and is best effort: a denied one is logged at debug and the shard opens anyway.
+  `AspenDirectoryFactorySuite` checks such a shard opens with no mirror; no real-system check covers it.
 
 ### Tests (stage 5)
 
@@ -813,12 +818,13 @@ stops writing at its close, and Elasticsearch then removes the folder.
   settings' defaults, `effectiveWait`, and the settings reported on a node without a client.
 - `AspenMirrorsSuite` (the folder, the floor from each watermark form and its dynamic update, leftovers moved to the
   trash and never while a mirror is open or opening, the sweep, a custom data path), `AspenServeFirstWaitSuite` (which
-  recoveries wait, the warning, no thread held, a rejected step) and `AspenDirectoryFactorySuite` (a hot shard's open
-  returns while its download is held, closed indices and warm nodes open remote, `estimateSizeInBytes` through the
-  store's wrappers and 0 while the open is pending).
+  recoveries wait, the warning, the pool's thread free between steps, an abandoned open ending the wait, a rejected
+  step) and `AspenDirectoryFactorySuite` (a hot shard's open returns while its download is held, closed indices, custom
+  data paths and warm nodes open remote, `estimateSizeInBytes` through the store's wrappers and 0 while the open is
+  pending).
 - `scripts/check-plugin-aspen.sh`: the hot node's mirror holds every file of the shard whole, within 30 s, with
   entitlements enforced; the moves by `_tier_preference` and back; the restart as warm deleting the leftover. It is
-  where the two entitlements above were observed. ILM itself is x-pack and is in neither test.
+  where the two entitlements in "Packaging" (below) were observed. ILM itself is x-pack and is in neither test.
 
 ## Constraints
 

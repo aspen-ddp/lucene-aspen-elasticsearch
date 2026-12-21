@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import org.apache.lucene.store.Directory
 import org.elasticsearch.action.ActionListener
 import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.cluster.routing.{RecoveryPriority, RecoverySource, ShardRouting, UnassignedInfo}
@@ -12,12 +13,13 @@ import org.scalatest.funsuite.AnyFunSuite
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.Promise
 import scala.concurrent.duration.*
 
 /** Which recovering copies `AspenServeFirstWait` holds back on a hot node with serve-first off: peer recovery targets
   * (a new replica, a relocation target) of an open Aspen index; never a primary's recovery from its store or a
   * promotion (which is no recovery at all). And how a wait ends: local, the floor, the time limit, the shard gone,
-  * without holding a thread between its steps
+  * the shard abandoned while its open is pending, without holding a thread between its steps
   */
 class AspenServeFirstWaitSuite extends AnyFunSuite:
   EsLogging.ensure()
@@ -136,7 +138,7 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
       assert(warnings.isEmpty, warnings)
       assert(took < 5.seconds)
 
-  test("the wait holds no thread"):
+  test("the pool's thread is free between steps"):
     withOneThread: pool =>
       val copy = SlowCopy()
       val serveFirstWait = AspenServeFirstWait(enabled = true, () => 8.seconds, pool)
@@ -153,6 +155,20 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
       assert(copy.polls.get >= 2)
       // Each step nudges the mirror first, so failed downloads are retried while it waits
       assert(copy.nudges.get == copy.polls.get)
+
+  test("a shard abandoned while its open is pending ends the wait at once, without waiting for the open"):
+    withOneThread: pool =>
+      // An open that never completes, as one held up to its outer bound
+      val pending = AspenPendingDirectory("i/0", _ => Promise[Directory]().future)
+      val polled = new AtomicInteger
+      val done = new CompletableFuture[Void]()
+      AspenServeFirstWait(enabled = true, () => 30.seconds, pool).afterOpen(pending, _ => polled.incrementAndGet(),
+        ActionListener.wrap(done.complete(_), done.completeExceptionally(_)))
+      Thread.sleep(200)
+      assert(!done.isDone)
+      pending.abandon()
+      done.get(5, TimeUnit.SECONDS)
+      assert(polled.get == 0)
 
   test("a step the closing node rejects fails the listener"):
     // The pool terminates during a step: scheduling the next one is rejected

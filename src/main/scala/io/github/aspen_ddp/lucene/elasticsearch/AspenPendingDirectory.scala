@@ -41,6 +41,13 @@ final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future
   /** The open: the shard's directory, or its failure. Never waits */
   def opening: Future[Directory] = opened
 
+  /** The open, or its abandonment, whichever comes first: the shard's directory, or a failure (the open's, or an
+    * `IOException` once abandoned). Never waits
+    */
+  def openedOrAbandoned: Future[Directory] =
+    if opened.isCompleted then opened
+    else Future.firstCompletedOf(Seq(opened, abandoned.future))(using ExecutionContext.parasitic)
+
   /** Whether the open has completed successfully */
   def isOpen: Boolean = opened.value.exists(_.isSuccess)
 
@@ -49,11 +56,9 @@ final class AspenPendingDirectory(name: String, start: (() => Boolean) => Future
 
   /** The opened directory, waiting for the open; `IOException` if it failed */
   def directory: Directory =
-    val first = if opened.isCompleted then opened else Future.firstCompletedOf(Seq(opened, abandoned.future))(
-      using ExecutionContext.parasitic)
     // The open is bounded (the connection wait, then `AspenDirectoryFactory`'s outer bound on the open itself)
     val result =
-      try Try(Await.result(first, Duration.Inf))
+      try Try(Await.result(openedOrAbandoned, Duration.Inf))
       catch
         case e: InterruptedException =>
           // Try does not catch it (not NonFatal): a Directory method may throw only IOException

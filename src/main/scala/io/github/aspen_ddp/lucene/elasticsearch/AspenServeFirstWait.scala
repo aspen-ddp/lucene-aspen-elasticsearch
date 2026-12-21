@@ -34,11 +34,12 @@ import scala.util.control.NonFatal
   * one that refuses writes, so a wait there would block the index's writes for its whole length. Before the source is
   * contacted only the recovery activity timeout applies, which `effectiveWait` stays a minute under.
   *
-  * The wait holds no thread: it awaits the shard's pending open without blocking, then polls `waitUntilLocal` in steps
-  * of at most `PollStep` on the generic pool, rescheduled between steps, and completes the listener once the copy is
-  * local, the floor holds, the wait is overdue, the shard is closed or its recovery cancelled. It never fails the
-  * listener for these: once it completes, the action's own check (`ensureRecoveryNotCancelled`) fails a cancelled
-  * recovery. Only a step the closing node rejects fails it (`step`).
+  * The wait awaits the shard's pending open without blocking (ending at once if the shard abandons it), then polls
+  * `waitUntilLocal` in steps on the generic pool: each step holds a generic thread for up to `PollStep`, and the thread
+  * is free between steps, which are rescheduled. It completes the listener once the copy is local, the floor holds,
+  * the wait is overdue, the shard is closed or its recovery cancelled. It never fails the listener for these: once it
+  * completes, the action's own check (`ensureRecoveryNotCancelled`) fails a cancelled recovery. Only a step the
+  * closing node rejects fails it (`step`).
   *
   * Each step first nudges the mirror with a `listAll`, which refreshes it, retrying a failed download once its
   * back-off has passed (lucene-aspen's `docs/Design.md`, "Refresh"): a step of `PollStep` ends before
@@ -69,12 +70,18 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
           case aspen: AspenDirectory => await(shard.shardId, DirectoryCopy(aspen), wait, deadline, ended, l)
           case _ => l.onResponse(null)
       Try(FilterDirectory.unwrap(shard.store().directory())) match
-        case Success(pending: AspenPendingDirectory) =>
-          // A failed open is the recovery's to report, as it uses the directory
-          pending.opening.onComplete(opened => fork(l, () => opened.fold(_ => l.onResponse(null), poll)))(
-            using ExecutionContext.parasitic)
+        case Success(pending: AspenPendingDirectory) => afterOpen(pending, poll, l)
         case Success(dir) => fork(l, () => poll(dir))
         case _ => l.onResponse(null)
+
+  /** Runs `poll` with `pending`'s directory once it opens, on the generic pool; completes `listener` instead once the
+    * open fails (the recovery's to report, as it uses the directory) or the shard abandons it (closed while its open
+    * is pending: the wait ends at once rather than at the open's bound, holding the recovery no longer)
+    */
+  private[elasticsearch] def afterOpen(pending: AspenPendingDirectory, poll: Directory => Unit,
+                                       listener: ActionListener[Void]): Unit =
+    pending.openedOrAbandoned.onComplete(opened =>
+      fork(listener, () => opened.fold(_ => listener.onResponse(null), poll)))(using ExecutionContext.parasitic)
 
   /** Waits up to `wait` until `copy` is local, as `beforeServing` does once the shard's directory is open */
   private[elasticsearch] def await(shardId: ShardId, copy: LocalCopy, wait: FiniteDuration, ended: () => Boolean,
@@ -95,7 +102,8 @@ final class AspenServeFirstWait(enabled: Boolean, waitFor: () => FiniteDuration,
         val start = System.nanoTime()
         val local = copy.waitUntilLocal(step)
         // `waitUntilLocal` returns false before its timeout only when the floor holds the download back, or on close;
-        // the last step's is the wait's own deadline, a time limit whenever it returns
+        // the last step's is the wait's own deadline, a time limit whenever it returns. Timed, because the mirror's own
+        // `LocalMirror.heldByFloor` is out of reach: lucene-aspen's public API (`AspenDirectory`) does not expose it
         val floor = !local && (System.nanoTime() - start).nanos < step && !deadline.isOverdue()
         if local then
           log.debug(s"$shardId: its local copy is complete; it serves from local files")

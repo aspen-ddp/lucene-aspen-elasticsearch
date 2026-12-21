@@ -143,16 +143,20 @@ object AspenMirrors:
     val leftover = folder(shardPath)
     val bin = trash(shardPath.getRootDataPath)
     try
-      if !wanted() then
-        log.debug(s"Keeping $leftover: the shard's open is no longer wanted")
-      else if inUse(leftover) then
-        log.debug(s"Keeping $leftover: its mirror is open on this node")
-      else if Files.exists(leftover) then
-        Files.createDirectories(bin)
-        val id = shardPath.getShardId
-        Files.move(leftover, bin.resolve(s"${id.getIndex.getUUID}-${id.id}-${UUID.randomUUID()}"),
-          StandardCopyOption.ATOMIC_MOVE)
-        log.info(s"Deleting the leftover Aspen mirror $leftover: this shard opens without a mirror")
+      // Checked and moved under the folder's entry in `uses`, which `opening` also takes: a mirror registered while
+      // the check runs waits for the move to end, so it never opens in a folder about to move
+      uses.compute(key(leftover), (_, current) =>
+        if !wanted() then
+          log.debug(s"Keeping $leftover: the shard's open is no longer wanted")
+        else if Option(current).exists(_.exists(_.inUse)) then
+          log.debug(s"Keeping $leftover: its mirror is open on this node")
+        else if Files.exists(leftover) then
+          Files.createDirectories(bin)
+          val id = shardPath.getShardId
+          Files.move(leftover, bin.resolve(s"${id.getIndex.getUUID}-${id.id}-${UUID.randomUUID()}"),
+            StandardCopyOption.ATOMIC_MOVE)
+          log.info(s"Deleting the leftover Aspen mirror $leftover: this shard opens without a mirror")
+        current)
     catch case NonFatal(e) => log.debug(s"Could not delete the leftover Aspen mirror $leftover", e)
     sweepTrash(Seq(shardPath.getRootDataPath))
 

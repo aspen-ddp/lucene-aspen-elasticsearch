@@ -89,8 +89,10 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     val name = AspenDirectoryFactory.indexName(indexSettings.getUUID, shard)
     // A replica reads its primary's index in place: it never creates it, nor fences anyone
     val term = if shardRouting.primary then Some(indexSettings.getIndexMetadata.primaryTerm(shard)) else None
-    // A closed index's shards serve no searches: remote, as on a warm node
-    val mirrored = hot() && indexSettings.getIndexMetadata.getState != IndexMetadata.State.CLOSE
+    // A closed index's shards serve no searches: remote, as on a warm node. So is a custom `index.data_path` shard's:
+    // its mirror folder, under `path.shared_data`, is outside the plugin's entitlements
+    val mirrored = hot() && indexSettings.getIndexMetadata.getState != IndexMetadata.State.CLOSE &&
+      !shardPath.isCustomDataPath
     // Registered before the open starts, so a leftover move never takes the folder from under it
     val opened = Promise[Directory]()
     if mirrored then

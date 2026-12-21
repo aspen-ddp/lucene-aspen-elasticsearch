@@ -8,7 +8,6 @@ import org.elasticsearch.cluster.node.DiscoveryNode
 import org.elasticsearch.common.settings.{Setting, Settings}
 import org.elasticsearch.common.unit.{ByteSizeUnit, ByteSizeValue}
 import org.elasticsearch.core.TimeValue
-import org.elasticsearch.indices.recovery.RecoverySettings
 
 import java.nio.file.Path
 import java.util.UUID
@@ -138,15 +137,9 @@ object AspenNodeSettings:
 
   def isHot(settings: Settings): Boolean = NodeTier.get(settings) == "hot"
 
-  /** The wait of serve-first off: `aspen.mirror.wait_timeout`, at most one minute under
-    * `indices.recovery.recovery_activity_timeout` (which fails a recovery idle that long), and at least 0
-    */
-  def effectiveWait(settings: Settings): FiniteDuration =
-    effectiveWait(MirrorWaitTimeout.get(settings),
-      RecoverySettings.INDICES_RECOVERY_ACTIVITY_TIMEOUT_SETTING.get(settings))
-
-  /** As `effectiveWait(settings)`, from `aspen.mirror.wait_timeout` and the current
-    * `indices.recovery.recovery_activity_timeout` (a dynamic setting)
+  /** The wait of serve-first off: `waitTimeout` (`aspen.mirror.wait_timeout`), at most one minute under
+    * `activityTimeout`, the current `indices.recovery.recovery_activity_timeout` (a dynamic setting, which fails a
+    * recovery idle that long), and at least 0
     */
   def effectiveWait(waitTimeout: TimeValue, activityTimeout: TimeValue): FiniteDuration =
     math.max(0L, math.min(waitTimeout.millis, activityTimeout.millis - 60000L)).millis
