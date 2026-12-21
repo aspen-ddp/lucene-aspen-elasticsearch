@@ -157,6 +157,26 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         engine.refreshNeeded() shouldBe false
       finally engine.close()
 
+  atest("a relocation's pre-flush whose publish fails refuses nothing; the hand-off refuses until a publish succeeds"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        fixture.index(engine, "doc-1")
+        @volatile var unreachable = true
+        engine.beforePublish = () =>
+          if unreachable then throw new IOException("Aspen unreachable")
+        engine.prepareForRelocation()
+        // Its commit holds doc-1, but its point is not published: a retry waits
+        engine.refreshNeeded() shouldBe true
+        fixture.failures shouldBe empty
+        an[IllegalStateException] should be thrownBy engine.prepareForHandoff()
+        unreachable = false
+        engine.prepareForHandoff()
+        published(index)._1 shouldBe 2
+      finally engine.close()
+
   atest("a fenced publish fails the engine and the refresh"):
     onShard(): (index, _, fixture) =>
       val engine = fixture.openEngine()
