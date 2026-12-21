@@ -1,27 +1,16 @@
 lucene-aspen-elasticsearch: what is left, in order
 
-Stages 0 to 5 are built (docs/Design.md, its "Status"; their specs and plans are in docs/superpowers/). The items below
-change approaches the first design took from lucene-aspen-opensearch where Elasticsearch's own architecture, mostly its
-stateless mode, has a better fit, then add features beyond parity. Each gets its own spec and plan in
-docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested. Ideas not yet scheduled,
-with their reasoning, are in Backlog.txt.
+Stages 0 to 5 are built, and search-idle primaries without search copies (docs/Design.md, its "Status"; their specs
+and plans are in docs/superpowers/). The items below change approaches the first design took from
+lucene-aspen-opensearch where Elasticsearch's own architecture, mostly its stateless mode, has a better fit, then add
+features beyond parity. Each gets its own spec and plan in docs/superpowers/, updates docs/Design.md and
+docs/ElasticsearchForkDesign.md, and ends tested. Ideas not yet scheduled, with their reasoning, are in Backlog.txt.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
 
-1. Search-idle primaries without search copies
-   Gap: AspenPrimaryEngine.allowSearchIdleOptimization is always false, so a primary written but never searched still
-   refreshes every interval: each refresh writes small segments to Aspen, publishes one fenced transaction, and later
-   costs merges. An Aspen index has no replicas by default, and Elasticsearch's commonest workload (logs, data streams:
-   heavy writes, rare searches) is exactly this case, where nothing reads the published points.
-   Fix: allow search-idle while the shard's replication group has no search (unpromotable) copies; Elasticsearch's own
-   search-idle behaviour then applies unchanged on the primary. Decide how the engine learns of its copies (the shard's
-   replication group, through an IndexEventListener or a per-shard handle) and that a replica added later wakes it.
-   Later, with item 3: a replica waking from search-idle asks the primary to refresh, so the whole group can idle.
-   Needs from lucene-aspen: nothing. Needs from the fork: nothing expected.
-
-2. A 5 s refresh default for Aspen indices
+1. A 5 s refresh default for Aspen indices
    Gap: an Aspen index refreshes every second by default, each refresh producing remote segments and a publish.
    IndexSettings.INDEX_REFRESH_INTERVAL_SETTING already defaults to STATELESS_DEFAULT_REFRESH_INTERVAL (5 s), but only
    when the existing-shards allocator is "stateless": Elastic chose 5 s for the same reason.
@@ -30,7 +19,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    is the IndexSettingProvider setting it when unset (explicit in the index's settings, so less clean).
    Needs from lucene-aspen: nothing. Needs from the fork: the generalised default.
 
-3. Pushed refreshes to search replicas
+2. Pushed refreshes to search replicas
    Gap: replicas poll Aspen at their scheduled refresh, as on OpenSearch: each poll lists the shard's file table
    (O(files)) and reads the checkpoint object even when nothing changed, a load of shards x replicas / interval, and a
    replica lags by up to two intervals after a write. Stateless search shards never poll; the indexing shard notifies
@@ -38,11 +27,13 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Fix: after each publish that changes the point, the primary sends TransportUnpromotableShardRefreshAction (primary
    term and segment generation) to the search copies of its replication group; replicas refresh on it, and fall back
    to a slow poll (around 30 s) only against a lost message. Lag drops to a round trip after the primary's refresh,
-   idle replicas read almost nothing from Aspen. The publish is in the engine and the group in IndexShard: connect
-   them as for item 1.
+   idle replicas read almost nothing from Aspen. The publish is in the engine and the group in IndexShard: the engine
+   can read its search copies from the applied cluster state, as the search-idle check does (AspenSearchCopies). A
+   replica waking from search-idle then asks the primary to refresh, so the whole group can idle (a primary with search
+   copies never idles today).
    Needs from lucene-aspen: nothing expected. Needs from the fork: nothing expected.
 
-4. Indexing and search separated per index (INDEX_ONLY primaries)
+3. Indexing and search separated per index (INDEX_ONLY primaries)
    Gap: an Aspen primary is a DEFAULT (searchable) copy, so ingest and search share its node, heap and block cache.
    Elasticsearch has ShardRouting.Role.INDEX_ONLY (promotable, not searchable), and DesiredBalanceComputer places it.
    Fix: an index setting (say index.aspen.primary_searchable: false) giving the index an INDEX_ONLY primary and
@@ -53,7 +44,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: nothing expected. Needs from the fork: whatever INDEX_ONLY paths outside stateless mode
    need, found by the review.
 
-5. Shrink, split and clone of Aspen indices
+4. Shrink, split and clone of Aspen indices
    Gap: refused since stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters
    more on Elasticsearch: a policy with shrink stalls on an Aspen index.
    Fix: StoreRecovery.recoverFromLocalShards skips its hardlink wrapper for a target implementing Elasticsearch's
@@ -65,7 +56,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: copyFrom sharing chunks between indexes of one Aspen system (second step).
    Needs from the fork: nothing expected.
 
-6. Health indicators and metrics
+5. Health indicators and metrics
    Gap: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
    only in logs.
    Fix: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending aspen_deletions, shards

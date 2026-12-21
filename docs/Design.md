@@ -6,11 +6,13 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** all five stages are implemented. Stage 5 (`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`,
-see "Hot and warm tiers"): hot nodes mirror their shards locally, serving first, with the mirror counted in disk
-accounting; it needed no fork change, and one general option from lucene-aspen (`MirrorOptions.usableSpace`, below).
-Stage 4 (`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for
-the block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's
+**Status:** all five stages are implemented, and since then a primary without search replicas goes search-idle
+(`docs/superpowers/specs/2026-12-20-search-idle-primaries-design.md`, see "Primary engine"). Stage 5
+(`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`, see "Hot and warm tiers"): hot nodes mirror their
+shards locally, serving first, with the mirror counted in disk accounting; it needed no fork change, and one general
+option from lucene-aspen (`MirrorOptions.usableSpace`, below). Stage 4
+(`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for the
+block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's
 copy-free search replicas (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the
 fork guide, the search engine, replica recovery, moves and failures) and its copy-free primary relocation
 (`docs/superpowers/specs/2026-12-19-primary-relocation-design.md`: fork change 14, the relocation handler and the
@@ -145,15 +147,22 @@ explains each in full.
   than warning at each refresh; any other publish failure is logged and the next refresh publishes again,
   `refreshNeeded` staying true until it has, so a quiet primary's scheduled refresh still runs and retries; failures
   once the engine is closing are logged at debug. Close, `flushAndClose` and `failEngine` close the publisher, but
-  nothing depends on it: its holds are in the writer and vanish with it. The primary never skips a scheduled refresh for
-  search idleness (`allowSearchIdleOptimization` is false, as for the stateless indexing engine): its idleness counts
-  only searches on the primary, while its replicas show only what it publishes, so an idle primary would leave them
-  behind for good. For a primary relocation's hand-off, `prepareForHandoff` flushes and refreshes, and refuses
-  (`IllegalStateException`) while a publish waits to be retried or nothing is published yet, so the source never
-  swaps its engine with a refresh its replicas and the target cannot see; run before the swap, its refusal aborts the
-  hand-off and the primary keeps its writer. `prepareForEngineReset` repeats the check as a backstop when
-  `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal. Each refresh of
-  searches' readers also warms the segments it adds, after publishing (stage 4: see "Caches and warming").
+  nothing depends on it: its holds are in the writer and vanish with it. The primary goes search-idle only while its
+  shard has no assigned search copy (`allowSearchIdleOptimization`; spec `2026-12-20-search-idle-primaries-design.md`):
+  its idleness counts only searches on the primary, while its replicas show only what it publishes, so with one an idle
+  primary would leave them behind for good. Without one (an Aspen index's default, and the usual case for logs and data
+  streams), nothing reads its published points but its own searches, and Elasticsearch's search-idle applies unchanged:
+  scheduled refreshes are skipped, so nothing is written or published, and its next search, `wait_for` write or explicit
+  refresh refreshes it (a publish waiting to be retried waits with them). The engine asks `AspenSearchCopies` at each
+  scheduled refresh, which reads the node's applied cluster state: assigned unpromotable copies count, initializing ones
+  included, so a replica being added makes the primary's next scheduled refresh run and publish what it held back; a
+  shard missing from the state counts as having one. The applied state may trail the shard's replication group by one
+  application, so the primary may idle one interval more. For a primary relocation's hand-off, `prepareForHandoff`
+  flushes and refreshes, and refuses (`IllegalStateException`) while a publish waits to be retried or nothing is
+  published yet, so the source never swaps its engine with a refresh its replicas and the target cannot see; run before
+  the swap, its refusal aborts the hand-off and the primary keeps its writer. `prepareForEngineReset` repeats the check
+  as a backstop when `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal. Each
+  refresh of searches' readers also warms the segments it adds, after publishing (stage 4: see "Caches and warming").
 - **Engine plugin (implemented, stage 1).** `AspenPlugin` is an `EnginePlugin`: for an index whose `index.store.type`
   is `aspen` it supplies the engine factory and the translog provider, and for any other index nothing, so
   Elasticsearch's own apply.
@@ -991,10 +1000,11 @@ the cache closed with the plugin. `AspenReplicaSuite` runs Aspen indices with re
 routing table, recoveries that copy nothing, no `write.lock` or token on a replica's directory, searches on each replica
 after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
 five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors
-also on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, replica count
-changes, a plain index's `DEFAULT` replicas recovered by copying files, `auto_expand_replicas` still refused, replica
-moves by reroute, by an exclusion filter and by the balancer onto a new node (copying nothing), a replica's node lost,
-the primary's node lost (a higher term, no document lost, an explicit refresh reaching the reallocated replica), Aspen
+also on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, a search-idle
+primary without replicas (scheduled refreshes skipped, found at its next search, a `wait_for` write, a replica added or
+removed, a relocation with unshown writes), replica count changes, a plain index's `DEFAULT` replicas recovered by
+copying files, `auto_expand_replicas` still refused, replica moves by reroute, by an exclusion filter and by the
+balancer onto a new node (copying nothing), a replica's node lost, the primary's node lost (a higher term, no document lost, an explicit refresh reaching the reallocated replica), Aspen
 unreachable from a replica's node (through the search engine's refresh hook: the replica keeps serving and catches up)
 and at a replica's open on one node (the test plugin's per-node `failOpensOn`: the allocation is retried), closing and
 reopening, deleting, restoring a snapshot with a replica, and `_forcemerge` to one segment failing no copy, the replicas
@@ -1025,8 +1035,9 @@ the test system).
   is unavailable.
 - **Replicas lag by up to a refresh interval.** A replica polls Aspen at its own scheduled refresh; only explicit
   refreshes, `refresh=true` and `refresh=wait_for` reach it at once. Known limits:
-  - The primary opts out of search-idle: an Aspen primary that indexes without being searched refreshes (and
-    publishes) every interval, so its replicas catch up.
+  - A primary with search replicas never goes search-idle: one that indexes without being searched refreshes (and
+    publishes) every interval, so its replicas catch up. Without replicas it idles as Elasticsearch's own primaries
+    do; a replica added later shows what was written meanwhile within about an interval.
   - A replica lags its primary by up to about one refresh interval after the primary's own refresh, so by up to about
     two intervals after a write, without an explicit refresh.
 - **A fork.** The plugin runs only on the fork's branch until its changes are accepted upstream; the fork is kept

@@ -1,6 +1,6 @@
 # Search-idle primaries without search copies (`Todo.txt` item 1)
 
-**Status:** approved design, not yet built.
+**Status:** implemented. `docs/Design.md`, "Primary engine", is current.
 
 ## Intent
 

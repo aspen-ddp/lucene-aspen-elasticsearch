@@ -20,6 +20,8 @@ import org.elasticsearch.transport.TransportService
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
+import org.scalatest.Assertion
+
 import java.io.IOException
 import scala.concurrent.Await
 import scala.concurrent.duration.*
@@ -330,6 +332,66 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       eventually(30.seconds)(shownByEngine(cluster, primary, "aspen", "a")) shouldBe true
       shardOn(cluster, node, "aspen").isSearchIdle shouldBe true
       foundOn(cluster, node, "aspen", "a") shouldBe 1
+
+  /** `index`'s primary node, once its copy is search-idle */
+  private def idlePrimary(cluster: TestCluster, index: String): Int =
+    val primary = primaryNode(cluster, index)
+    eventually(30.seconds)(shardOn(cluster, primary, index).isSearchIdle) shouldBe true
+    primary
+
+  /** Writes `id` to a search-idle primary and checks that three refresh intervals later its engine still does not show
+    * it: its scheduled refreshes were skipped, so nothing was published
+    */
+  private def putHeldBack(cluster: TestCluster, index: String, primary: Int, id: String): Assertion =
+    put(cluster, index, id)
+    Thread.sleep(3000)
+    shownByEngine(cluster, primary, index, id) shouldBe false
+    shardOn(cluster, primary, index).hasRefreshPending shouldBe true
+
+  atest("a search-idle primary without replicas skips scheduled refreshes; its next search shows the writes"):
+    withAspenCluster(1): cluster =>
+      create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      val primary = idlePrimary(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      foundOn(cluster, primary, "aspen", "a") shouldBe 1
+
+  atest("a replica added to a search-idle primary shows the writes made while it idled"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      val primary = idlePrimary(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      setReplicas(cluster, "aspen", 1)
+      val replica = replicaNodes(cluster, "aspen").head
+      // No explicit refresh: the primary, now with a search copy, publishes at its next scheduled refresh
+      eventually(30.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
+
+  atest("removing the replicas lets the primary idle again"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", aspen(1, "index.search.idle.after" -> "1s"))
+      setReplicas(cluster, "aspen", 0)
+      settled(cluster, "aspen")
+      val primary = idlePrimary(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "b")
+
+  atest("a wait_for write to a search-idle primary without replicas completes and is found"):
+    withAspenCluster(1): cluster =>
+      create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      val primary = idlePrimary(cluster, "aspen")
+      put(cluster, "aspen", "c", WriteRequest.RefreshPolicy.WAIT_UNTIL)
+      shownByEngine(cluster, primary, "aspen", "c") shouldBe true
+
+  atest("a search-idle primary relocated with unshown writes: the target finds them"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      val primary = idlePrimary(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "d")
+      val other = cluster.running.find(_ != primary).get
+      val request = new ClusterRerouteRequest(timeout, timeout)
+        .add(new MoveAllocationCommand("aspen", 0, cluster.nodeName(primary), cluster.nodeName(other)))
+      cluster.client(cluster.master).execute(TransportClusterRerouteAction.TYPE, request).get()
+      settled(cluster, "aspen")
+      primaryNode(cluster, "aspen") shouldBe other
+      foundOn(cluster, other, "aspen", "d") shouldBe 1
 
   atest("_forcemerge to 1 segment on an Aspen index with replicas fails no shard; the replicas show 1 segment"):
     withAspenCluster(3): cluster =>
