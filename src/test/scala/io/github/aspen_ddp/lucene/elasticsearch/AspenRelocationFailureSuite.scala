@@ -150,6 +150,24 @@ class AspenRelocationFailureSuite extends AspenElasticsearchSuite:
       shardOn(cluster, source, "aborted").withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
       AspenHandoffs.isMarked(shardOn(cluster, source, "aborted").store()) shouldBe false
 
+  atest("a pre-flush that fails aborts the relocation: the source stays primary and keeps writing"):
+    withHooks(2): (cluster, hooks) =>
+      val (source, target) = setUp(cluster, "preflush", 20)
+      val before = term(cluster, "preflush")
+      val refusals = new AtomicInteger()
+      hooks.on(Point.AfterPreFlush, cluster, "preflush"):
+        refusals.incrementAndGet()
+        throw new IllegalStateException("test: pre-flush failed")
+      move(cluster, "preflush", 0, source, target)
+      eventually(30.seconds)(refusals.get >= 1) shouldBe true
+      waitForSettled(cluster, "preflush")
+      cluster.nodeOf("preflush", 0) shouldBe source
+      indexDocs(cluster, "preflush", 20 until 30)
+      count(cluster, "preflush") shouldBe 30
+      term(cluster, "preflush") shouldBe before
+      shardOn(cluster, source, "preflush").withEngine[Engine](e => e) shouldBe a[AspenPrimaryEngine]
+      AspenHandoffs.isMarked(shardOn(cluster, source, "preflush").store()) shouldBe false
+
   atest("aborted after the swap: the source fails the shard, the primary returns at a higher term with every document"):
     withHooks(2): (cluster, hooks) =>
       val (source, target) = setUp(cluster, "swapped", 20)

@@ -4,6 +4,7 @@ import org.elasticsearch.action.{ActionListener, ActionListenerResponseHandler, 
 import org.elasticsearch.action.support.{ActionFilters, ChannelActionListener, ThreadedActionListener, TransportAction}
 import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
+import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.seqno.{ReplicationTracker, RetentionLeaseNotFoundException, RetentionLeases}
 import org.elasticsearch.index.shard.{IndexShard, ShardId}
 import org.elasticsearch.indices.IndicesService
@@ -29,8 +30,10 @@ import java.util.concurrent.atomic.AtomicBoolean
   * recovery's task. Its reply ends the recovery, which peer recovery then marks done.
   *
   * On the source (`StartAction`, generic pool), once its cluster state is at least the target's: the shard must still
-  * be a primary relocating to the target's node. `IndexShard.relocated` blocks every operation, then runs the hand-off
-  * with every permit held:
+  * be a primary relocating to the target's node. First, with nothing blocked, `AspenPrimaryEngine.prepareForRelocation`
+  * flushes, refreshes and publishes, so the flush under the block below has only what arrives meanwhile left to do; a
+  * failure aborts the relocation. Then `IndexShard.relocated` blocks every operation, and runs the hand-off with every
+  * permit held:
   *   1. `AspenPrimaryEngine.prepareForHandoff`: flush and refresh, and the refresh's point published to Aspen. A
   *      refusal aborts the relocation before anything was released: the source keeps its writer and stays primary.
   *   1. The swap: the store is marked in `AspenHandoffs`, `IndexShard.resetEngine` replaces the primary engine by an
@@ -102,32 +105,48 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
                     listener: ActionListener[ActionResponse.Empty]): Unit =
     RecoveryClusterStateDelay.ensureClusterStateVersion[ActionResponse.Empty](request.clusterStateVersion,
       clusterService, threadPool.generic(), threadPool.getThreadContext, listener,
-      (l: ActionListener[ActionResponse.Empty]) => ActionListener.run(l, (ll: ActionListener[ActionResponse.Empty]) =>
-        val shard = indicesService.indexServiceSafe(request.shardId.getIndex).getShard(request.shardId.id)
-        val routing = shard.routingEntry()
-        if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
-          throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
-            s"${request.targetNode.descriptionWithoutAttributes}: $routing")
-        beforeRelocated(request.shardId)
-        val failed = new AtomicBoolean()
-        // `relocated` can still fail after the hand-off succeeded: its last check under the shard's mutex finds the
-        // relocation cancelled or the shard closing, puts the source back in primary mode and releases the permits.
-        // A swapped source (its store marked) then has a search engine and may have lost write.lock to the target, so
-        // it is failed here, before the reply; once only, as the hand-off's own failures already fail it
-        val outer = ll.delegateResponse((l2: ActionListener[ActionResponse.Empty], e: Exception) =>
-          if AspenHandoffs.isMarked(shard.store()) then
-            failOnce(shard, failed, "the primary relocation failed after the engine swap", e)
-          l2.onFailure(e))
-        shard.relocated(request.targetNode.getId, request.targetAllocationId,
-          (context: ReplicationTracker.PrimaryContext, handedOff: ActionListener[Void]) =>
-            handOff(task, request, shard, failed, context, handedOff),
-          outer.map((_: Void) => ActionResponse.Empty.INSTANCE))))
+      (l: ActionListener[ActionResponse.Empty]) =>
+        val timings = Timings()
+        ActionListener.run(reporting(request, timings, l), (ll: ActionListener[ActionResponse.Empty]) =>
+          val shard = indicesService.indexServiceSafe(request.shardId.getIndex).getShard(request.shardId.id)
+          val routing = shard.routingEntry()
+          if !routing.primary || !routing.relocating || routing.relocatingNodeId != request.targetNode.getId then
+            throw new IllegalStateException(s"${request.shardId}: not a primary relocating to " +
+              s"${request.targetNode.descriptionWithoutAttributes}: $routing")
+          beforeRelocated(request.shardId)
+          // Before any operation is blocked: the hand-off's own flush, under the block, then has only what arrives
+          // meanwhile left to do. A failure aborts the relocation, the source keeping its writer
+          if !skipPreFlush(request.shardId) then
+            val started = System.nanoTime()
+            shard.withEngine[Unit]:
+              case primary: AspenPrimaryEngine => primary.prepareForRelocation()
+              case other => throw new IllegalStateException(s"${shard.shardId}: cannot relocate a primary whose " +
+                s"engine is ${other.getClass.getName}, not an AspenPrimaryEngine")
+            timings.preFlush = System.nanoTime() - started
+          afterPreFlush(request.shardId)
+          val failed = new AtomicBoolean()
+          // `relocated` can still fail after the hand-off succeeded: its last check under the shard's mutex finds the
+          // relocation cancelled or the shard closing, puts the source back in primary mode and releases the permits.
+          // A swapped source (its store marked) then has a search engine and may have lost write.lock to the target, so
+          // it is failed here, before the reply; once only, as the hand-off's own failures already fail it
+          val outer = ll.delegateResponse((l2: ActionListener[ActionResponse.Empty], e: Exception) =>
+            if AspenHandoffs.isMarked(shard.store()) then
+              failOnce(shard, failed, "the primary relocation failed after the engine swap", e)
+            l2.onFailure(e))
+          timings.relocatedAt = System.nanoTime()
+          shard.relocated(request.targetNode.getId, request.targetAllocationId,
+            (context: ReplicationTracker.PrimaryContext, handedOff: ActionListener[Void]) =>
+              handOff(task, request, shard, failed, timings, context, handedOff),
+            outer.map((_: Void) => ActionResponse.Empty.INSTANCE))))
 
   /** On the source, with every operation permit held: prepares, swaps the engine, then sends the hand-off */
   private def handOff(task: Task, request: StatelessPrimaryRelocationAction.Request, shard: IndexShard,
-                      failed: AtomicBoolean, context: ReplicationTracker.PrimaryContext,
+                      failed: AtomicBoolean, timings: Timings, context: ReplicationTracker.PrimaryContext,
                       listener: ActionListener[Void]): Unit =
+    timings.permitWait = System.nanoTime() - timings.relocatedAt
     // Before the swap: a failure here aborts the relocation, and the source keeps its writer
+    beforePrepareForHandoff(request.shardId)
+    val flushStarted = System.nanoTime()
     shard.withEngine[Unit]:
       case primary: AspenPrimaryEngine => primary.prepareForHandoff()
       case other => throw new IllegalStateException(s"${shard.shardId}: cannot hand off a primary whose engine is " +
@@ -140,9 +159,12 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
         listener.onFailure(e)
     try
       val store = shard.store()
+      timings.handoffFlush = System.nanoTime() - flushStarted
+      val swapStarted = System.nanoTime()
       AspenHandoffs.mark(store)
       shard.resetEngine(_ => ())
       AspenHandoffs.confirmReleased(store)
+      timings.swap = System.nanoTime() - swapStarted
       beforeHandoff(request.shardId)
       val handoff = AspenHandoffRequest(request.recoveryId, request.shardId,
         targetInSync(context, shard.routingEntry().allocationId().getId, request.targetAllocationId),
@@ -152,9 +174,11 @@ final class TransportAspenPrimaryRelocationAction @Inject() (transportService: T
       // must not hold them for good. A timeout fails the shard as any other failure after the swap
       val timeout =
         clusterService.getClusterSettings.get(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_TIMEOUT_SETTING)
+      val sent = System.nanoTime()
+      val replied = ActionListener.runBefore(failing, () => timings.reply = System.nanoTime() - sent)
       transportService.sendChildRequest(request.targetNode, HandoffAction, handoff, task,
         TransportRequestOptions.timeout(timeout), new ActionListenerResponseHandler[ActionResponse.Empty](
-          failing.map((_: ActionResponse.Empty) =>
+          replied.map((_: ActionResponse.Empty) =>
             afterHandoffReply(request.shardId)
             (null: Void)), (_: StreamInput) => ActionResponse.Empty.INSTANCE,
           threadPool.generic()))
@@ -199,6 +223,22 @@ object TransportAspenPrimaryRelocationAction:
     */
   @volatile private[elasticsearch] var beforeRelocated: ShardId => Unit = _ => ()
 
+  /** Tests (measurement only): whether the source skips the pre-flush for the shard, as before it existed */
+  @volatile private[elasticsearch] var skipPreFlush: ShardId => Boolean = _ => false
+
+  /** Tests: the durations of a relocation's phases on the source, once its outcome is known */
+  @volatile private[elasticsearch] var onTimings: (ShardId, HandoffTimings) => Unit = (_, _) => ()
+
+  /** Tests: runs on the source after the pre-flush, before `IndexShard.relocated`; an exception aborts the relocation
+    * before anything was blocked or released
+    */
+  @volatile private[elasticsearch] var afterPreFlush: ShardId => Unit = _ => ()
+
+  /** Tests: runs on the source with every operation permit held, before `prepareForHandoff`; an exception aborts the
+    * relocation before the swap
+    */
+  @volatile private[elasticsearch] var beforePrepareForHandoff: ShardId => Unit = _ => ()
+
   /** Tests: runs on the source once the release is confirmed, before the hand-off is sent; an exception fails the
     * hand-off after the swap
     */
@@ -228,6 +268,43 @@ object TransportAspenPrimaryRelocationAction:
   @volatile private[elasticsearch] var afterStartReply: ShardId => Unit = _ => ()
 
   private val log = LogManager.getLogger(classOf[TransportAspenPrimaryRelocationAction])
+
+  /** The durations of a primary relocation's phases on its source, in nanoseconds, -1 for a phase not reached:
+    * @param preFlush `prepareForRelocation`, before anything is blocked
+    * @param permitWait from calling `IndexShard.relocated` until it holds every operation permit
+    * @param handoffFlush `prepareForHandoff`, every permit held
+    * @param swap from marking the store to confirming `write.lock` released
+    * @param reply from sending the hand-off to the target's reply
+    */
+  final case class HandoffTimings(preFlush: Long, permitWait: Long, handoffFlush: Long, swap: Long, reply: Long):
+    /** How long the index's writes were held: from `relocated` blocking new operations to the target's reply */
+    def pause: Long = Seq(permitWait, handoffFlush, swap, reply).filter(_ >= 0).sum
+
+  /** One relocation's phase durations as they are measured; see `HandoffTimings` */
+  private final class Timings:
+    @volatile var preFlush, permitWait, handoffFlush, swap, reply = -1L
+    @volatile var relocatedAt = 0L
+
+    def result: HandoffTimings = HandoffTimings(preFlush, permitWait, handoffFlush, swap, reply)
+
+  /** `listener`, logging the relocation's phase durations (debug) and handing them to `onTimings` as it completes */
+  private def reporting(request: StatelessPrimaryRelocationAction.Request, timings: Timings,
+                        listener: ActionListener[ActionResponse.Empty]): ActionListener[ActionResponse.Empty] =
+    def report(outcome: String): Unit =
+      val t = timings.result
+      if log.isDebugEnabled then
+        def show(nanos: Long) = if nanos < 0 then "-" else TimeValue.timeValueNanos(nanos).toString
+        log.debug("{}: primary relocation to {} {}: pre-flush [{}], permits [{}], hand-off flush [{}], swap [{}], " +
+          "reply [{}]", request.shardId, request.targetNode.descriptionWithoutAttributes, outcome, show(t.preFlush),
+          show(t.permitWait), show(t.handoffFlush), show(t.swap), show(t.reply))
+      onTimings(request.shardId, t)
+    new ActionListener[ActionResponse.Empty]:
+      override def onResponse(r: ActionResponse.Empty): Unit =
+        report("done")
+        listener.onResponse(r)
+      override def onFailure(e: Exception): Unit =
+        report("failed")
+        listener.onFailure(e)
 
   /** Fails `shard` for `e` unless `failed` says it already was; a failure to fail it is added to `e` */
   private def failOnce(shard: IndexShard, failed: AtomicBoolean, reason: String, e: Exception): Unit =

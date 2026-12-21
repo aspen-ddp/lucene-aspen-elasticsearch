@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 object RelocationHooks:
   /** A hook point of `TransportAspenPrimaryRelocationAction` (see each hook's scaladoc there) */
   enum Point:
-    case BeforeRelocated, BeforeHandoff, AfterHandoffReply, OnHandoffReceived, BeforeTargetOpen, AfterTargetActivated,
-      AfterStartReply
+    case BeforeRelocated, AfterPreFlush, BeforePrepareForHandoff, BeforeHandoff, AfterHandoffReply, OnHandoffReceived,
+      BeforeTargetOpen, AfterTargetActivated, AfterStartReply
 
   /** The actions registered, by hook point and index UUID */
   private val actions = new ConcurrentHashMap[(Point, String), () => Unit]()
@@ -24,6 +24,8 @@ object RelocationHooks:
     shardId => Option(actions.get((point, shardId.getIndex.getUUID))).foreach(_())
 
   Relocation.beforeRelocated = dispatch(Point.BeforeRelocated)
+  Relocation.afterPreFlush = dispatch(Point.AfterPreFlush)
+  Relocation.beforePrepareForHandoff = dispatch(Point.BeforePrepareForHandoff)
   Relocation.beforeHandoff = dispatch(Point.BeforeHandoff)
   Relocation.afterHandoffReply = dispatch(Point.AfterHandoffReply)
   Relocation.onHandoffReceived = dispatch(Point.OnHandoffReceived)

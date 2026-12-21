@@ -3,6 +3,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
 import io.github.aspen_ddp.lucene.elasticsearch.RelocationHooks.{Gate, Point}
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
+import org.elasticsearch.action.index.IndexRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.{ClusterState, ClusterStateTaskListener, SimpleBatchedExecutor}
 import org.elasticsearch.cluster.metadata.{Metadata, NodesShutdownMetadata, ProjectId, SingleNodeShutdownMetadata}
@@ -11,6 +12,8 @@ import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.Tuple
 import org.elasticsearch.index.engine.Engine
 import org.elasticsearch.index.query.QueryBuilders
+import org.elasticsearch.index.seqno.SequenceNumbers
+import org.elasticsearch.index.shard.IndexShard
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.indices.recovery.RecoveryState
 
@@ -222,6 +225,33 @@ class AspenMoveSuite extends AspenElasticsearchSuite:
       waitForSettled(cluster, "unrefreshed")
       relocatedCopyingNothing(cluster, "unrefreshed", target)
       refreshedCount(cluster, "unrefreshed") shouldBe 15
+
+  atest("the hand-off's flush under the block finds nothing indexed before the move left to commit"):
+    withAspenCluster(2): cluster =>
+      val hooks = RelocationHooks.Registrations()
+      try
+        create(cluster, "preflushed", aspenIndex(1, "index.refresh_interval" -> "-1"))
+        val source = cluster.nodeOf("preflushed", 0)
+        val target = cluster.running.find(_ != source).get
+        val bulk = cluster.client(cluster.master).prepareBulk()
+        for i <- 0 until 500 do
+          bulk.add(new IndexRequest("preflushed").id(s"$i").source(Map[String, Any]("n" -> i).asJava))
+        bulk.get(timeout).hasFailures shouldBe false
+        def committed(shard: IndexShard) =
+          shard.commitStats().getUserData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY).toLong
+        val before = shardOn(cluster, source, "preflushed")
+        committed(before) should be < before.getLocalCheckpoint
+        // (committed, processed) local checkpoints as the hand-off's flush begins, every permit held
+        val underBlock = new java.util.concurrent.atomic.AtomicReference[(Long, Long)]()
+        hooks.on(Point.BeforePrepareForHandoff, cluster, "preflushed"):
+          val shard = shardOn(cluster, source, "preflushed")
+          underBlock.set((committed(shard), shard.getLocalCheckpoint))
+        move(cluster, "preflushed", 0, source, target)
+        waitForSettled(cluster, "preflushed")
+        underBlock.get shouldBe ((499L, 499L))
+        relocatedCopyingNothing(cluster, "preflushed", target)
+        refreshedCount(cluster, "preflushed") shouldBe 500
+      finally hooks.reset()
 
   atest("a realtime get of a fresh document right after the move finds it"):
     withAspenCluster(2): cluster =>
