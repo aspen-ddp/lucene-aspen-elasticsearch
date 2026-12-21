@@ -108,12 +108,15 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
 
   /** Node `i` dies, as a crashed process would: its Aspen directories stop renewing their leases, write nothing more
     * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
-    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster
+    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster. A dead process
+    * also holds no local file: once the node is closed, its directories' mirrors are closed as its exit would
+    * (`TestAspenSystems.CrashableDirectory.exit`), so the node can start again on its data path
     */
   def crashNode(i: Int, await: Boolean = true): Unit =
     node(i)
-    systemId.foreach(id => TestAspenSystems.crash(id, nodeName(i)))
-    stopNode(i, await)
+    val crashed = systemId.toSeq.flatMap(id => TestAspenSystems.crash(id, nodeName(i)))
+    try stopNode(i, await)
+    finally crashed.foreach(_.exit())
 
   /** Waits until `index` is green, failing after `timeout` */
   def waitForGreen(index: String, timeout: FiniteDuration = TestCluster.Timeout): Unit =

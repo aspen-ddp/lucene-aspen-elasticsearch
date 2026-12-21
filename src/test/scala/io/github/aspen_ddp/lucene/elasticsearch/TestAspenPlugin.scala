@@ -292,6 +292,13 @@ object TestAspenSystems:
       crashed = true
       aspen.stopLeaseRenewal()
 
+    /** What the crashed process's exit releases on the node's disk: the directory's local mirror (its folder's lock,
+      * and lucene-aspen's one-mirror-per-folder claim in this JVM), so the node can start again on its data path.
+      * Nothing in Aspen is released: the directory stays open, its leases expiring on their own
+      */
+    def exit(): Unit =
+      aspen.localMirror.foreach(_.close())
+
     private def ensureAlive(): Unit =
       if crashed then
         throw new IOException(CrashedMessage)
