@@ -5,8 +5,10 @@ import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderMan
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentReader}
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.elasticsearch.action.support.PlainActionFuture
+import org.elasticsearch.cluster.ClusterState
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
+import org.elasticsearch.index.shard.ShardId
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 import org.scalatest.Assertion
@@ -90,11 +92,26 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         published(index)._1 shouldBe 5
       finally engine.close()
 
-  atest("the primary never skips a scheduled refresh for search idleness, so its replicas keep up"):
+  atest("a primary with a search copy never skips a scheduled refresh for search idleness, so its replicas keep up"):
     onShard(): (_, _, fixture) =>
       val engine = fixture.openEngine()
       try engine.allowSearchIdleOptimization() shouldBe false
       finally engine.close()
+
+  atest("a primary without a search copy allows search-idle; one with a search copy never does"):
+    onShard(): (_, _, fixture) =>
+      @volatile var copy = false
+      val engine = fixture.openEngine(hasSearchCopy = () => copy)
+      try
+        engine.allowSearchIdleOptimization() shouldBe true
+        copy = true
+        engine.allowSearchIdleOptimization() shouldBe false
+        copy = false
+        engine.allowSearchIdleOptimization() shouldBe true
+      finally engine.close()
+
+  atest("a shard missing from the cluster state counts as having a search copy"):
+    AspenSearchCopies.exist(ClusterState.EMPTY_STATE, new ShardId("missing", "_na_", 0)) shouldBe true
 
   atest("nothing is published before translog recovery completes"):
     onShard(): (index, _, fixture) =>

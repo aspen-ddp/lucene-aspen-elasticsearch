@@ -14,6 +14,7 @@ import org.apache.lucene.store.{Directory, FilterDirectory}
 import org.elasticsearch.index.shard.{IndexEventListener, IndexShard, ShardId, ShardPath}
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import org.elasticsearch.cluster.NamedDiff
+import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
@@ -43,7 +44,14 @@ import scala.util.Try
 class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin with ActionPlugin:
   LinkageCheck.run()
 
-  private lazy val engineFactory = AspenEngineFactory()
+  /** Primary engines go search-idle only while their shard has no assigned search copy, read from the node's applied
+    * cluster state (`createComponents` runs before any engine is made; without it, every shard counts as having one)
+    */
+  private lazy val engineFactory = AspenEngineFactory(hasSearchCopy = shardId =>
+    clusterService.forall(c => AspenSearchCopies.exist(c.state(), shardId)))
+
+  /** The node's cluster service, set by `createComponents` */
+  @volatile private var clusterService: Option[ClusterService] = None
   private lazy val translogProvider = AspenTranslogProvider()
 
   /** The node's connection to Aspen, set once by `startAspen`; `None` on a node without `aspen.client.config` */
@@ -106,6 +114,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
         (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
+    clusterService = Some(services.clusterService())
     startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())

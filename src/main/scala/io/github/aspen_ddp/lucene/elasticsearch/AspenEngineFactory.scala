@@ -3,6 +3,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.{AspenDirectory, Prewarm}
 import org.apache.lucene.store.LockObtainFailedException
 import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
+import org.elasticsearch.index.shard.ShardId
 
 /** The engine factory of a shard whose store is in Aspen: an `AspenPrimaryEngine` (Elasticsearch's `InternalEngine`,
   * publishing each refresh to Aspen), once other writers are fenced. The directory's lock token is set to the config's
@@ -20,8 +21,11 @@ import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
   * primary engine for that search engine, whose writer-mode directory it never writes through
   *
   * @param warm how primary engines warm new segments (`Prewarm.warm`; tests record the calls)
+  * @param hasSearchCopy whether a shard has an assigned search copy (`AspenSearchCopies`), asked by its primary engine
+  *   at each scheduled refresh: only without one may it go search-idle. By default every shard has one
   */
-final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm) extends EngineFactory:
+final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
+                               hasSearchCopy: ShardId => Boolean = _ => true) extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
     * replica's engine, or a handed-off primary's, is opened as is
@@ -38,4 +42,5 @@ final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm) ext
       case e: IllegalArgumentException =>
         throw new LockObtainFailedException(s"cannot set the lock token to primary term $term", e)
     config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
-    new AspenPrimaryEngine(config, warm)
+    val shardId = config.getShardId
+    new AspenPrimaryEngine(config, warm, () => hasSearchCopy(shardId))

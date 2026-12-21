@@ -130,16 +130,16 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     AspenEngineFactory().newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending; a primary engine
-    * warms through `warm`
+    * warms through `warm`, and answers whether its shard has a search copy through `hasSearchCopy`
     */
-  def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm): Engine =
-    AspenEngineFactory(warm).newReadWriteEngine(config)
+  def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true): Engine =
+    AspenEngineFactory(warm, _ => hasSearchCopy()).newReadWriteEngine(config)
 
   /** Opens an engine on the shard through `AspenEngineFactory` and recovers it from its translog, as
     * `EngineTestCase.createEngine` does; a primary engine warms through `warm`
     */
-  def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm): Engine =
-    val engine = newEngine(warm)
+  def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true): Engine =
+    val engine = newEngine(warm, hasSearchCopy)
     try
       engine.recoverFromTranslog(new TranslogHandler(mapperService), Long.MaxValue)
       engine

@@ -46,7 +46,8 @@ import scala.compiletime.uninitialized
   * @param warm warms a new reader's segments that the previous reader did not have (`Prewarm.warm`; tests record
   *             the calls)
   */
-final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Warm = Prewarm.warm)
+final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Warm = Prewarm.warm,
+                               hasSearchCopy: () => Boolean = () => true)
     extends InternalEngine(config):
 
   /** The engine's `IndexWriter`, kept by `createWriter` */
@@ -298,12 +299,16 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
   override def refreshNeeded(): Boolean =
     super.refreshNeeded() || (publishing != null && publishing.retryPending)
 
-  /** Never skips a scheduled refresh for search idleness: the primary's idleness counts only searches on the primary,
-    * while its search replicas show only what it publishes, which it does at refresh. An idle primary would leave
-    * every replica behind for good, however much they are searched. A primary with nothing new to show still skips
-    * the refresh (`refreshNeeded`)
+  /** Only while the shard has no assigned search copy (`hasSearchCopy`, `AspenSearchCopies`). The primary's idleness
+    * counts only searches on the primary, while its search replicas show only what it publishes, which it does at
+    * refresh: with one, an idle primary would leave every replica behind for good, however much they are searched, so
+    * it never skips a scheduled refresh for idleness. Without one, nothing reads its published points but its own
+    * searches, and Elasticsearch's search-idle applies as for any primary: scheduled refreshes are skipped, and the
+    * next search, `wait_for` write or explicit refresh refreshes it (a publish waiting to be retried waits with them).
+    * A search copy added later makes its next scheduled refresh run, publishing what it held back. A primary with
+    * nothing new to show still skips the refresh (`refreshNeeded`)
     */
-  override def allowSearchIdleOptimization(): Boolean = false
+  override def allowSearchIdleOptimization(): Boolean = !hasSearchCopy()
 
 object AspenPrimaryEngine:
   /** Warms a new reader's segments that the previous reader (if any) did not have, within the options' limits */
