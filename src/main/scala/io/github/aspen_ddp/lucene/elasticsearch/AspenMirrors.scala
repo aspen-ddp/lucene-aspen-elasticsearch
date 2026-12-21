@@ -126,17 +126,21 @@ object AspenMirrors:
     t)
 
   /** Deletes the leftover mirror of a shard that opens without one (a node switched from hot to warm, a closed
-    * index), best effort: never while a mirror in its folder is open in this JVM. Runs on the cluster applier thread,
-    * under the shard's `ShardLock` (so no other copy of the shard opens meanwhile), and does only one rename there:
-    * the folder moves, atomically on its file system, into the trash folder under the shard's root data path, which
-    * a background thread then empties (`sweepTrash`). A failure is logged at debug and left for the next open, or for
+    * index), best effort: never while a mirror in its folder is open in this JVM, nor once `wanted` answers false. Runs
+    * in the shard's open, on the directory factory's own threads, so possibly after the shard was closed and its
+    * `ShardLock` released: an open no longer wanted (`AspenPendingDirectory`'s flag: the shard closed or abandoned)
+    * moves nothing, as a new copy of the shard may be opening a mirror in that folder. Does one rename: the folder
+    * moves, atomically on its file system, into the trash folder under the shard's root data path, which a background
+    * thread then empties (`sweepTrash`). A failure is logged at debug and left for the next open, or for
     * Elasticsearch's removal of the shard folder
     */
-  def deleteLeftover(shardPath: ShardPath): Unit =
+  def deleteLeftover(shardPath: ShardPath, wanted: () => Boolean = () => true): Unit =
     val leftover = folder(shardPath)
     val bin = trash(shardPath.getRootDataPath)
     try
-      if inUse(leftover) then
+      if !wanted() then
+        log.debug(s"Keeping $leftover: the shard's open is no longer wanted")
+      else if inUse(leftover) then
         log.debug(s"Keeping $leftover: its mirror is open on this node")
       else if Files.exists(leftover) then
         Files.createDirectories(bin)

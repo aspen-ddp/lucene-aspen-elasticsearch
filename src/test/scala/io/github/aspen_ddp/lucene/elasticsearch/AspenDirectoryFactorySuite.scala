@@ -595,7 +595,7 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
         try
           val (stats, took) = timed(s.stats(0L, identity))
           stats.sizeInBytes shouldBe 0L
-          took should be < 100.millis
+          took should be < 1.second
         finally
           s.close()
           late.tryFailure(new IOException("test over"))

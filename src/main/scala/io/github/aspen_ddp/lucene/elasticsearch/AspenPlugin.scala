@@ -205,6 +205,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
         // As Aspen's command-line client does: gives the network the client its pool and host lookups use. Without it,
         // nothing reaches a pool other than the bootstrap pool
         network.startIoThread(client)
+        // The mirror and the factory's `hot` both come from `nodeMirror`, and must agree
         Some(new AspenNode(client, config, nodeDirectoryOptions(nodeId), release, nodeMirrorOptions)(
           using aspenContext))
       catch
@@ -233,6 +234,8 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     * thread, waiting up to `aspenConnectWait` for the node's connection; mirrored on a hot node
     */
   override def getDirectoryFactories: java.util.Map[String, IndexStorePlugin.DirectoryFactory] =
+    // `hot` and `AspenNode.mirror` both come from `nodeMirror`, and must agree: a shard registered as mirrored but
+    // opened without a mirror would keep its folder from leftover moves while open
     Collections.singletonMap[String, IndexStorePlugin.DirectoryFactory](AspenPlugin.StoreType,
       AspenDirectoryFactory(aspenNode(_), () => aspenConnection.isDefined, aspenConnectWait,
         aspenOpenDirectory, hot = () => nodeMirror.isDefined))

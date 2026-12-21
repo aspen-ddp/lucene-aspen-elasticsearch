@@ -104,7 +104,7 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
           .flatMap: n =>
             val mirror = n.mirror.filter(_ => mirrored).map(_(shardPath).copy(waitOnOpen = false))
             if mirror.isEmpty then
-              AspenMirrors.deleteLeftover(shardPath)
+              AspenMirrors.deleteLeftover(shardPath, wanted)
             else
               AspenMirrors.sweepTrash(Seq(shardPath.getRootDataPath))
             AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options.copy(mirror = mirror), mayCreate),

@@ -667,7 +667,11 @@ came from (`aspen.node.tier` or the node's roles).
   (`AspenMirrors.inUse`: a closed shard's late close, a reopened index's new copy). One daemon thread
   (`aspen-mirror-delete`) empties the trash: at node start for every node data path, and at each shard's open for its
   root data path. A failed move or delete is logged at debug and retried at the next open, or left for Elasticsearch's
-  removal of the shard folder.
+  removal of the shard folder. The move runs in the shard's open, possibly after the shard closed and released its
+  `ShardLock`, so an open no longer wanted (the shard closed or abandoned meanwhile) moves nothing.
+- **Known limitation.** A hot shard reopened on the same node while an earlier open of its folder is still pending
+  (bounded by the open timeout) fails with lucene-aspen's `MirrorInUse`, and Elasticsearch's allocation retries try
+  again.
 - **Local size.** `AspenShardDirectory.estimateSizeInBytes` is the opened `AspenDirectory`'s `localBytes` (a running
   total, downloads in flight included), found through any wrappers; 0 for a remote shard, while the open is pending or
   after it failed (stats never wait on Aspen), and for any other directory; it never throws. Elasticsearch reads it for

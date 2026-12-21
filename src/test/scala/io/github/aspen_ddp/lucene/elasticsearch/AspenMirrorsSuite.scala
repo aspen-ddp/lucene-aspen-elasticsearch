@@ -120,6 +120,16 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       eventually(timeout(Span(10, Seconds))):
         trashEntries(path) shouldBe empty
 
+  test("deleteLeftover keeps the folder of an open no longer wanted"):
+    withShardPath: path =>
+      val folder = AspenMirrors.folder(path)
+      Files.write(Files.createDirectories(folder.resolve("index-id")).resolve("file-1"), Array.fill[Byte](16)(1))
+      AspenMirrors.deleteLeftover(path, () => false)
+      assert(Files.isDirectory(folder))
+      trashEntries(path) shouldBe empty
+      AspenMirrors.deleteLeftover(path, () => true)
+      assert(!Files.exists(folder))
+
   test("deleteLeftover tolerates a shard without a mirror folder"):
     withShardPath: path =>
       AspenMirrors.deleteLeftover(path)
