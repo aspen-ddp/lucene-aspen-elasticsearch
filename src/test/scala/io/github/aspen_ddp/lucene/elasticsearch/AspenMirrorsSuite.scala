@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.lucene.MirrorOptions
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.{LogEvent, Logger}
@@ -159,6 +160,10 @@ class AspenMirrorsSuite extends AnyFunSuite with Matchers with Eventually:
       m.waitOnOpen shouldBe false
       m.showBeforeLocal shouldBe true
       m.minFreeBytes() shouldBe 50 * GiB
+      // Not the library's default (a FileStore read): Elasticsearch's Environment reads the folder's file system
+      (m.usableSpace should not be MirrorOptions.FileStoreUsableSpace)
+      Files.createDirectories(path.getDataPath)
+      m.usableSpace(os.Path(path.getDataPath)) should be > 0L
       AspenMirrors.mirrorOptions(serveFirst = false, t)(path).showBeforeLocal shouldBe false
 
   test("mirrorOptions: a file system that cannot be found gives floor 0, logged at debug"):

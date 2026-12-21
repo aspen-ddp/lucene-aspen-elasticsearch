@@ -783,11 +783,26 @@ mean that, for three reasons (as on OpenSearch):
   - `files`, read-write, `relative_path: "aspen-cache"` relative to `data`: lucene-aspen's block cache keeps its disk
     tier there (`aspen.cache.disk_size`, stage 4). Only that folder, not the whole data path. The direct-memory
     check's read of the JVM's `MaxDirectMemorySize` (through `HotSpotDiagnosticMXBean`) needs no grant: none is
-    refused at runtime.
-  Files the mirrors write under the data path are granted with stage 5, not before: each grant needs an observed or
-  documented need (`CLAUDE.md`), and `AspenPluginSuite` pins the policy. Installing the plugin lists the grants for the operator to accept. Elasticsearch accepts the policy (the load check).
+    refused at runtime;
+  - `files`, read-write, `relative_path: "indices"` relative to `data`: a hot node's mirror of a shard is the folder
+    `aspen-mirror` in the shard's folder (`data/indices/<index uuid>/<shard>/aspen-mirror`), which lucene-aspen
+    creates and writes. Observed: without it the first mirror fails with a `NotEntitledException` for a write under
+    that folder and the shard never starts. Granted on `indices` whole: the shard folders are made by Elasticsearch,
+    so the grant cannot be narrower than the folder they are in;
+  - `files`, read-write, `relative_path: "aspen-mirror-trash"` relative to `data`: a node that turns warm moves the
+    leftover mirrors of its shards there (outside every shard folder) and deletes them in the background. Observed
+    by restarting a hot node as warm in `check-plugin-aspen.sh`: a `NotEntitledException` for a write to that folder.
+  The mirror's free-space floor needs file system sizes, which `read_store_attributes` guards, an entitlement a plugin
+  cannot be granted (the policy parser does not know it: it is Elasticsearch's own, for its server modules). So the
+  plugin reads them through Elasticsearch's `Environment`: `Environment.getFileStore(...).getTotalSpace` for the
+  watermark's share of the disk (`AspenMirrors.floorBytes`), and `Environment.getUsableSpace` as the `usableSpace`
+  function of lucene-aspen's `MirrorOptions` (its default reads `FileStore.getUsableSpace` itself and is denied
+  here). The caller of the read is then Elasticsearch's server code, which is entitled; getting the `FileStore` is not
+  checked, only reading its attributes. `AspenTranslog`'s disk space check reads the same way. Installing the plugin
+  lists the grants for the operator to accept; `AspenPluginSuite` pins the policy and Elasticsearch accepts it (the
+  load check).
   They are enough at runtime: `check-plugin-aspen.sh` runs the client against a real Aspen system with entitlements
-  enforced and finds no `NotEntitledException`; quiche, epoll and zstd-jni all load.
+  enforced and finds no `NotEntitledException` (the hot tier's mirrors included); quiche, epoll and zstd-jni all load.
 - **No shading.** Elasticsearch's `lib/` holds none of the bundled libraries, where OpenSearch's held protobuf and
   reactor, which the OpenSearch plugin shades (Netty clashed in neither: both keep it in a module), so nothing is shaded
   (`build.sbt`, `shadedPackages`). zstd-jni is bundled: Elasticsearch's
@@ -809,9 +824,15 @@ mean that, for three reasons (as on OpenSearch):
   nothing created; a one-shard index with one search replica, searched with `preference=_only_nodes` on each node
   after a refresh (both find every document, no local folder); the data node, started with a block cache disk tier
   (`aspen.cache.memory_size` and `aspen.cache.disk_size` at 64 MB), has block files in `data/aspen-cache` and the
-  master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of both indices
-  through the cleaner (`aspen_deletions` and its log line). It fails on any entitlement failure and records the native
-  libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
+  master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of
+  both indices through the cleaner (`aspen_deletions` and its log line). The data node's roles are `data_hot` and
+  `data_content`, so it is hot: an index with `_tier_preference: data_hot` pinned to it by name gets an `aspen-mirror`
+  under its shard folder holding at least the bytes of the shard's segments within 30 s (a failing download, as an
+  entitlement denial causes, cannot pass as a mirror), none on the first node; its documents are found; moved to the
+  first node (`data_content`) it is found there and the hot node's mirror folder is gone within 30 s; moved back, then
+  the data node restarted with `aspen.node.tier: warm`, the index is green with its documents and the leftover mirror
+  is deleted (through the trash folder). The hot node runs with this plugin's logger at debug, for the mirror's
+  messages. It fails on any entitlement failure and records the native libraries loaded. Everything is in a scratch directory and every process is stopped on exit.
 
 ## Testing (implemented)
 

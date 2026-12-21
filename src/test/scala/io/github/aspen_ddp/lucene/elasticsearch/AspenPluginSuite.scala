@@ -32,16 +32,18 @@ class AspenPluginSuite extends AnyFunSuite:
     cls.getDeclaredConstructor().newInstance()
 
   test("the entitlement policy grants only what the plugin's libraries need"):
-    // Each grant needs an observed or documented need (CLAUDE.md): files under the data path come with what writes
-    // them, the block cache's disk tier (stage 4) and, later, the mirrors
+    // Each grant needs an observed or documented need (CLAUDE.md): the block cache's disk tier and the hot tier's
+    // mirrors and their trash, the files under the data path
     val policy = scala.io.Source.fromResource("entitlement-policy.yaml").getLines().toSeq
       .filterNot(_.trim.startsWith("#"))
     val granted = policy.collect { case s"  - $name" => name.stripSuffix(":") }
     assert(policy.contains("ALL-UNNAMED:"))
     assert(granted.toSet == Set("outbound_network", "manage_threads", "load_native_libraries", "files"))
-    // One file grant: the disk tier's folder under the data path, read-write
+    // Three file grants, read-write under the data path: the mirrors (under each shard's folder, in indices), the
+    // trash of leftover mirrors, and the disk tier's folder
     val files = policy.dropWhile(_ != "  - files:").drop(1).takeWhile(_.startsWith("    ")).map(_.trim)
-    assert(files == Seq("- relative_path: \"aspen-cache\"", "relative_to: data", "mode: read_write"))
+    val folders = Seq("indices", "aspen-mirror-trash", "aspen-cache")
+    assert(files == folders.flatMap(f => Seq(s"- relative_path: \"$f\"", "relative_to: data", "mode: read_write")))
 
   /** The plugin's engine factory and translog provider for an index of `settings` */
   private def hooks(settings: Settings) =

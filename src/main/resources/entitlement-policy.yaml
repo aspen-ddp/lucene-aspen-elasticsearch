@@ -2,12 +2,21 @@
 # Aspen's client connects out to Aspen's hosts; Aspen, Netty and Scala's global execution context start threads;
 # zstd-jni and Netty's native transports (QUIC's quiche, which Aspen's client needs, and epoll) load native libraries;
 # lucene-aspen's block cache keeps its disk tier (aspen.cache.disk_size) in aspen-cache under the data path.
-# Files the mirrors write under the data path are added with the stage that writes them
+# lucene-aspen's local mirror (hot nodes) keeps a copy of each hosted shard in aspen-mirror under the shard's data
+# path (data/indices/<index uuid>/<shard>/aspen-mirror), so it is granted under indices; a node turned warm moves the
+# leftover mirrors into aspen-mirror-trash under the data path (outside every shard folder) and deletes them there.
+# Free space is read through Elasticsearch's Environment, as read_store_attributes cannot be granted to a plugin
 ALL-UNNAMED:
   - outbound_network
   - manage_threads
   - load_native_libraries
   - files:
+    - relative_path: "indices"
+      relative_to: data
+      mode: read_write
     - relative_path: "aspen-cache"
+      relative_to: data
+      mode: read_write
+    - relative_path: "aspen-mirror-trash"
       relative_to: data
       mode: read_write

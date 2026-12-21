@@ -14,6 +14,11 @@
 #   - stops the data node and starts it again: the index green with every document, writable;
 #   - deletes the first index and its restore (the replica index is deleted where it is checked) and checks that the
 #     master deleted their Aspen indexes (aspen_deletions and the cleaner's log line);
+#   - hot tier: the data node (roles data_hot, data_content) is hot by its roles; an index with
+#     _tier_preference data_hot allocated to it gets a local mirror of its Aspen shard under its data path
+#     (aspen-mirror) holding at least the segments' bytes, none on the first node; restarting that node as warm deletes
+#     the leftover mirror; moving it to the first node (data_content, require._name) finds
+#     every document and removes the hot node's mirror folder;
 #   - fails on any entitlement failure in either node's log, and records the native libraries the node loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
 # Usage: scripts/check-plugin-aspen.sh <elasticsearch-checkout> <aspen-checkout>
@@ -137,9 +142,10 @@ start_node() { # home name http-port transport-port extra-settings...
 }
 start_node "$scratch/es" check-node "$port" "$transport" > "$scratch/es.out" 2>&1 &
 es_pid=$!
+second_tier=() # extra settings for the second node's next start (aspen.node.tier), none: its roles make it hot
 start_second() {
-  start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data \
-    -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
+  start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data_hot,data_content \
+    "${second_tier[@]}" -Elogger.io.github.aspen_ddp.lucene.elasticsearch=debug -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
   es2_pid=$!
 }
 start_second
@@ -286,6 +292,86 @@ no_local_folders "$rep_uuid" || fail "a local index or translog folder exists af
 echo "The primary of index $rep_uuid moved from $from_node to $to_node: green, both nodes find all 11 documents," \
   "writable, 0 files and 0 bytes recovered"
 curl -s --max-time 60 -XDELETE "$h/aspen-replicas" | grep -q '"acknowledged":true' || fail "deleting the replica index"
+
+# Hot tier: the data node's roles make it hot, so a shard of an index preferring data_hot is allocated there and mirrored
+# in a folder of its shard path; the first node (default roles, so warm) keeps none. Moving the index to the first
+# node (data_content, pinned by name) reopens it there from Aspen, and the hot node's mirror folder goes
+curl -s --max-time 120 -XPUT "$h/aspen-hot" "${json[@]}" \
+  -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":1,"number_of_replicas":0,
+       "index.routing.allocation.include._tier_preference":"data_hot",
+       "index.routing.allocation.require._name":"check-node-2"}}' > "$scratch/create-hot.out"
+grep -q '"acknowledged":true' "$scratch/create-hot.out" || { cat "$scratch/create-hot.out"; fail "creating the hot index"; }
+green aspen-hot || fail "the hot index did not go green"
+hot_uuid="$(uuid_of aspen-hot)"
+[ -n "$hot_uuid" ] || fail "no index UUID in the hot index's settings"
+[ "$(curl -s "$h/_cat/shards/aspen-hot?h=node" | tr -d ' \n')" = "check-node-2" ] \
+  || fail "the hot index's shard is not on the hot node, check-node-2"
+hbulk=""
+for i in $(seq 1 10); do hbulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"msg":"hot aspen '"$i"'"}'$'\n'; done
+curl -s --max-time 60 -XPOST "$h/aspen-hot/_bulk?refresh=true" -H 'Content-Type: application/x-ndjson' \
+  --data-binary "$hbulk" | grep -q '"errors":false' || fail "bulk indexing into the hot index"
+hot_mirror="$scratch/es2/data/indices/$hot_uuid/0/aspen-mirror"
+# The mirror is complete when it holds at least the bytes of the shard's segments (its files are named by id: the
+# manifest and mirror.lock are not index data), so failing downloads cannot pass for a mirror
+mirror_bytes() { find "$hot_mirror" -type f ! -name manifest ! -name mirror.lock -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+segment_bytes="$(curl -s "$h/_cat/segments/aspen-hot?h=size&bytes=b" | awk '{s+=$1} END{print s+0}')"
+[ "$segment_bytes" -gt 0 ] || fail "the hot index reports no segment bytes"
+mirrored=0
+for _ in $(seq 1 30); do
+  if [ "$(mirror_bytes)" -ge "$segment_bytes" ]; then mirrored=1; break; fi
+  sleep 1
+done
+[ "$mirrored" -eq 1 ] || { find "$scratch/es2/data/indices/$hot_uuid" 2>/dev/null; \
+  fail "the mirror under $hot_mirror holds $(mirror_bytes) bytes, less than the shard's $segment_bytes segment bytes"; }
+! find "$scratch/es/data" -name aspen-mirror | grep -q . || fail "the first node has an aspen-mirror folder"
+[ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents"
+echo "Hot index $hot_uuid: its shard on check-node-2 is mirrored ($(mirror_bytes) of $segment_bytes segment bytes);" \
+  "the first node has no mirror"
+# The move back: data_content on the first node (default roles hold every data tier, so it is eligible). The node
+# `data` role is a member of every tier, so the first node would also take the shard on data_hot: both phases pin by name
+curl -s --max-time 60 -XPUT "$h/aspen-hot/_settings" "${json[@]}" \
+  -d '{"index.routing.allocation.include._tier_preference":"data_content",
+       "index.routing.allocation.require._name":"check-node"}' \
+  | grep -q '"acknowledged":true' || fail "moving the hot index to data_content"
+moved=0
+for _ in $(seq 1 30); do
+  if [ "$(curl -s "$h/_cat/shards/aspen-hot?h=state,node" | tr -s ' ' | sed 's/ *$//')" = "STARTED check-node" ] \
+    && [ ! -e "$hot_mirror" ]; then moved=1; break; fi
+  sleep 1
+done
+[ "$moved" -eq 1 ] || { curl -s "$h/_cat/shards/aspen-hot?h=state,node"; ls "$scratch/es2/data/indices/$hot_uuid/0" 2>&1; \
+  fail "the hot index did not move to check-node with its mirror folder removed within 30 s"; }
+green aspen-hot || fail "the hot index did not go green after its move"
+[ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents after the move"
+echo "The hot index moved to check-node: 10 documents, and the hot node's mirror folder is gone"
+# A node that turns warm deletes the leftover mirrors of its shards (moved into the trash folder under its data path,
+# then deleted): pin the index back to the hot node, mirrored there again, then restart that node as a warm one
+curl -s --max-time 60 -XPUT "$h/aspen-hot/_settings" "${json[@]}" \
+  -d '{"index.routing.allocation.include._tier_preference":"data_hot",
+       "index.routing.allocation.require._name":"check-node-2"}' \
+  | grep -q '"acknowledged":true' || fail "moving the hot index back to the hot node"
+mirrored=0
+for _ in $(seq 1 60); do
+  if [ -n "$(find "$hot_mirror" -type f -print -quit 2>/dev/null)" ] && green aspen-hot; then mirrored=1; break; fi
+  sleep 1
+done
+[ "$mirrored" -eq 1 ] || fail "the hot index is not mirrored again on the hot node"
+stop "$es2_pid"
+es2_pid=""
+second_tier=(-Easpen.node.tier=warm)
+start_second
+two_nodes || fail "the data node did not rejoin as a warm node"
+green aspen-hot || fail "the hot index did not go green on the node turned warm"
+[ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents on the node turned warm"
+gone=0
+for _ in $(seq 1 30); do
+  if [ ! -e "$hot_mirror" ]; then gone=1; break; fi
+  sleep 1
+done
+[ "$gone" -eq 1 ] || fail "the node turned warm kept its leftover mirror $hot_mirror"
+echo "The data node restarted as warm: the hot index green, 10 documents, its leftover mirror deleted"
+curl -s --max-time 60 -XDELETE "$h/aspen-hot" | grep -q '"acknowledged":true' || fail "deleting the hot index"
+second_tier=()
 
 # A snapshot reads the primaries' commits from Aspen through Elasticsearch's own snapshot code
 curl -s --max-time 30 -XPUT "$h/_snapshot/check-repo" "${json[@]}" \

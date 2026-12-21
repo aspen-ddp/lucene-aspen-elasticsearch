@@ -77,7 +77,8 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    between tiers with Elasticsearch's data-tier allocation and ILM as copy-free relocations, and disk accounting
    through ByteSizeDirectory. The stage's spec decides whether aspen.node.tier defaults from the node's data-tier
    roles.
-   Needs from lucene-aspen: nothing new expected.
+   Needs from lucene-aspen: MirrorOptions' minFreeBytes and usableSpace (the free-space floor and where usable space
+   is read: Elasticsearch's Environment, as a plugin cannot be granted read_store_attributes).
 
 Later:
 

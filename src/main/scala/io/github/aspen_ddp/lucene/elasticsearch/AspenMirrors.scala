@@ -6,6 +6,7 @@ import org.apache.lucene.store.{AlreadyClosedException, Directory}
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import org.elasticsearch.common.unit.ByteSizeValue
 import org.elasticsearch.core.IOUtils
+import org.elasticsearch.env.Environment
 import org.elasticsearch.index.shard.ShardPath
 
 import java.lang.ref.WeakReference
@@ -53,15 +54,17 @@ object AspenMirrors:
   /** A hot node's mirror of the shard at `shardPath`: under its shard folder, opening without waiting for downloads
     * (`newDirectory` runs on the cluster applier thread), showing new commits before they are local when
     * `serveFirst`, and keeping `floorBytes` of `thresholds` free on the shard's file system, read at each check. If
-    * that file system cannot be found the floor is 0 until it can
+    * that file system cannot be found the floor is 0 until it can. The file system is read through `Environment`'s
+    * `getFileStore`, and the usable space through `Environment.getUsableSpace`: Elasticsearch's own entitlements cover both (a plugin cannot be
+    * granted `read_store_attributes`, which the library's own `FileStore` reads would need)
     */
   def mirrorOptions(serveFirst: Boolean, thresholds: DiskThresholdSettings)(shardPath: ShardPath): MirrorOptions =
     val dataPath = shardPath.getDataPath
-    @volatile var store: Option[FileStore] = Try(Files.getFileStore(dataPath)).toOption
+    @volatile var store: Option[FileStore] = Try(Environment.getFileStore(dataPath)).toOption
     val floor = () =>
       try
         val s = store.getOrElse:
-          val found = Files.getFileStore(dataPath)
+          val found = Environment.getFileStore(dataPath)
           store = Some(found)
           found
         floorBytes(thresholds, s)
@@ -69,8 +72,9 @@ object AspenMirrors:
         case NonFatal(e) =>
           log.debug(s"No free-space floor for the mirror under $dataPath: its file system is unknown", e)
           0L
+    val usable: os.Path => Long = p => Environment.getUsableSpace(p.toNIO)
     MirrorOptions(os.Path(folder(shardPath).toAbsolutePath), waitOnOpen = false, showBeforeLocal = serveFirst,
-      minFreeBytes = floor)
+      minFreeBytes = floor, usableSpace = usable)
 
   /** A mirrored directory this JVM opened, or is opening: in use until its open fails, or the directory it opened is
     * closed (or collected)
