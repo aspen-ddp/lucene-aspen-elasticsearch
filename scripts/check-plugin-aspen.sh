@@ -9,16 +9,17 @@
 #     block cache disk tier (aspen.cache.disk_size), has block files in data/aspen-cache, and the master none;
 #   - moves that index's primary to the other node (a reroute move): green, every document on both nodes, writable,
 #     and the move, the index's only recovery then, is a peer recovery that copied 0 files and 0 bytes;
+#   - hot tier, in this order: the data node (roles data_hot, data_content) is hot by its roles; an index with
+#     _tier_preference data_hot allocated to it gets a local mirror of its Aspen shard under its data path
+#     (aspen-mirror) holding every file of the shard, whole, and the first node none; moving the index to the first
+#     node (data_content, require._name) finds every document and removes the hot node's mirror folder; moving it
+#     back mirrors it there again; restarting that node as warm (aspen.node.tier) keeps the index green with every
+#     document and deletes the leftover mirror; the hot index is then deleted;
 #   - snapshots the first index into a file system repository and restores it under a new name: green, store type
 #     aspen, every document, writable; a restore changing its store type is refused, creating nothing;
 #   - stops the data node and starts it again: the index green with every document, writable;
 #   - deletes the first index and its restore (the replica index is deleted where it is checked) and checks that the
 #     master deleted their Aspen indexes (aspen_deletions and the cleaner's log line);
-#   - hot tier: the data node (roles data_hot, data_content) is hot by its roles; an index with
-#     _tier_preference data_hot allocated to it gets a local mirror of its Aspen shard under its data path
-#     (aspen-mirror) holding at least the segments' bytes, none on the first node; restarting that node as warm deletes
-#     the leftover mirror; moving it to the first node (data_content, require._name) finds
-#     every document and removes the hot node's mirror folder;
 #   - fails on any entitlement failure in either node's log, and records the native libraries the node loaded.
 # Everything lives in a scratch directory under $TMPDIR (or /tmp), removed on exit; every process is stopped on exit.
 # Usage: scripts/check-plugin-aspen.sh <elasticsearch-checkout> <aspen-checkout>

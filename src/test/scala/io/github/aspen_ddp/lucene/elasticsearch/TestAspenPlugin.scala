@@ -294,7 +294,9 @@ object TestAspenSystems:
 
     /** What the crashed process's exit releases on the node's disk: the directory's local mirror (its folder's lock,
       * and lucene-aspen's one-mirror-per-folder claim in this JVM), so the node can start again on its data path.
-      * Nothing in Aspen is released: the directory stays open, its leases expiring on their own
+      * Nothing in Aspen is released: the directory stays open, its leases expiring on their own. Closing the mirror
+      * also deletes its in-flight partial downloads, which a real crash leaves behind: lucene-aspen's own tests and the
+      * real-system restart in `scripts/check-plugin-aspen.sh` cover those
       */
     def exit(): Unit =
       aspen.localMirror.foreach(_.close())

@@ -13,18 +13,19 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** ten changes are implemented (sections 4 to 13); the others are planned, in the stages of
-`docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md`. Each stage adds its sections here as it
-builds them. Stage 4 (caches and warming) needed no change: the primary's warming hooks into
-`InternalEngine`'s reference managers through `getReferenceManager`, which is `protected final`, and the
-external manager refreshes the internal one on the same thread; the cache's direct-memory check reads the JVM's
-`MaxDirectMemorySize` from the JDK (`HotSpotDiagnosticMXBean`), as `JvmInfo` does, since `JvmInfo.Mem` has no getter
-for it. A getter there would be a reasonable upstream addition, but nothing here needs it. Stage 5 (hot and warm tiers) needed no change either: a hot shard's local bytes reach
+**Status:** eleven changes are implemented (sections 4 to 14), and all five stages of
+`docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
+stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
+warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
+`getReferenceManager`, which is `protected final`, and the external manager refreshes the internal one on the same
+thread; the cache's direct-memory check reads the JVM's `MaxDirectMemorySize` from the JDK (`HotSpotDiagnosticMXBean`),
+as `JvmInfo` does, since `JvmInfo.Mem` has no getter for it. A getter there would be a reasonable upstream addition, but
+nothing here needs it. Stage 5 (hot and warm tiers) needed no change either: a hot shard's local bytes reach
 Elasticsearch's disk accounting through `ByteSizeDirectory` (the store stats and `ClusterInfo` read the directory's
 `estimateSizeInBytes`), the serve-first-off wait sits in the plugin's own recovery actions, and the mirror's free-space
 reads go through `Environment`. One gap a fork change could close is not closed: `ExpectedShardSizeEstimator` sizes a
-shard moving from a warm node to a hot one by its source copy's local size, 0, never the data-set size (Design.md,
-"Hot and warm tiers", "Local size").
+shard moving from a warm node to a hot one by its source copy's local size, 0, never the data-set size (Design.md, "Hot
+and warm tiers", "Local size").
 
 ## Contents
 
@@ -103,8 +104,8 @@ extension points.
 | [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies) | implemented (`Refresh search copies after wait_for writes`, stage 3) | `PostWriteRefresh` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary) | implemented (`Relocate shared-store primaries copy-free`, stage 3) | `IndexStorePlugin.DirectoryFactory`, `Store`, `IndexService`, `PeerRecoveryTargetService` |
-| Search replicas kept serving during primary loss | planned, stage 3, conditional | `RoutingNodes` |
-| Non-blocking engine reset | planned, stage 3, probably unneeded | `IndexShard` |
+| Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
+| Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
 ## 4. MockNode without ESTestCase
 

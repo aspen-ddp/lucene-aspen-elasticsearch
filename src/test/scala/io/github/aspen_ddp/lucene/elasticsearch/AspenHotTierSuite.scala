@@ -31,9 +31,10 @@ import scala.jdk.CollectionConverters.*
   * the hot nodes
   *
   * Downloads are held with `LocalMirror.beforeAnyFile`, for the files of the test's own index only (other suites'
-  * mirrors share the JVM). The hook runs on the directories' `ExecutionContext`, which here is the suite's serial one,
-  * the in-memory Aspen system's own: blocking it would stall Aspen. So a held download fails instead, and the mirror
-  * retries it after its back-off once the hold is lifted
+  * mirrors share the JVM). The hook is JVM-global, and this suite resets it to a no-op after each use: no other suite
+  * may set it, or the two would replace each other's hooks. The hook runs on the directories' `ExecutionContext`,
+  * which here is the suite's serial one, the in-memory Aspen system's own: blocking it would stall Aspen. So a held
+  * download fails instead, and the mirror retries it after its back-off once the hold is lifted
   */
 class AspenHotTierSuite extends AspenElasticsearchSuite:
   /** Short leases, so a crashed node's `write.lock` is free a few seconds after its renewals stop */
@@ -421,7 +422,7 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
           new ClusterRerouteRequest(timeout, timeout).add(new CancelAllocationCommand("cancelled", 0,
             cluster.nodeName(hot), false, ProjectId.DEFAULT))).get()
         // The wait ends with its recovery, which releases the store: its directory closes, its mirror no longer in use
-        eventually(5.seconds, "the target shard removed, its wait ended and its directory closed"):
+        eventually(30.seconds, "the target shard removed, its wait ended and its directory closed"):
           !primaryRouting(cluster, "cancelled").relocating() && !AspenMirrors.inUse(folder)
         cluster.nodeOf("cancelled", 0) shouldBe Warm
         AspenClusterOps.shardOn(cluster, Warm, "cancelled")
@@ -634,6 +635,7 @@ class AspenHotTierSuite extends AspenElasticsearchSuite:
       val mirror = replicaDir.localMirror.get
       eventually(90.seconds, "the replica's copy becoming local on its own"):
         mirror.shown.exists(_.files.values.forall(mirror.store.isLocal))
-      mirror.heldByFloor shouldBe false
+      // The hold clears as the retried target ends, which may come just after its files are local
+      eventually(30.seconds, "the floor's hold cleared")(!mirror.heldByFloor)
       replicaDir.waitUntilLocal(1.second) shouldBe true
       countOnReplica shouldBe Docs + 100

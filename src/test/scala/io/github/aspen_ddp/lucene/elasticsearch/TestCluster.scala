@@ -110,7 +110,9 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
     * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
     * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster. A dead process
     * also holds no local file: once the node is closed, its directories' mirrors are closed as its exit would
-    * (`TestAspenSystems.CrashableDirectory.exit`), so the node can start again on its data path
+    * (`TestAspenSystems.CrashableDirectory.exit`), so the node can start again on its data path. Unlike a real crash,
+    * that close deletes the mirrors' in-flight partial downloads; lucene-aspen's tests and the real-system restart
+    * cover those
     */
   def crashNode(i: Int, await: Boolean = true): Unit =
     node(i)
