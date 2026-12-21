@@ -12,7 +12,7 @@ enhancement that anyone can use, and runs on a fork of Elasticsearch whose chang
 points, meant to be proposed upstream. [The fork's design guide](docs/ElasticsearchForkDesign.md) explains each of them
 for reviewers; [the design document](docs/Design.md) describes what is built, its constraints and packaging.
 
-**Status:** stage 4 of 5. An index created with `index.aspen.enabled: true` keeps each shard's Lucene index and
+**Status:** all five stages are built. An index created with `index.aspen.enabled: true` keeps each shard's Lucene index and
 translog in Aspen, with no local shard files: the `aspen` store, one Aspen client per node, restarts and lost nodes
 recovered from Aspen at once, deletion of the Aspen indexes with their index, snapshots and restores, tested in
 process and against a real Aspen system (`scripts/check-plugin-aspen.sh`). Stage 3's copy-free search replicas are
@@ -20,9 +20,14 @@ built: each replica opens its primary's Aspen index in place, copying nothing, a
 copy-free primary relocations: a primary moves (a reroute, an exclusion, a rebalance) by handing its writer role to
 the target, which opens the same Aspen index and copies nothing. Stage 4's caches and warming are built: a node's
 block cache (`aspen.cache.memory_size`, and an optional disk tier, `aspen.cache.disk_size`) and primaries warming new
-segments before searches see them, as replicas do (`aspen.prewarm.*`). The stage still to come: hot and warm tiers
-([Todo.txt](Todo.txt)). Everything below the next heading describes what those stages build, the same as
-lucene-aspen-opensearch offers on OpenSearch today.
+segments before searches see them, as replicas do (`aspen.prewarm.*`). Stage 5's hot and warm tiers are built: a node is hot or warm (`aspen.node.tier`, which
+defaults from its data-tier roles: `data_hot` without `data` is hot, anything else warm). A hot node keeps a local
+mirror of each Aspen shard it hosts, under the shard's folder, serving at once while it fills (`aspen.mirror.serve_first`;
+set off, new hot copies wait for their download, up to `aspen.mirror.wait_timeout`: a preference, not a guarantee), and
+counts it in Elasticsearch's disk accounting; a warm node reads from Aspen through the block cache. An index moves
+between tiers by `_tier_preference` (ILM's `migrate`) as an ordinary copy-free relocation. A hot node needs local disk
+for its shards' full size, below the high watermark. What is still to come is in [Todo.txt](Todo.txt). Everything below
+the next heading describes what those stages build, the same as lucene-aspen-opensearch offers on OpenSearch today.
 
 ## Why this exists
 

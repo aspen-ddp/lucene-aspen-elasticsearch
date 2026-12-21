@@ -6,7 +6,10 @@ yet built are marked **planned**. The dated specs in `docs/superpowers/specs/` r
 they and this document differ, this document and the code are current. The changes it needs on the Elasticsearch fork
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
-**Status:** stages 0 to 4 of 5 are implemented. Stage 4
+**Status:** all five stages are implemented. Stage 5
+(`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`, see "Hot and warm tiers"): hot nodes mirror their shards locally,
+serving first, with the mirror counted in disk accounting; it needed no fork change, and one general option from
+lucene-aspen (`MirrorOptions.usableSpace`, below). Stage 4
 (`docs/superpowers/specs/2026-12-20-caches-and-warming-design.md`, see "Caches and warming"): node settings for the
 block cache and its disk tier, and primaries warming new segments as replicas do, with no fork change. Stage 3's copy-free search replicas
 (`docs/superpowers/specs/2026-12-18-search-replicas-design.md`: fork changes 10 to 13 of the fork guide, the search
@@ -60,7 +63,9 @@ How Elasticsearch's model maps onto the OpenSearch plugin's:
 | copy-free replica recovery | a shared-store recovery source | a handler for `StatelessUnpromotableRelocationAction` |
 | copy-free primary relocation | `IndexShard.relocated` changes | `TransportAspenPrimaryRelocationAction`, a handler for `StatelessPrimaryRelocationAction` (fork: for a searchable primary too) |
 | lost primary on any node | `index.shared_store.allocate_lost_primary` | an `ExistingShardsAllocator` named `aspen`, chosen per index |
-| local size for disk accounting | `StoreStats` local size | `ByteSizeDirectory` (local size and data-set size) |
+| local size for disk accounting | `StoreStats` local size | `ByteSizeDirectory` (local size and data-set size); no fork change |
+| a node's tier | `aspen.node.tier`, default warm | `aspen.node.tier`, defaulting from the node's data-tier roles; an index moves between tiers by `_tier_preference` (ILM's `migrate`), as an ordinary copy-free relocation |
+| serve-first off: new hot copies wait for their download | an `IndexEventListener` | a wait in the plugin's two recovery actions (`AspenServeFirstWait`) |
 | translog without local files | the `TranslogProvider` | the same, added to this fork |
 | writer failover in seconds | takeovers ordered by primary term | the same: Elasticsearch raises the primary term whenever a primary is initialized |
 
@@ -346,7 +351,7 @@ explains each in full.
   change the primary's live index. Before the local lock, Aspen refused such a writer at `write.lock`; now the directory
   refuses it at its first write (tested in `AspenDirectoryFactorySuite`).
 - **Caches and warming (implemented, stage 4: see "Caches and warming"); hot and warm tiers with disk accounting
-  (stage 5, in progress: see "Hot and warm tiers").**
+  (implemented, stage 5: see "Hot and warm tiers").**
 
 ## The translog (implemented, stage 1)
 
@@ -622,12 +627,14 @@ refresh adds before searches see them. The decisions are in `docs/superpowers/sp
   timeout is reached only when Aspen itself is slow. Flushes, realtime gets, recoveries and a hand-off's refreshes
   never wait for a warm.
 
-## Hot and warm tiers (stage 5, in progress)
+## Hot and warm tiers (implemented, stage 5)
 
 Ported from lucene-aspen-opensearch; the decisions are in `docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`.
 A hot node keeps a local mirror of the shards it hosts, a warm node reads from Aspen through the block cache. **The
-settings, the mirror's folder, leftovers, local size and serve-first off (the wait of new hot copies) are
-implemented.**
+settings, the mirror's folder, leftovers, local size, serve-first off (the wait of new hot copies) and the tests are
+implemented**, with no fork change. lucene-aspen gained one general option for it, `MirrorOptions.usableSpace` (its
+commit `9f1ada2`: where usable space is read; "Packaging" says why), which the spec did not expect. An index is placed
+on a tier by Elasticsearch's own allocation, as below.
 
 - `aspen.node.tier` (`hot` or `warm`; any other value fails node startup). Unset, the tier comes from the node's roles
   (`DiscoveryNode.getRolesFromSettings`): hot when they include `data_hot` and none of `data`, `data_warm`,
@@ -678,9 +685,18 @@ came from (`aspen.node.tier` or the node's roles).
   total, downloads in flight included), found through any wrappers; 0 for a remote shard, while the open is pending or
   after it failed (stats never wait on Aspen), and for any other directory; it never throws. Elasticsearch reads it for
   store stats and `ClusterInfo`'s shard sizes, so `DiskThresholdDecider` sees a hot node's real use, with no fork change.
-  The data-set size stays the index's size. Known gap, as on OpenSearch: a shard moving from a warm node to a hot one is
-  charged its source copy's local size, 0, so the decider admits it without counting its download; the floor keeps the
-  node safe, and the decider sees the real size once it is local.
+  The data-set size stays the index's size.
+- **Known limitation: a warm-to-hot move is under-charged.** A shard moving from a warm node to a hot one is charged
+  its source copy's local size, 0, so `DiskThresholdDecider` admits it without counting its download; the floor keeps
+  the node safe, and the decider sees the real size once it is local. Checked against the fork whether the gap can
+  close without a fork change: it cannot. `DiskThresholdDecider` sizes a moving or initializing shard with
+  `ExpectedShardSizeEstimator.getExpectedShardSize`, which for a peer recovery (and a relocation) asks `ClusterInfo`
+  for `getShardSize(shardId, primary)`, the copy's `shardSizes` entry, and only falls back to the primary's size when
+  the replica has none (a 0 is an entry). `InternalClusterInfoService` fills `shardSizes` from the store stats'
+  `sizeInBytes` (the local size, so 0 on a warm node), and the data-set size it also collects (`shardDataSetSizes`) is
+  read by neither the estimator nor the decider. The plugin has no hook between the two: the only ways are to report
+  the data-set size as the local size (which would make a warm node count bytes it does not hold) or a fork change to
+  the estimator, so the gap stands, documented, as on OpenSearch.
 
 **Serve-first off (implemented).** With `aspen.mirror.serve_first: false` a hot node opens its mirrors with
 `showBeforeLocal = false`, and every peer recovery target of an open Aspen index there (a new replica, or a relocation
@@ -748,6 +764,61 @@ mean that, for three reasons (as on OpenSearch):
   nothing, so a wait of up to 20 minutes would turn a failover of seconds into an outage. Only new replicas and
   relocation targets wait, as the existing copy keeps serving meanwhile; only the moment the new copy takes over is
   delayed.
+
+### Moving between tiers, and ILM
+
+A node's tier is its own; an index moves between tiers by Elasticsearch's allocation, and every such move is stage 3's
+copy-free relocation: `index.routing.allocation.include._tier_preference` (the setting is in the server; its
+enforcement, `DataTierAllocationDecider`, is x-pack, so it is not in the in-process tests, which move indices with
+allocation filters, `include._name` and `require._name`; `check-plugin-aspen.sh` moves by `_tier_preference`, and by
+`require._name` too, as a node with the `data` role matches every tier), ILM's `migrate`, allocation filters, a reroute. Warm to hot:
+the target serves at once and its mirror fills, one full download per hot copy. Hot to warm: the source's shard folder,
+mirror included, is deleted once the shard is active on the target. A moved-away shard whose download is still running
+stops writing at its close, and Elasticsearch then removes the folder.
+
+- `migrate` (implicit in every phase after hot) rewrites `_tier_preference`, so it moves the index as above; ILM
+  itself is x-pack and not run by any test here. Its actions that act on the index through Elasticsearch's own APIs
+  (`forcemerge`, `readonly`, `rollover`, `delete`) are not affected by the store.
+- **ILM steps that stall on Aspen indices.** `shrink` is refused for Aspen indices (stage 2's refusal of a shrink, split
+  or clone: `Todo.txt` item 8), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
+  Aspen index. A policy using either stalls at that step. They are documented, not refused: leave them out of the
+  policies of Aspen indices. Cold and frozen nodes are warm for Aspen shards (nothing but hot mirrors).
+
+### Operational requirements
+
+- A hot node needs local disk for the full size of every Aspen shard it hosts (the mirror holds a whole copy), below
+  the high disk watermark: the mirror stops downloading at that watermark's free-space floor (best effort), the
+  shard then serves what is not local from Aspen, and Elasticsearch's own watermarks, now seeing the mirror's bytes,
+  are the backstop.
+- Give hot nodes the role `data_hot` without `data` (and without `data_warm`, `data_cold`, `data_frozen`); `data_content`
+  may stay. A node with the default roles carries `data` and is warm; `aspen.node.tier: hot` makes it hot anyway.
+- The mirror needs Linux (lucene-aspen's mirror mode) and one mirror directory per shard folder per JVM.
+- The entitlements are relative to the node's data path (see "Packaging"); a custom `index.data_path` outside it is not
+  covered by them, and not checked against a real system (in process, a custom data path's mirror and leftover are
+  tested, entitlements not being enforced there).
+
+### Tests (stage 5)
+
+- `AspenHotTierSuite` (the in-process cluster, two hot nodes, one by role and one by `aspen.node.tier` over warm roles,
+  and one warm): a hot shard mirrors under its shard folder and a warm one does not; warm to hot hands off without
+  waiting and its reads end local; hot to warm and index deletion remove the mirror folder, a move mid-download
+  included; a restarted hot node reuses its files; a node restarted from hot to warm deletes its leftover mirror; the
+  cluster info records a mirrored shard's local size; serve-first off: a relocation hands off only once the copy is
+  local, a primary relocation's wait happens before the source swaps, a cancelled relocation ends its wait, the copy
+  serves at the limit with a warning, the wait follows a dynamic update of `indices.recovery.recovery_activity_timeout`,
+  a lost primary's placement is never delayed, a primary placed while the newest commit's download is held keeps every
+  acknowledged write, and a hot replica whose downloads the floor holds keeps showing new writes.
+- `AspenNodeSettingsSuite`: the tier from the node's roles (`data_hot`, `data_hot` with `data_content`: hot; default
+  roles, `data_warm`, `data_content`: warm), the setting overriding both ways, an invalid value refused, the mirror
+  settings' defaults, `effectiveWait`, and the settings reported on a node without a client.
+- `AspenMirrorsSuite` (the folder, the floor from each watermark form and its dynamic update, leftovers moved to the
+  trash and never while a mirror is open or opening, the sweep, a custom data path), `AspenServeFirstWaitSuite` (which
+  recoveries wait, the warning, no thread held, a rejected step) and `AspenDirectoryFactorySuite` (a hot shard's open
+  returns while its download is held, closed indices and warm nodes open remote, `estimateSizeInBytes` through the
+  store's wrappers and 0 while the open is pending).
+- `scripts/check-plugin-aspen.sh`: the hot node's mirror holds every file of the shard whole, within 30 s, with
+  entitlements enforced; the moves by `_tier_preference` and back; the restart as warm deleting the leftover. It is
+  where the two entitlements above were observed. ILM itself is x-pack and is in neither test.
 
 ## Constraints
 
@@ -924,4 +995,4 @@ the test system).
 
 ## Open work
 
-`Todo.txt` lists the stages still to build and the later items, in order.
+`Todo.txt` lists the later items, in order (all five stages are built).

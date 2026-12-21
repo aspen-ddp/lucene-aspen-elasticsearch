@@ -19,7 +19,12 @@ builds them. Stage 4 (caches and warming) needed no change: the primary's warmin
 `InternalEngine`'s reference managers through `getReferenceManager`, which is `protected final`, and the
 external manager refreshes the internal one on the same thread; the cache's direct-memory check reads the JVM's
 `MaxDirectMemorySize` from the JDK (`HotSpotDiagnosticMXBean`), as `JvmInfo` does, since `JvmInfo.Mem` has no getter
-for it. A getter there would be a reasonable upstream addition, but nothing here needs it.
+for it. A getter there would be a reasonable upstream addition, but nothing here needs it. Stage 5 (hot and warm tiers) needed no change either: a hot shard's local bytes reach
+Elasticsearch's disk accounting through `ByteSizeDirectory` (the store stats and `ClusterInfo` read the directory's
+`estimateSizeInBytes`), the serve-first-off wait sits in the plugin's own recovery actions, and the mirror's free-space
+reads go through `Environment`. One gap a fork change could close is not closed: `ExpectedShardSizeEstimator` sizes a
+shard moving from a warm node to a hot one by its source copy's local size, 0, never the data-set size (Design.md,
+"Hot and warm tiers", "Local size").
 
 ## Contents
 

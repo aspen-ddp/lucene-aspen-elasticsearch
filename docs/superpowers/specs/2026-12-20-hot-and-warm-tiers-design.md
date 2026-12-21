@@ -1,6 +1,14 @@
 # Hot and warm tiers: mirrored shards on hot nodes (stage 5)
 
-**Status:** designed, not built. `Todo.txt` item 5.
+**Status:** implemented (`Todo.txt` item 5). `docs/Design.md`, "Hot and warm tiers", is current. Differences from this
+text: lucene-aspen gained one option (`MirrorOptions.usableSpace`, its commit `9f1ada2`), because Elasticsearch does not
+let a plugin read file-system space (`read_store_attributes` cannot be granted), so the plugin reads it through
+`Environment`; the entitlements are `files` on `indices` and `aspen-mirror-trash` (read-write, relative to `data`); the
+serve-first-off wait sits in the plugin's two recovery actions, and with it off a `refresh=wait_for` write waits for hot
+replicas' downloads; Elasticsearch never promotes search replicas, so "promotion" is a lost primary placed again;
+in-process tests move indices with allocation filters (`DataTierAllocationDecider` is x-pack), and the check script by
+`_tier_preference` and `require._name`; the warm-to-hot under-charge was checked and cannot be closed without a fork
+change.
 
 ## Intent
 
