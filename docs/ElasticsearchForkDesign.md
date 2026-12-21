@@ -43,9 +43,10 @@ and warm tiers", "Local size").
 12. [Segment reporting for engine subclasses](#12-segment-reporting-for-engine-subclasses)
 13. [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies)
 14. [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary)
-15. [New public API at a glance](#15-new-public-api-at-a-glance)
-16. [Compatibility](#16-compatibility)
-17. [Reviewing tips](#17-reviewing-tips)
+15. [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators)
+16. [New public API at a glance](#16-new-public-api-at-a-glance)
+17. [Compatibility](#17-compatibility)
+18. [Reviewing tips](#18-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -70,7 +71,8 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
    store that must never need a local file to recover, and must not write every operation twice, needs the translog
    to be pluggable.
 4. **A few checks name stateless.** An assertion accepts an in-sync reset only for the allocator named `stateless`;
-   realtime term vectors on search replicas are routed to the primary only in stateless mode.
+   realtime term vectors on search replicas are routed to the primary only in stateless mode; only `stateless` indices
+   get the 5 s refresh default that a shared store wants.
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
 extension points.
@@ -104,6 +106,7 @@ extension points.
 | [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies) | implemented (`Refresh search copies after wait_for writes`, stage 3) | `PostWriteRefresh` |
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary) | implemented (`Relocate shared-store primaries copy-free`, stage 3) | `IndexStorePlugin.DirectoryFactory`, `Store`, `IndexService`, `PeerRecoveryTargetService` |
+| [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators) | implemented (`Default 5s refresh for shared-store allocators`) | `IndexSettings` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -589,7 +592,50 @@ recovery; the move reaches the handler as a peer recovery that has copied no fil
 no peer recovery of the index copies a file) and `testDefaultStoreRelocatesByPeerRecovery` (the same index on
 `fs` relocates by peer recovery, copying files, and never reaches the handler).
 
-## 15. New public API at a glance
+## 15. A 5 s refresh default for shared-store allocators
+
+### The problem
+
+`index.refresh_interval` defaults to 1 s, and to 5 s (`STATELESS_DEFAULT_REFRESH_INTERVAL`) only when the index's
+existing-shards allocator is named `stateless`. A store shared between copies pays for each refresh: in stateless
+mode, and on the plugin's Aspen store, each one writes new segments to the shared store and publishes them. An Aspen
+index therefore refreshed five times as often as a stateless one for the same reason to refresh less.
+
+Setting the interval from the plugin (an `IndexSettingProvider` writing `index.refresh_interval: 5s`) would not do:
+`IndexShard.scheduledRefresh` skips refreshes for a search-idle shard only when the interval is not explicit
+(`IndexSettings.isExplicitRefresh`), so every Aspen primary would stop going search-idle.
+
+### The change
+
+The default function of `INDEX_REFRESH_INTERVAL_SETTING` returns `STATELESS_DEFAULT_REFRESH_INTERVAL` when the index's
+existing-shards allocator is anything but the gateway allocator (`GatewayAllocator.ALLOCATOR_NAME`), with fast refresh
+off as before, instead of only for `stateless`. `RefreshIntervalValidator`, which refuses intervals between 0 and 5 s
+on `stateless` indices, is unchanged: other allocators' indices may still set any interval.
+
+### Why it is built this way
+
+It keys on the allocator kind exactly as [change 6](#6-the-in-sync-check-for-shared-store-allocators) does, for the
+same reason: only the gateway allocator starts copies from their own local stores; any other allocator starts them
+from a store it knows to be elsewhere, shared or remote. The allocator setting is on the index's settings, where a
+setting's default function can read it. A new index setting declaring a shared store was considered and not taken: it
+would add public API for what the allocator already says. Extending the minimum as well was not wanted: the 5 s floor
+is a stateless product rule, not a property of shared stores.
+
+### Compatibility
+
+Indices on the gateway allocator (every index unless a plugin sets another) keep 1 s, and `stateless` keeps 5 s.
+Searchable snapshot indices (`searchable_snapshot_allocator`) now report 5 s as their default; they are read-only, so
+refreshing them shows nothing new, and the only difference is the default `GET _settings?include_defaults` reports.
+The setting is not serialized differently, so there is no transport version.
+
+### Tests
+
+`IndexSettingsTests`: `testSharedStoreAllocatorDefaultRefreshInterval` (an allocator named `test_shared` defaults to
+5 s, not explicit), `testGatewayAllocatorDefaultRefreshInterval` (the gateway allocator named explicitly keeps 1 s) and
+`testSharedStoreAllocatorExplicitRefreshInterval` (1 s set on a `test_shared` index is accepted and explicit); the
+existing `testDefaultRefreshInterval` and stateless tests are unchanged.
+
+## 16. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -608,10 +654,10 @@ no peer recovery of the index copies a file) and `testDefaultStoreRelocatesByPee
 | `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 | `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
-| (none) | Section 13 adds behaviour only |
+| (none) | Sections 13 and 15 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 16. Compatibility
+## 17. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -630,8 +676,10 @@ For clusters that do not use these extension points, nothing changes:
   them gives the same roles; the deprecated `updateNumberOfReplicas` forms behave as before.
 - **wait_for refresh to search copies:** only a searchable primary with unpromotable copies behaves differently.
 - **Copy-free primary relocation:** false unless a store type declares a shared store; no other store changes.
+- **The 5 s refresh default:** indices on the gateway allocator keep 1 s; searchable snapshot indices report a 5 s
+  default, which changes nothing for a read-only index.
 
-## 17. Reviewing tips
+## 18. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

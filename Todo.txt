@@ -1,28 +1,16 @@
 lucene-aspen-elasticsearch: what is left, in order
 
-Stages 0 to 5 are built, and search-idle primaries without search copies (docs/Design.md, its "Status"; their specs
-and plans are in docs/superpowers/). The items below change approaches the first design took from
-lucene-aspen-opensearch where Elasticsearch's own architecture, mostly its stateless mode, has a better fit, then add
-features beyond parity. Each gets its own spec and plan in docs/superpowers/, updates docs/Design.md and
+Stages 0 to 5 are built, as are search-idle primaries without search copies and the 5 s refresh default
+(docs/Design.md, its "Status"; their specs and plans are in docs/superpowers/). The items below change approaches the
+first design took from lucene-aspen-opensearch where Elasticsearch's own architecture, mostly its stateless mode, has a
+better fit, then add features beyond parity. Each gets its own spec and plan in docs/superpowers/, updates docs/Design.md and
 docs/ElasticsearchForkDesign.md, and ends tested. Ideas not yet scheduled, with their reasoning, are in Backlog.txt.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
 
-1. A 5 s refresh default for Aspen indices
-   Gap: an Aspen index refreshes every second by default, each refresh producing remote segments and a publish.
-   IndexSettings.INDEX_REFRESH_INTERVAL_SETTING already defaults to STATELESS_DEFAULT_REFRESH_INTERVAL (5 s), but only
-   when the existing-shards allocator is "stateless": Elastic chose 5 s for the same reason.
-   Fix: in the fork, generalise that condition to any shared-store existing-shards allocator (as fork change 6
-   generalised the in-sync check), or a default an engine or index-store plugin can supply. Not the plugin-only
-   fallback (an IndexSettingProvider setting it when unset): it makes index.refresh_interval explicit in every Aspen
-   index's settings, and IndexShard.scheduledRefresh never skips a refresh for search idleness when the interval is
-   explicit (IndexSettings.isExplicitRefresh), so it would silently end search-idle primaries without search copies.
-   A test should pin that an Aspen index's primary still goes search-idle under the new default.
-   Needs from lucene-aspen: nothing. Needs from the fork: the generalised default.
-
-2. Pushed refreshes to search replicas
+1. Pushed refreshes to search replicas
    Gap: replicas poll Aspen at their scheduled refresh, as on OpenSearch: each poll lists the shard's file table
    (O(files)) and reads the checkpoint object even when nothing changed, a load of shards x replicas / interval, and a
    replica lags by up to two intervals after a write. Stateless search shards never poll; the indexing shard notifies
@@ -36,7 +24,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    copies never idles today).
    Needs from lucene-aspen: nothing expected. Needs from the fork: nothing expected.
 
-3. Indexing and search separated per index (INDEX_ONLY primaries)
+2. Indexing and search separated per index (INDEX_ONLY primaries)
    Gap: an Aspen primary is a DEFAULT (searchable) copy, so ingest and search share its node, heap and block cache.
    Elasticsearch has ShardRouting.Role.INDEX_ONLY (promotable, not searchable), and DesiredBalanceComputer places it.
    Fix: an index setting (say index.aspen.primary_searchable: false) giving the index an INDEX_ONLY primary and
@@ -47,7 +35,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: nothing expected. Needs from the fork: whatever INDEX_ONLY paths outside stateless mode
    need, found by the review.
 
-4. Shrink, split and clone of Aspen indices
+3. Shrink, split and clone of Aspen indices
    Gap: refused since stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters
    more on Elasticsearch: a policy with shrink stalls on an Aspen index.
    Fix: StoreRecovery.recoverFromLocalShards skips its hardlink wrapper for a target implementing Elasticsearch's
@@ -59,7 +47,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: copyFrom sharing chunks between indexes of one Aspen system (second step).
    Needs from the fork: nothing expected.
 
-5. Health indicators and metrics
+4. Health indicators and metrics
    Gap: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
    only in logs.
    Fix: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending aspen_deletions, shards

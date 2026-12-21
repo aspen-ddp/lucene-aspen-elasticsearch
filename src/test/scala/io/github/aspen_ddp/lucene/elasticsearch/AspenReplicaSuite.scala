@@ -3,6 +3,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest
+import org.elasticsearch.action.admin.indices.settings.get.GetSettingsRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.action.termvectors.{EnsureDocsSearchableAction, TermVectorsRequest}
 import org.elasticsearch.cluster.metadata.ProjectId
@@ -327,7 +328,7 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       eventually(30.seconds)(shardOn(cluster, node, "aspen").isSearchIdle
         && shardOn(cluster, primary, "aspen").isSearchIdle) shouldBe true
       put(cluster, "aspen", "a")
-      // Until the primary's scheduled refresh (the default interval, 1 s) has shown it, so published it: read from its
+      // Until the primary's scheduled refresh (the default interval, 5 s) has shown it, so published it: read from its
       // engine, which neither counts as a search nor refreshes. The replica, idle, has not polled since
       eventually(30.seconds)(shownByEngine(cluster, primary, "aspen", "a")) shouldBe true
       shardOn(cluster, node, "aspen").isSearchIdle shouldBe true
@@ -339,19 +340,31 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
     eventually(30.seconds)(shardOn(cluster, primary, index).isSearchIdle) shouldBe true
     primary
 
-  /** Writes `id` to a search-idle primary and checks that three refresh intervals later its engine still does not show
-    * it: its scheduled refreshes were skipped, so nothing was published
+  /** Writes `id` to a search-idle primary and checks that more than a refresh interval later (the shard's own, so at
+    * least one scheduled refresh has come) its engine still does not show it: its scheduled refreshes were skipped, so
+    * nothing was published
     */
   private def putHeldBack(cluster: TestCluster, index: String, primary: Int, id: String): Assertion =
     put(cluster, index, id)
-    Thread.sleep(3000)
+    val interval = shardOn(cluster, primary, index).indexSettings.getRefreshInterval
+    interval.millis should be > 0L
+    Thread.sleep(interval.millis + 1000)
     shownByEngine(cluster, primary, index, id) shouldBe false
     shardOn(cluster, primary, index).hasRefreshPending shouldBe true
 
   atest("a search-idle primary without replicas skips scheduled refreshes; its next search shows the writes"):
     withAspenCluster(1): cluster =>
       create(cluster, "aspen", aspen(0, "index.search.idle.after" -> "1s"))
+      // Aspen indices refresh every 5 s by default, a default and not an explicit setting: an explicit interval would
+      // stop the primary from skipping refreshes while search-idle (IndexSettings.isExplicitRefresh)
+      val settings = cluster.client().admin().indices()
+        .getSettings(new GetSettingsRequest(timeout).indices("aspen").includeDefaults(true)).get()
+      settings.getIndexToSettings.get("aspen").get("index.refresh_interval") shouldBe null
+      settings.getSetting("aspen", "index.refresh_interval") shouldBe "5s"
       val primary = idlePrimary(cluster, "aspen")
+      val indexSettings = shardOn(cluster, primary, "aspen").indexSettings
+      indexSettings.getRefreshInterval shouldBe TestCluster.timeValue(5.seconds)
+      indexSettings.isExplicitRefresh shouldBe false
       putHeldBack(cluster, "aspen", primary, "a")
       foundOn(cluster, primary, "aspen", "a") shouldBe 1
 
@@ -362,9 +375,10 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       putHeldBack(cluster, "aspen", primary, "a")
       setReplicas(cluster, "aspen", 1)
       val replica = replicaNodes(cluster, "aspen").head
-      // No explicit refresh: the primary, now with a search copy, publishes at its next scheduled refresh (1 s), and the
-      // started replica's search polls. A few intervals, not 30 s: a primary that kept idling, or woke late, fails here
-      eventually(5.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
+      // No explicit refresh: the primary, now with a search copy, publishes at its next scheduled refresh (5 s by
+      // default), and the started replica's search polls. A few intervals, not 30 s: a primary that kept idling, or woke
+      // late, fails here
+      eventually(15.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
 
   atest("an unassigned search replica does not keep a primary from going search-idle"):
     withAspenCluster(1): cluster =>

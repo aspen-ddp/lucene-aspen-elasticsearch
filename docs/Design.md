@@ -7,7 +7,8 @@ they and this document differ, this document and the code are current. The chang
 are explained for reviewers in [ElasticsearchForkDesign.md](ElasticsearchForkDesign.md).
 
 **Status:** all five stages are implemented, and since then a primary without search replicas goes search-idle
-(`docs/superpowers/specs/2026-12-20-search-idle-primaries-design.md`, see "Primary engine"). Stage 5
+(`docs/superpowers/specs/2026-12-20-search-idle-primaries-design.md`, see "Primary engine"), and Aspen indices refresh
+every 5 s by default (`docs/superpowers/specs/2026-12-20-refresh-default-design.md`, fork change 15). Stage 5
 (`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`, see "Hot and warm tiers"): hot nodes mirror their
 shards locally, serving first, with the mirror counted in disk accounting; it needed no fork change, and one general
 option from lucene-aspen (`MirrorOptions.usableSpace`, below). Stage 4
@@ -58,7 +59,7 @@ How Elasticsearch's model maps onto the OpenSearch plugin's:
 | Need | lucene-aspen-opensearch (on its fork) | Here |
 |---|---|---|
 | replicas receive no writes | the `SHARED_STORE` replication type | shard roles: a `DEFAULT` (searchable) primary and `SEARCH_ONLY` replicas, which Elasticsearch already leaves out of the write path, checkpoints and leases (fork: roles chosen per index) |
-| replicas see refreshes | polling at the refresh interval | the same polling, at each replica's scheduled refresh; an explicit refresh, `refresh=true` and `refresh=wait_for` notify search replicas at once (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
+| replicas see refreshes | polling at the refresh interval | the same polling, at each replica's scheduled refresh (5 s by default, fork change 15); an explicit refresh, `refresh=true` and `refresh=wait_for` notify search replicas at once (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
 | realtime get | routed to the primary | already routed to the primary for search replicas; realtime term vectors first refresh through the primary (`EnsureDocsSearchableAction`, a plugin handler) |
 | copy-free replica recovery | a shared-store recovery source | a handler for `StatelessUnpromotableRelocationAction` |
 | copy-free primary relocation | `IndexShard.relocated` changes | `TransportAspenPrimaryRelocationAction`, a handler for `StatelessPrimaryRelocationAction` (fork: for a searchable primary too) |
@@ -113,6 +114,11 @@ explains each in full.
   unpromotable (search-only) copies now sends them the refresh request after the primary's refresh.
 - **Search replicas kept serving while a lost primary is reallocated (dropped, stage 3).** Not built: the outage is
   documented, and `Backlog.txt` item 1 holds the possible change.
+- **A 5 s refresh default for shared-store allocators (implemented).** `index.refresh_interval` defaults to 5 s, as
+  stateless's does, for any index whose existing-shards allocator is not the gateway allocator, so for every Aspen
+  index (allocator `aspen`): each refresh writes segments and a publish to Aspen. A default, not a setting written into
+  the index, so search-idle still applies (`IndexSettings.isExplicitRefresh` stays false). The stateless minimum of 5 s
+  is not extended: an Aspen index may still set 1 s.
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 
@@ -446,7 +452,9 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   property: a restore can neither flip nor remove it). For an index that enables it, the plugin's
   `IndexSettingProvider` adds `index.store.type: aspen` (when unset), `index.allocation.existing_shards_allocator:
   aspen`, `index.unassigned.node_left.delayed_timeout: 0` and `index.number_of_replicas: 0` (when unset). A template
-  may enable Aspen alone. Indices without it, system indices included, get nothing.
+  may enable Aspen alone. Indices without it, system indices included, get nothing. The `aspen` allocator also gives
+  the index a 5 s `index.refresh_interval` default (fork change 15) instead of 1 s; the provider does not write the
+  setting, which would make it explicit and stop an idle primary from skipping refreshes.
 - **Refusals.** Refused at creation, and where they apply on settings updates and on closed indices:
   `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled, `aspen` without it; an
   existing-shards allocator other than `aspen`; `auto_expand_replicas` (a non-goal: set `index.number_of_replicas`);
@@ -820,7 +828,7 @@ stops writing at its close, and Elasticsearch then removes the folder.
   itself is x-pack and not run by any test here. Its actions that act on the index through Elasticsearch's own APIs
   (`forcemerge`, `readonly`, `rollover`, `delete`) are not affected by the store.
 - **ILM steps that stall on Aspen indices.** `shrink` is refused for Aspen indices (stage 2's refusal of a shrink, split
-  or clone: `Todo.txt` item 6), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
+  or clone: `Todo.txt` item 3), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
   Aspen index. A policy using either stalls at that step. They are documented, not refused: leave them out of the
   policies of Aspen indices. Cold and frozen nodes are warm for Aspen shards (nothing but hot mirrors).
 
@@ -1007,7 +1015,8 @@ routing table, recoveries that copy nothing, no `write.lock` or token on a repli
 after `_refresh`, `refresh=true` and `refresh=wait_for` (forcing a refresh, and not: the scheduled refresh) and within
 five intervals without one, realtime get, multi-get, term vectors and multi term vectors on a replica (term vectors also
 on a replica of shard 1 whose primary is on another node), a search-idle replica's next search, a search-idle primary
-without replicas (scheduled refreshes skipped, found at its next search, a `wait_for` write, a replica added or removed,
+without replicas (under the 5 s default, which the test checks is a default and not explicit; scheduled refreshes
+skipped for more than an interval, found at its next search, a `wait_for` write, a replica added or removed,
 an unassigned replica not counting, a relocation with unshown writes), replica count changes, a plain index's `DEFAULT`
 replicas recovered by copying files, `auto_expand_replicas` still refused, replica moves by reroute, by an exclusion
 filter and by the balancer onto a new node (copying nothing), a replica's node lost, the primary's node lost (a higher
@@ -1045,7 +1054,8 @@ the test system).
     publishes) every interval, so its replicas catch up. Without replicas it idles as Elasticsearch's own primaries
     do; a replica added later shows what was written meanwhile within about an interval.
   - A replica lags its primary by up to about one refresh interval after the primary's own refresh, so by up to about
-    two intervals after a write, without an explicit refresh.
+    two intervals after a write, without an explicit refresh: about 10 s at the 5 s default, until replicas are told
+    of each publish instead of polling (`Todo.txt`, pushed refreshes).
 - **A fork.** The plugin runs only on the fork's branch until its changes are accepted upstream; the fork is kept
   small by building on the hooks Elasticsearch already has.
 
