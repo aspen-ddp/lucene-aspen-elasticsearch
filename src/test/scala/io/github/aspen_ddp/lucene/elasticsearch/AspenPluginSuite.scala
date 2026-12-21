@@ -40,9 +40,9 @@ class AspenPluginSuite extends AnyFunSuite:
     assert(policy.contains("ALL-UNNAMED:"))
     assert(granted.toSet == Set("outbound_network", "manage_threads", "load_native_libraries", "files"))
     // Three file grants, read-write under the data path: the mirrors (under each shard's folder, in indices), the
-    // trash of leftover mirrors, and the disk tier's folder
+    // disk tier's folder, and the trash of leftover mirrors
     val files = policy.dropWhile(_ != "  - files:").drop(1).takeWhile(_.startsWith("    ")).map(_.trim)
-    val folders = Seq("indices", "aspen-mirror-trash", "aspen-cache")
+    val folders = Seq("indices", "aspen-cache", "aspen-mirror-trash")
     assert(files == folders.flatMap(f => Seq(s"- relative_path: \"$f\"", "relative_to: data", "mode: read_write")))
 
   /** The plugin's engine factory and translog provider for an index of `settings` */
