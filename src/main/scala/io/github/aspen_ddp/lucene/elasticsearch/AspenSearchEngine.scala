@@ -21,7 +21,7 @@ import org.elasticsearch.threadpool.ThreadPool
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.function.{Consumer, Function}
 import scala.compiletime.uninitialized
 import scala.util.control.NonFatal
@@ -41,8 +41,18 @@ import scala.util.control.NonFatal
   * Readers are wrapped as `ReadOnlyEngine` wraps them (soft deletes applied, then `ElasticsearchDirectoryReader`), by a
   * `ReferenceManager` over the Aspen manager that both searcher scopes use, warmed with the config's warmer before they
   * are shown, and on which the config's internal and external refresh listeners are wired. `refresh` refreshes it
-  * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight), and `refreshNeeded` is always true,
-  * so the scheduled refresh polls Aspen. Sequence-number state comes from the shown point's user data
+  * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight); both always poll Aspen.
+  *
+  * The primary announces each point it publishes (its term and `SegmentInfos` version) to the nodes of its search
+  * copies, which record it here (`announced`, keeping the newest). An announcement is shown once the shown point has a
+  * higher term, or the same term and a version at least the announced one (a shown point with no term never shows
+  * one). `refreshNeeded` is true while the newest announcement is not shown, or once the last poll (any refresh,
+  * whatever started it, failed or kept behind included; the open counts as one) began at least
+  * `index.aspen.replica_fallback_poll_interval` ago: otherwise the scheduled refresh skips the engine and nothing reads
+  * Aspen. The fallback catches up a replica whose announcement was lost. `refreshForAnnouncement` queues a blocking
+  * refresh for a searched replica, sharing the listeners' queue (at most one queued per shard). A refresh that fails or
+  * keeps its reader behind leaves the announcement unshown, so the next scheduled refresh retries it. A handed-off
+  * primary's engine records no announcement. Sequence-number state comes from the shown point's user data
   * (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint, the data being durable in Aspen.
   * A failing refresh is logged at warn and keeps what was shown: Aspen being unreachable never fails the engine. A
   * refresh polls Aspen before it tells the reader manager's listeners anything, and tells them only if it reached the
@@ -121,10 +131,19 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   /** Whether a retry of a failed refresh is scheduled for waiting listeners */
   private val retryScheduled = new AtomicBoolean()
 
-  /** Whether a listeners' refresh is queued on the refresh pool and has not yet begun: set when one is submitted,
-    * cleared as any refresh begins (before it counts in `begun`), which covers every listener added before
+  /** Whether a refresh for listeners or an announcement is queued on the refresh pool and has not yet begun (see
+    * `queueRefresh`): set when one is submitted, cleared as any refresh begins (before it counts in `begun`), which
+    * covers every listener added and every announcement recorded before
     */
   private val listenersRefreshQueued = new AtomicBoolean()
+
+  /** The newest announcement recorded (`announced`), or null before the first */
+  private val announcement = new AtomicReference[Announcement](null)
+
+  /** When the last poll began, on the thread pool's relative clock: the engine's open, which reads the newest point,
+    * counts as one. `refreshNeeded` turns true once it is the fallback interval old
+    */
+  @volatile private var lastPollNanos = config.getThreadPool.relativeTimeInNanos
 
   /** Runs refreshes one at a time: each polls Aspen, then shows what it found */
   private val refreshLock = new ReentrantLock()
@@ -239,6 +258,8 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       listenersRefreshQueued.set(false)
       begun += 1
       begun
+    // Whatever started it, and whether or not it shows anything
+    lastPollNanos = config.getThreadPool.relativeTimeInNanos
     try
       beforeAspenRefresh()
       aspenManager.maybeRefreshBlocking()
@@ -260,23 +281,31 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
         logger.warn(s"Refreshing $shardId ($source) failed; the shown reader stays", e)
         retryForListenersBefore(ticket)
 
-  /** A blocking refresh for waiting listeners, on the refresh pool, unless one is queued and has not yet begun: that
-    * one begins after every listener added so far, so it covers them. At most one is queued per shard, so listeners
-    * (one per realtime get on the replica) cannot fill the node's refresh pool with refreshes of one shard
+  /** A blocking refresh for waiting listeners, on the refresh pool, unless one is queued and has not yet begun, which
+    * covers them (see `queueRefresh`); if it cannot be queued, it is retried after `RetryDelay`
     */
   private def refreshForListeners(): Unit =
+    queueRefresh("primary_term_and_generation", () => retryLater())
+
+  /** Queues a blocking refresh (`source`) on the refresh pool, unless one is queued and has not yet begun: that one
+    * begins after every listener added and every announcement recorded so far, so it covers them. At most one is
+    * queued per shard, whatever queued it, so listeners (one per realtime get on the replica) and announcements (one
+    * per primary publish) cannot fill the node's refresh pool with refreshes of one shard. Runs `notQueued` if the pool
+    * refuses it
+    */
+  private def queueRefresh(source: String, notQueued: () => Unit): Unit =
     if listenersRefreshQueued.compareAndSet(false, true) then
       try
         config.getThreadPool.executor(ThreadPool.Names.REFRESH).execute(() =>
-          try refreshing("primary_term_and_generation", blocking = true)
+          try refreshing(source, blocking = true)
           catch
-            case e: AlreadyClosedException => logger.debug(s"$shardId closed before its listeners' refresh", e)
-            case NonFatal(e) => logger.warn(s"The listeners' refresh of $shardId failed", e))
+            case e: AlreadyClosedException => logger.debug(s"$shardId closed before its refresh ($source)", e)
+            case NonFatal(e) => logger.warn(s"The refresh of $shardId ($source) failed", e))
       catch
         case NonFatal(e) =>
           listenersRefreshQueued.set(false)
-          logger.warn(s"Starting a refresh of $shardId for its listeners failed; retrying", e)
-          retryLater()
+          logger.warn(s"Queueing a refresh of $shardId ($source) failed", e)
+          notQueued()
 
   /** Schedules a listeners' refresh after `RetryDelay`, if listeners wait and none is scheduled */
   private def retryLater(): Unit =
@@ -307,7 +336,47 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
       refreshing(source, blocking = false)
       refreshResult(before))
 
-  override def refreshNeeded(): Boolean = true
+  /** Whether the scheduled refresh should poll Aspen: a recorded announcement is not shown yet, or the last poll began
+    * at least `index.aspen.replica_fallback_poll_interval` ago (read at each call: the setting is dynamic). Otherwise
+    * `IndexShard.scheduledRefresh` skips the engine, and nothing reads Aspen
+    */
+  override def refreshNeeded(): Boolean =
+    val a = announcement.get
+    (a != null && !isShown(a)) || fallbackDue
+
+  /** Whether the last poll began at least the fallback interval ago */
+  private def fallbackDue: Boolean =
+    val interval = AspenStoreSettings.ReplicaFallbackPollInterval.get(config.getIndexSettings.getSettings)
+    config.getThreadPool.relativeTimeInNanos - lastPollNanos >= interval.nanos
+
+  /** Records that the primary published the point of `primaryTerm` and `SegmentInfos` version `version`, keeping the
+    * newest announcement (by term, then version), and answers whether the newest recorded is not shown yet: if so,
+    * `refreshNeeded` is true until a poll shows it. A handed-off primary's engine records nothing and answers false:
+    * its point is frozen until it is removed
+    */
+  def announced(primaryTerm: Long, version: Long): Boolean =
+    if handedOff then
+      false
+    else
+      val a = announcement.updateAndGet(prev => Announcement.newest(prev, Announcement(primaryTerm, version)))
+      !isShown(a)
+
+  /** Whether the shown point is `a`'s or newer: a higher term, or the same term and a version at least `a`'s. A shown
+    * point with no term counts as not shown
+    */
+  private def isShown(a: Announcement): Boolean =
+    val s = shown
+    s.primaryTerm match
+      case Some(term) => term > a.primaryTerm || (term == a.primaryTerm && s.version >= a.version)
+      case None => false
+
+  /** A blocking refresh for an unshown announcement, on the refresh pool, unless one is queued and has not yet begun,
+    * which covers it (see `queueRefresh`). Blocking, not skipped behind a poll in flight: that poll may have read Aspen
+    * before the primary published. If it fails, keeps its reader behind or cannot be queued, the announcement stays
+    * unshown, so `refreshNeeded` stays true and the next scheduled refresh retries
+    */
+  def refreshForAnnouncement(): Unit =
+    queueRefresh("announcement", () => ())
 
   override def addPrimaryTermAndGenerationListener(minPrimaryTerm: Long, minGeneration: Long,
                                                    listener: ActionListener[java.lang.Long]): Unit =
@@ -620,11 +689,21 @@ object AspenSearchEngine:
   /** A term-and-generation listener, added when `after` refreshes had begun */
   private final case class Waiting(minPrimaryTerm: Long, after: Long, listener: ActionListener[java.lang.Long])
 
-  /** The state of a shown point, from its user data: a published point's or a commit's */
-  private final case class Shown(localCheckpoint: Long, maxSeqNo: Long, primaryTerm: Option[Long], generation: Long)
+  /** The state of a shown point, from its user data and `SegmentInfos`: a published point's or a commit's */
+  private final case class Shown(localCheckpoint: Long, maxSeqNo: Long, primaryTerm: Option[Long], generation: Long,
+                                 version: Long)
 
   private object Shown:
     def of(reader: DirectoryReader): Shown =
       val infos = AspenNrtReaderManager.segmentInfos(reader)
       val d = CheckpointUserData.decode(infos.getUserData)
-      Shown(d.localCheckpoint, d.maxSeqNo, d.primaryTerm, infos.getGeneration)
+      Shown(d.localCheckpoint, d.maxSeqNo, d.primaryTerm, infos.getGeneration, infos.getVersion)
+
+  /** A point the primary announced it published: its primary term and `SegmentInfos` version */
+  private final case class Announcement(primaryTerm: Long, version: Long)
+
+  private object Announcement:
+    /** The newer of `a` (null for none) and `b`: by term, then by version */
+    def newest(a: Announcement, b: Announcement): Announcement =
+      if a == null || b.primaryTerm > a.primaryTerm || (b.primaryTerm == a.primaryTerm && b.version > a.version) then b
+      else a

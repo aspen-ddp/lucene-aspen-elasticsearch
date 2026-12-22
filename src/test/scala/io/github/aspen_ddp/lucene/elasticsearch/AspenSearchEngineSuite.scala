@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
 import org.elasticsearch.action.support.PlainActionFuture
@@ -18,7 +18,8 @@ import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 
 import java.io.IOException
-import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, ExecutionException, Semaphore, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Semaphore,
+  TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
@@ -49,7 +50,10 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
   /** Runs `body` with a bootstrapped primary shard and a replica's fixture over a second directory of its index (the
     * primary's engine is the test's to open), then closes them
     */
-  private def onPair[T](body: Pair => T): Future[T] =
+  private def onPair[T](body: Pair => T): Future[T] = onPairWith(Settings.EMPTY)(body)
+
+  /** As `onPair`, the replica's fixture with index settings `replicaSettings` */
+  private def onPairWith[T](replicaSettings: Settings)(body: Pair => T): Future[T] =
     for
       index <- newIndex()
       res <- blockingly:
@@ -58,7 +62,7 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         val replicaDir = new Recording(replicaAspen)
         val pool = new TestThreadPool("aspen-search-engine")
         val primary = EngineFixture(primaryDir, pool, Translog.Durability.REQUEST)
-        val replica = EngineFixture(replicaDir, pool, Translog.Durability.REQUEST)
+        val replica = EngineFixture(replicaDir, pool, Translog.Durability.REQUEST, settings = replicaSettings)
         try
           primary.bootstrap()
           body(Pair(index, primary, replicaAspen, replicaDir, replica))
@@ -69,6 +73,22 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           Try(replicaAspen.close())
           Try(primaryDir.close())
     yield res
+
+  /** The primary term and `SegmentInfos` version of the point a reader on another directory of `index` shows: what
+    * the primary announces after publishing it
+    */
+  private def publishedPoint(index: AspenIndex): (Long, Long) =
+    val dir = open(index)
+    try
+      val manager = new AspenNrtReaderManager(dir)
+      try
+        val reader = manager.acquire()
+        try
+          val infos = AspenNrtReaderManager.segmentInfos(reader)
+          (CheckpointUserData.decode(infos.getUserData).primaryTerm.get, infos.getVersion)
+        finally manager.release(reader)
+      finally manager.close()
+    finally dir.close()
 
   /** How many live documents `engine`'s searcher shows */
   private def count(engine: Engine): Int =
@@ -118,8 +138,132 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           search.getSeqNoStats(3).getGlobalCheckpoint shouldBe 3
           search.getLastSyncedGlobalCheckpoint shouldBe 4
           search.getTranslogStats.estimatedNumberOfOperations shouldBe 0
-          search.refreshNeeded() shouldBe true
+          // It has just polled, and nothing is announced
+          search.refreshNeeded() shouldBe false
         finally search.close()
+      finally primary.close()
+
+  atest("an announcement of the shown point is already shown: the replica's version equals the primary's"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 5))
+        val (term, version) = publishedPoint(p.index)
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          val begun = new AtomicInteger()
+          engine.beforeAspenRefresh = () => begun.incrementAndGet(): Unit
+          engine.announced(term, version) shouldBe false
+          engine.refreshNeeded() shouldBe false
+          // Given 300 ms to (wrongly) poll
+          Thread.sleep(300)
+          begun.get shouldBe 0
+        finally search.close()
+      finally primary.close()
+
+  atest("an unshown announcement makes refreshNeeded true; refreshForAnnouncement shows it"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 5))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          indexAndRefresh(p.primary, primary, docs(5, 10))
+          val (term, version) = publishedPoint(p.index)
+          engine.announced(term, version) shouldBe true
+          engine.refreshNeeded() shouldBe true
+          engine.refreshForAnnouncement()
+          waitUntil(10.seconds)(count(search) == 10)
+          engine.refreshNeeded() shouldBe false
+          // An older announcement, arriving late, is already shown
+          engine.announced(term, version - 1) shouldBe false
+        finally search.close()
+      finally primary.close()
+
+  atest("refreshNeeded is false after a poll and turns true after the fallback interval"):
+    onPairWith(Settings.builder().put(AspenStoreSettings.ReplicaFallbackPollInterval.getKey, "1s").build()): p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        try
+          search.refreshNeeded() shouldBe false
+          waitUntil(5.seconds)(search.refreshNeeded())
+          maybeRefresh(search)
+          search.refreshNeeded() shouldBe false
+        finally search.close()
+      finally primary.close()
+
+  atest("an announcement during a poll in flight still leads to a poll that shows it"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 5))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        try
+          engine.beforeAspenRefresh = () =>
+            entered.countDown()
+            release.await()
+          val inFlight = Future(blocking(maybeRefresh(search)))(using ExecutionContext.global)
+          entered.await(30, TimeUnit.SECONDS) shouldBe true
+          indexAndRefresh(p.primary, primary, docs(5, 8))
+          val (term, version) = publishedPoint(p.index)
+          engine.announced(term, version) shouldBe true
+          engine.refreshForAnnouncement()
+          release.countDown()
+          Await.result(inFlight, 30.seconds)
+          waitUntil(10.seconds)(count(search) == 8)
+          waitUntil(10.seconds)(!engine.refreshNeeded())
+          count(search) shouldBe 8
+        finally
+          release.countDown()
+          search.close()
+      finally primary.close()
+
+  atest("a refresh that keeps its reader behind leaves the announcement unshown"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          val begun = new AtomicInteger()
+          engine.beforeAspenRefresh = () => begun.incrementAndGet(): Unit
+          engine.keptBehind = () => true
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          val (term, version) = publishedPoint(p.index)
+          engine.announced(term, version) shouldBe true
+          engine.refreshForAnnouncement()
+          waitUntil(10.seconds)(begun.get >= 1)
+          // The refresh ends under the refresh lock: a blocking refresh after it waits for it, and keeps behind too
+          search.refresh("after")
+          count(search) shouldBe 1
+          engine.refreshNeeded() shouldBe true
+        finally search.close()
+      finally primary.close()
+
+  atest("a handed-off primary's engine records no announcement"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        AspenHandoffs.mark(p.replica.shard.store)
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          val (term, version) = publishedPoint(p.index)
+          engine.announced(term, version) shouldBe false
+          engine.refreshNeeded() shouldBe false
+        finally
+          search.close()
+          AspenHandoffs.clear(p.replica.shard.store)
       finally primary.close()
 
   atest("maybeRefresh polls Aspen"):
