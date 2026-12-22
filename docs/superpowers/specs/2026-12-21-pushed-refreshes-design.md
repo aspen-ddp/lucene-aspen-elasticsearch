@@ -21,7 +21,8 @@ that message. A slow fallback poll covers a lost message.
 - Goal: a replica with nothing new to show reads nothing from Aspen between fallback polls (30 s by default), searched
   or not.
 - Goal: a search-idle replica reads nothing from Aspen when it is told of a new point. Its next search refreshes it, as
-  Elasticsearch's search-idle does today.
+  Elasticsearch's search-idle does today. (Within Elasticsearch's own limit: an inactive shard, see "Known limit",
+  refreshes on schedule even when search-idle.)
 - Non-goal: **group-wide idling** (a primary with search copies skipping its scheduled refreshes while no copy is
   searched, a waking replica asking it to refresh). The user chose to make it a follow-up item; this design leaves room
   for it.
@@ -91,34 +92,40 @@ and never fail a shard.
 - The handler finds the shard (`indicesService.indexService(...).getShardOrNull`). A missing shard, or an engine that
   is not an `AspenSearchEngine` (a primary relocation target still recovering), is answered OK and ignored: a shard
   still being created opens the newest point when it starts.
-- It calls `engine.announced(term, version, searchIdle = shard.isSearchIdle())`.
+- The handler runs on the refresh pool. It calls `engine.announced(term, version)`, which records the announcement
+  and answers whether it is unshown; for an unshown one, it then calls `engine.refreshForAnnouncement()` if the shard
+  is searched, or `shard.scheduledRefresh(ActionListener.noop())` if it is search-idle (`shard.isSearchIdle`).
 - `announced` records the newest announcement: the highest term, then the highest version within that term. It then
   compares the announcement with the shown point:
   - **Already shown:** the shown point's term is higher, or its term is equal and its reader's version is at least the
     announced one. Nothing to do. This absorbs the duplicate sent beside Elasticsearch's own unpromotable refresh on
     explicit and `wait_for` refreshes.
-  - **Not shown, replica searched:** queue a blocking refresh on the refresh pool, as `refreshForListeners` does and
+  - **Not shown, replica searched:** `refreshForAnnouncement` queues a blocking refresh on the refresh pool, as `refreshForListeners` does and
     sharing its guard (`listenersRefreshQueued`, cleared as any refresh begins): at most one is queued per shard, and
     an announcement finding one queued that has not begun is covered by it. Blocking, not `maybeRefresh`: a poll in
     flight may have read Aspen before the primary published, and a non-blocking refresh would be skipped behind it,
     leaving the replica behind until the next scheduled refresh. (Builder check; my call.)
-  - **Not shown, replica search-idle:** record it and do nothing else. No Aspen read.
+  - **Not shown, replica search-idle:** the handler runs Elasticsearch's own scheduled refresh, at once.
+    `refreshNeeded` is now true, so the shard, search-idle, skips the refresh and records a pending one
+    (`setRefreshPending`, private, reached only this way): no Aspen read. Its next search then waits for a refresh
+    (`ensureShardSearchActive`), which polls. Recording it at once, not at the next scheduled refresh, matters: a
+    search arriving in between would otherwise find nothing pending and read the older point. Today's cluster test
+    "Review Focus 4" fails without it.
 - `refreshNeeded` becomes true when either:
   - a recorded announcement is not shown yet, or
   - the last poll that reached Aspen began at least the fallback interval ago.
 
   Otherwise it is false, so `IndexShard.scheduledRefresh` skips the engine entirely and nothing reads Aspen.
-- What Elasticsearch already does then covers the search-idle case unchanged. A search-idle replica with an unshown
-  announcement has `refreshNeeded` true, so its scheduled refresh is skipped for idleness and records a pending
-  refresh (`setRefreshPending`). Its next search then waits for a refresh (`awaitShardSearchActive`), which polls. A
-  replica whose fallback interval elapsed while idle is the same.
+- A search-idle replica whose fallback interval elapsed is handled by Elasticsearch unchanged: `refreshNeeded` turns
+  true, its next scheduled refresh is skipped for idleness and records a pending refresh, and its next search polls.
 - Starting state: no announcement recorded; the fallback clock starts as the engine opens, which reads the newest
   point. For the "already shown" test, a shown point with no term counts as not shown.
-- One gap, accepted: Elasticsearch records a search-idle shard's pending refresh only inside its scheduled refresh
-  (`setRefreshPending`). A search reaching an idle replica between an announcement and the next scheduled refresh
-  finds nothing pending, so it does not wait and may read the older point; the search ends the idleness, and the
-  next scheduled refresh polls. Today `refreshNeeded` is always true, so every tick of an idle replica records a
-  pending refresh. The window is at most one refresh interval, and closing it would need a fork change.
+- Known limit: Elasticsearch skips a search-idle shard's refresh only while the shard is active (`IndexShard.active`,
+  cleared by `flushOnIdle` after `indices.memory.shard_inactive_time`, 5 min, without writes, and set again only by
+  indexing operations, which a replica never receives). An inactive replica therefore refreshes when its scheduled
+  refresh is called, search-idle or not: it polls once per announcement, at most once per primary publish. That is
+  still fewer reads than today, where it polls at every scheduled refresh. Lifting it (say, keeping replicas active
+  while announcements arrive) belongs with group-wide idling.
 - A refresh that keeps its reader behind (`lastRefreshKeptBehind`) leaves the announcement unshown, so
   `refreshNeeded` stays true and the next scheduled refresh retries. A failed poll is the same.
 - `addPrimaryTermAndGenerationListener`, `getTranslogLastWriteLocation`, the listener retries and the handed-off
