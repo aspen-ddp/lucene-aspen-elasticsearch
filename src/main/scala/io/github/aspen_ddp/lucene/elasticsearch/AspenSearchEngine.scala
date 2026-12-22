@@ -342,8 +342,7 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     * `IndexShard.scheduledRefresh` skips the engine, and nothing reads Aspen
     */
   override def refreshNeeded(): Boolean =
-    val a = announcement.get
-    (a != null && !isShown(a)) || fallbackDue
+    announcementUnshown || fallbackDue
 
   /** Whether the last poll began at least the fallback interval ago */
   private def fallbackDue: Boolean =
@@ -361,6 +360,11 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     else
       val a = announcement.updateAndGet(prev => Announcement.newest(prev, Announcement(primaryTerm, version)))
       !isShown(a)
+
+  /** Whether an announcement is recorded and not shown yet: a poll has yet to show the newest point announced */
+  def announcementUnshown: Boolean =
+    val a = announcement.get
+    a != null && !isShown(a)
 
   /** Whether the shown point is `a`'s or newer: a higher term, or the same term and a version at least `a`'s. A shown
     * point with no term counts as not shown

@@ -61,7 +61,7 @@ How Elasticsearch's model maps onto the OpenSearch plugin's:
 | Need | lucene-aspen-opensearch (on its fork) | Here |
 |---|---|---|
 | replicas receive no writes | the `SHARED_STORE` replication type | shard roles: a `DEFAULT` (searchable) primary and `SEARCH_ONLY` replicas, which Elasticsearch already leaves out of the write path, checkpoints and leases (fork: roles chosen per index) |
-| replicas see refreshes | polling at the refresh interval | pushed: after each publish the primary announces the point to its search replicas (`indices:internal/aspen/published`, the plugin's own action), which poll Aspen on it; a fallback poll (`index.aspen.replica_fallback_poll_interval`, 30 s) covers a lost announcement; an explicit refresh, `refresh=true` and `refresh=wait_for` still notify search replicas at once (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
+| replicas see refreshes | polling at the refresh interval | pushed: after each publish the primary announces the point to its search replicas (`internal:aspen/published`, the plugin's own action), which poll Aspen on it; a fallback poll (`index.aspen.replica_fallback_poll_interval`, 30 s) covers a lost announcement; an explicit refresh, `refresh=true` and `refresh=wait_for` still notify search replicas at once (`indices:admin/refresh/unpromotable`); the replica's engine opens the newest published point |
 | realtime get | routed to the primary | already routed to the primary for search replicas; realtime term vectors first refresh through the primary (`EnsureDocsSearchableAction`, a plugin handler) |
 | copy-free replica recovery | a shared-store recovery source | a handler for `StatelessUnpromotableRelocationAction` |
 | copy-free primary relocation | `IndexShard.relocated` changes | `TransportAspenPrimaryRelocationAction`, a handler for `StatelessPrimaryRelocationAction` (fork: for a searchable primary too) |
@@ -208,34 +208,34 @@ explains each in full.
   `refreshNeeded` stays true and the next scheduled refresh retries. A handed-off primary's engine records no
   announcement: its point is frozen until it is removed. An explicit `refresh` or `maybeRefresh` always polls
   (`IndexShard` calls them only when it decided to refresh); `maybeRefresh` does not block, `refresh` does.
-  Sequence-number stats come from the
-  shown point's user data (`CheckpointUserData`); the last synced global checkpoint is its local checkpoint (the data is
-  durable in Aspen). A refresh polls Aspen first, then wraps (reading the soft deletes, through Aspen) and warms the
-  reader it found, and tells the reader manager's listeners only of a poll that reached the newest point (lucene-aspen's
-  `lastRefreshKeptBehind` false) and a reader made ready: one that fails, at either step, or keeps its reader behind a
-  newer point it cannot show yet (a second gone file; later, mirror mode's point not yet local), runs no listener (the
-  reader manager's own refresh, which Lucene would tell them of even when it fails, then cannot fail while the engine is
-  open), so it completes no `wait_for` location listener or term listener, and is retried while term listeners added
-  before it wait. There is no translog (empty stats); writes and `getForUpdate` are refused, and flushes and history
-  operations answered as `ReadOnlyEngine` answers them. A force merge is a no-op, as in the stateless search engine and
-  lucene-aspen-opensearch's `AspenReplicaEngine`: `_forcemerge` runs on every copy, the primary merges the index the
-  replica reads, and the replica shows the merged segments at its next refresh. A get is answered from the shown point,
-  as `ReadOnlyEngine` answers it: realtime term vectors and gets that end on a replica do so after the primary made the
-  document searchable. `segments` goes through `Engine.getSegmentInfo` (fork change 3). A failed refresh (Aspen
-  unreachable) is logged and keeps the shown reader; it never fails the engine. A shown point whose state cannot be read
-  (malformed user data) keeps the previous state, logged, and the refresh's other listeners still run.
-  `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first refresh
-  begun after the listener was added that reached the newest point whose shown point (a commit's included) carries a
-  primary term at least the one asked; the generation asked is not compared, ordering making it unnecessary (spec:
-  "Search engine"). Adding a listener queues a refresh on the refresh pool unless one is queued and not yet begun (it
-  begins after the listener was added, so it covers it): at most one per shard waits there, however many realtime gets
-  reach the replica. While listeners added before it wait, a refresh that failed, kept its reader behind, or shows a
-  term older than one they wait for, is retried after a second (unless all have completed meanwhile), so a search-idle
-  shard completes them too; those still waiting when the engine closes fail with `AlreadyClosedException`.
-  `getTranslogLastWriteLocation` hands out a new, higher location at each call (the refresh listeners, as the reader
-  manager's refresh begins, get the one taken when that refresh polled), so a location is covered only by a refresh that
-  polled after it was handed out and reached the newest point: a search-idle replica's next search waits for the poll it
-  starts (with one fixed location, the last refresh before the shard went idle would already cover it).
+  Sequence-number stats come from the shown point's user data (`CheckpointUserData`); the last synced global checkpoint
+  is its local checkpoint (the data is durable in Aspen). A refresh polls Aspen first, then wraps (reading the soft
+  deletes, through Aspen) and warms the reader it found, and tells the reader manager's listeners only of a poll that
+  reached the newest point (lucene-aspen's `lastRefreshKeptBehind` false) and a reader made ready: one that fails, at
+  either step, or keeps its reader behind a newer point it cannot show yet (a second gone file; later, mirror mode's
+  point not yet local), runs no listener (the reader manager's own refresh, which Lucene would tell them of even when it
+  fails, then cannot fail while the engine is open), so it completes no `wait_for` location listener or term listener,
+  and is retried while term listeners added before it wait. There is no translog (empty stats); writes and
+  `getForUpdate` are refused, and flushes and history operations answered as `ReadOnlyEngine` answers them. A force
+  merge is a no-op, as in the stateless search engine and lucene-aspen-opensearch's `AspenReplicaEngine`: `_forcemerge`
+  runs on every copy, the primary merges the index the replica reads, and the replica shows the merged segments at its
+  next refresh. A get is answered from the shown point, as `ReadOnlyEngine` answers it: realtime term vectors and gets
+  that end on a replica do so after the primary made the document searchable. `segments` goes through
+  `Engine.getSegmentInfo` (fork change 3). A failed refresh (Aspen unreachable) is logged and keeps the shown reader; it
+  never fails the engine. A shown point whose state cannot be read (malformed user data) keeps the previous state,
+  logged, and the refresh's other listeners still run. `addPrimaryTermAndGenerationListener` completes, with the shown
+  point's commit generation, from the first refresh begun after the listener was added that reached the newest point
+  whose shown point (a commit's included) carries a primary term at least the one asked; the generation asked is not
+  compared, ordering making it unnecessary (spec: "Search engine"). Adding a listener queues a refresh on the refresh
+  pool unless one is queued and not yet begun (it begins after the listener was added, so it covers it): at most one per
+  shard waits there, however many realtime gets reach the replica. While listeners added before it wait, a refresh that
+  failed, kept its reader behind, or shows a term older than one they wait for, is retried after a second (unless all
+  have completed meanwhile), so a search-idle shard completes them too; those still waiting when the engine closes fail
+  with `AlreadyClosedException`. `getTranslogLastWriteLocation` hands out a new, higher location at each call (the
+  refresh listeners, as the reader manager's refresh begins, get the one taken when that refresh polled), so a location
+  is covered only by a refresh that polled after it was handed out and reached the newest point: a search-idle replica's
+  next search waits for the poll it starts (with one fixed location, the last refresh before the shard went idle would
+  already cover it).
 - **Shard roles (implemented, stage 3).** `AspenRoleStrategy`, the plugin's `ShardRoutingRoleStrategy`, through the
   fork's per-index overloads: an `index.aspen.enabled` index's primary is a `DEFAULT` copy and each of its replicas a
   `SEARCH_ONLY` copy (unpromotable, searchable), which Elasticsearch leaves out of the write path, checkpoints and
@@ -274,13 +274,17 @@ explains each in full.
 - **Pushed refreshes (implemented; spec `2026-12-21-pushed-refreshes-design.md`).** A search replica learns of new
   data from its primary, as Elasticsearch's stateless search shards learn of each new commit, instead of polling Aspen
   (a file-table listing and a checkpoint read) at every scheduled refresh. The plugin registers its own action,
-  `TransportAspenPublishedAction` (`indices:internal/aspen/published`, through `getActions`): its request carries the
+  `TransportAspenPublishedAction` (`internal:aspen/published`, through `getActions`): its request carries the
   shard id, the primary term and the `SegmentInfos` version of the published point. Elasticsearch's unpromotable
   refresh was not reused: its handler name and request are not plugin API, and its broadcast fails a replica on error.
+  The name is in `internal:`, as Elasticsearch's own node-internal actions that this plugin handles are
+  (`internal:index/data/read/eds`, `internal:index/shard/recovery/...`): under Elasticsearch security the system
+  context's privileges cover `internal:*`, while an `indices:` action whose request is not an `IndicesRequest` may be
+  refused, every announcement then failing silently.
   - On the primary's node, the engine's announcer (see "Primary engine") executes it through the node client, in a
     stashed system thread context (the node's own, not the context of whatever request the publishing thread carries,
     such as a user's refresh). It reads the applied cluster state and sends one node-level request
-    (`indices:internal/aspen/published[n]`) to each node holding an assigned search copy of the shard
+    (`internal:aspen/published[n]`) to each node holding an assigned search copy of the shard
     (`assignedUnpromotableShards`: started or initializing, a relocating copy's target included), each with a 10 s
     transport timeout. It responds once every send has ended (a reply, a failure or the timeout), at once with no
     such node, so the announcer's one-in-flight coalescing holds: a slow or hung replica delays the shard's next
@@ -293,9 +297,16 @@ explains each in full.
     `IndexShard.scheduledRefresh` at once: `refreshNeeded` now true, the search-idle shard skips the refresh and records
     a pending one, without reading Aspen, and its next search waits for a refresh (`ensureShardSearchActive`) that
     polls. Recording it at once, not at the next scheduled refresh, matters: a search arriving in between would
-    otherwise find nothing pending and read the older point. An announcement already shown (the duplicate sent beside
-    Elasticsearch's own unpromotable refresh on explicit and `wait_for` refreshes) does nothing. The handler answers OK
-    in every case.
+    otherwise find nothing pending and read the older point. Elasticsearch skips the refresh only while the shard is
+    also active and its index has no explicit refresh interval (see "Known limits"); otherwise it runs the
+    non-blocking `maybeRefresh`, which skips behind a poll in flight that may have read Aspen before the publish, and
+    with `refresh_interval: -1` nothing would retry. So once `scheduledRefresh` completes (its listener, on response
+    or failure), if the shard recorded no pending refresh (`IndexShard.hasRefreshPending`) and the announcement is
+    still unshown (`announcementUnshown`), the handler queues `refreshForAnnouncement`. An announcement already shown
+    does nothing. The handler answers OK in every case.
+  - Explicit and `wait_for` refreshes typically cost a replica two polls, not one: the primary's refresh publishes and
+    announces before Elasticsearch sends its own unpromotable refresh, so the announcement usually arrives first and
+    the replica polls on it, then polls again for the unpromotable refresh, which always polls.
   - A lost announcement (network, a node restart, a replica not yet in the applied state) leaves a replica behind by
     at most the fallback interval plus one refresh interval; the next announcement also catches it up, since every
     poll shows the newest point, not the announced one. An announcement is sent only after the primary's publish
@@ -1139,16 +1150,21 @@ the test system).
     publishes, and announces) every interval, writing small segments for no reader. Without replicas it idles as
     Elasticsearch's own primaries do; a replica added later shows what was written meanwhile within about an interval.
     Group-wide idling (`Todo.txt`) would lift this.
-  - An inactive replica polls on each announcement even when search-idle. Elasticsearch skips a search-idle shard's
-    scheduled refresh only while the shard is active (`IndexShard.active`, cleared after
-    `indices.memory.shard_inactive_time`, 5 min, without writes, and set again only by indexing operations, which a
-    search replica never receives): once inactive, a replica stays so, and the handler's `scheduledRefresh` then polls.
-    That is at most one poll per primary publish, still fewer than polling at every scheduled refresh. Keeping
-    replicas active while announcements arrive belongs with group-wide idling (`Todo.txt`).
+  - Every replica goes inactive about 5 minutes after its engine opens, and from then on polls on each announcement
+    even when search-idle. Elasticsearch skips a search-idle shard's scheduled refresh only while the shard is active
+    (`IndexShard.active`, cleared by `flushOnIdle` once the engine's `getLastWriteNanos` is
+    `indices.memory.shard_inactive_time`, 5 min, old, and set again only by indexing operations): a replica receives
+    no writes, so its last write is its engine's opening, and once inactive it stays so. The search-idle "no Aspen
+    read on a push" therefore holds only in a replica's first 5 minutes; after that the handler's `scheduledRefresh`
+    polls (and, should that poll be skipped behind one in flight, the handler queues a blocking one). That is at most
+    one poll per primary publish, still fewer than polling at every scheduled refresh. Keeping replicas active while
+    announcements arrive belongs with group-wide idling (`Todo.txt`).
   - An explicit `index.refresh_interval` disables Elasticsearch's search-idle skipping
     (`IndexSettings.isExplicitRefresh`), so a search-idle replica of such an index polls on each announcement too.
     Aspen indices default to 5 s without writing the setting, so this applies only to an index that sets it. Also
     for group-wide idling (`Todo.txt`).
+  - Explicit and `wait_for` refreshes typically cost a replica two polls (the announcement's, then the unpromotable
+    refresh's; see "Pushed refreshes").
   - A new replica can miss an announcement published between its engine's opening read of the newest point and the
     engine's install on its shard (the handler finds no search engine yet and ignores it); it catches up at the next
     publish, or at its fallback poll (30 s by default).

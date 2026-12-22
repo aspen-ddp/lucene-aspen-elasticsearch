@@ -6,7 +6,7 @@
 the message instead of polling Aspen at every scheduled refresh; a slow fallback poll covers lost messages.
 
 **Architecture:** The primary engine announces (term, `SegmentInfos` version) after each publish, through a per-engine
-coalescing sender that runs the plugin's own action `indices:internal/aspen/published`. That action fans out to the
+coalescing sender that runs the plugin's own action `internal:aspen/published`. That action fans out to the
 nodes holding the shard's assigned search copies. Each replica's handler tells its `AspenSearchEngine`, which skips
 announcements it already shows, refreshes on the others (or lets a search-idle shard record a pending refresh), and
 answers `refreshNeeded` true only for an unshown announcement or after the fallback interval.
@@ -19,7 +19,7 @@ answers `refreshNeeded` true only for an unshown announcement or after the fallb
 ## Global Constraints
 
 - No fork change, no lucene-aspen change, no reflection, no copied server code, nothing from `x-pack/`.
-- Action name `indices:internal/aspen/published`; its node-level handler `indices:internal/aspen/published[n]`.
+- Action name `internal:aspen/published`; its node-level handler `internal:aspen/published[n]`.
 - Setting `index.aspen.replica_fallback_poll_interval`: index scope, dynamic, default `30s`, minimum `1s`.
 - A notification never fails a shard and the primary's refresh never waits on it; failures are logged at debug.
 - Crash-only: nothing must be released on close; a lost notification is covered by the fallback poll.
@@ -199,7 +199,7 @@ answers `refreshNeeded` true only for an unshown announcement or after the fallb
   - `final class AspenPublishedRequest(val shardId: ShardId, val primaryTerm: Long, val version: Long) extends
     ActionRequest`, with a `StreamInput` constructor, `writeTo`, and `validate` returning null. One class serves the
     local request and the node-level one.
-  - `object TransportAspenPublishedAction` with `Name = "indices:internal/aspen/published"`,
+  - `object TransportAspenPublishedAction` with `Name = "internal:aspen/published"`,
     `TYPE: ActionType[ActionResponse.Empty]`, `NodeName = Name + "[n]"`, and a test hook
     `dropped: java.util.Set[String]` (concurrent) of index names whose received announcements are answered OK and
     ignored.

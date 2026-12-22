@@ -139,4 +139,5 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
 
   test("the replica fallback poll interval refuses less than 1s"):
     intercept[IllegalArgumentException]:
-      AspenStoreSettings.ReplicaFallbackPollInterval.get(settings("index.aspen.replica_fallback_poll_interval" -> "500ms"))
+      AspenStoreSettings.ReplicaFallbackPollInterval.get(
+        settings("index.aspen.replica_fallback_poll_interval" -> "500ms"))

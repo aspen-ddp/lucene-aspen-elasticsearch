@@ -387,6 +387,48 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       polls.get shouldBe 0
       foundOn(cluster, replica, "aspen", "a") shouldBe 1
 
+  atest("a search-idle replica with an explicit refresh interval shows a push that came during a poll in flight"):
+    withAspenCluster(2): cluster =>
+      // An explicit interval (-1: no scheduled refresh on either copy) makes Elasticsearch's scheduled refresh of the
+      // idle replica take the non-blocking maybeRefresh, which skips behind a poll in flight. That poll read Aspen
+      // before the push's publish, and nothing else would poll: the handler must queue a blocking refresh
+      // Its own name: `dropped` is shared by every cluster of the test run
+      val index = "aspen-idle-explicit"
+      create(cluster, index, aspen(1, "index.refresh_interval" -> "-1",
+        "index.aspen.replica_fallback_poll_interval" -> "1h", "index.search.idle.after" -> "1s"))
+      settled(cluster, index)
+      val replica = replicaNodes(cluster, index).head
+      val engine = searchEngineOn(cluster, replica, index)
+      eventually(30.seconds)(shardOn(cluster, replica, index).isSearchIdle) shouldBe true
+      def flush(): Unit = cluster.client(cluster.master).admin().indices().prepareFlush(index).get(timeout): Unit
+      // A point the replica is not told of, which the poll in flight below reads and is held showing
+      TransportAspenPublishedAction.dropped.add(index)
+      try
+        put(cluster, index, "a")
+        flush()
+      finally TransportAspenPublishedAction.dropped.remove(index)
+      val inFlight = new java.util.concurrent.CountDownLatch(1)
+      val release = new java.util.concurrent.CountDownLatch(1)
+      engine.beforeWrap = () =>
+        inFlight.countDown()
+        release.await(): Unit
+      val poll = new org.elasticsearch.action.support.PlainActionFuture[Engine.RefreshResult]()
+      val poller = new Thread(() => engine.maybeRefresh("test", poll))
+      poller.start()
+      try
+        inFlight.await(30, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        engine.beforeWrap = () => ()
+        // Published by the flush's internal refresh, so announced; the replica's poll is in flight, past its read
+        put(cluster, index, "b")
+        flush()
+        eventually(30.seconds)(engine.announcementUnshown) shouldBe true
+        // Lets the handler, which recorded it, run its scheduled refresh while the poll is still in flight
+        Thread.sleep(500)
+      finally release.countDown()
+      poll.actionGet(timeout)
+      eventually(10.seconds)(shownByEngine(cluster, replica, index, "b")) shouldBe true
+      shownByEngine(cluster, replica, index, "a") shouldBe true
+
   atest("a burst of wait_for writes, each announced, completes and the replica finds every document"):
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", aspen(1, pushed*))

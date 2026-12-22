@@ -249,6 +249,31 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         announcements.all.last._2 shouldBe published(index)._3
       finally engine.close()
 
+  atest("an announcement that throws leaves the publish successful: no retry is pending"):
+    onShard(): (index, _, fixture) =>
+      // The fixture's announcer swallows a failing send, so the throw comes from the search-copy check, which the
+      // engine runs with the announcement
+      @volatile var throwing = false
+      @volatile var calls = 0
+      val hasSearchCopy = () =>
+        if throwing then
+          calls += 1
+          throw new IllegalStateException("no cluster state")
+        true
+      val engine = fixture.openEngine(hasSearchCopy = hasSearchCopy).asInstanceOf[AspenPrimaryEngine]
+      try
+        fixture.index(engine, "doc-0")
+        throwing = true
+        engine.refresh("test")
+        throwing = false
+        calls shouldBe 1
+        published(index)._1 shouldBe 1
+        fixture.failures shouldBe empty
+        engine.refreshNeeded() shouldBe false
+        noException should be thrownBy engine.prepareForHandoff()
+        published(index)._1 shouldBe 1
+      finally engine.close()
+
   atest("the first publish, after translog recovery, is announced"):
     onShard(): (index, _, fixture) =>
       val announcements = Announcements()

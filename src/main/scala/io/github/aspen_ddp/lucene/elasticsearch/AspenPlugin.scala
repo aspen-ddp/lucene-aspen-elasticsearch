@@ -94,7 +94,8 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   private lazy val aspenContext: ExecutionContext =
     ExecutionContext.fromExecutorService(aspenPool, AspenPlugin.reportFailure)
 
-  override def getSettings: java.util.List[Setting[?]] = (AspenStoreSettings.Enabled +: AspenStoreSettings.ReplicaFallbackPollInterval +: AspenNodeSettings.all).asJava
+  override def getSettings: java.util.List[Setting[?]] =
+    (AspenStoreSettings.Enabled +: AspenStoreSettings.ReplicaFallbackPollInterval +: AspenNodeSettings.all).asJava
 
   /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings` */
   override def getAdditionalIndexSettingProviders(parameters: IndexSettingProvider.Parameters)

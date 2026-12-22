@@ -10,6 +10,7 @@ import org.elasticsearch.index.engine.{ElasticsearchReaderManager, Engine, Engin
 import java.util.concurrent.{ExecutorService, Executors}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.compiletime.uninitialized
+import scala.util.control.NonFatal
 
 /** The engine of an Aspen primary: Elasticsearch's `InternalEngine`, whose every internal refresh also publishes the
   * writer's point as the index's NRT checkpoint (`AspenNrtPublisher`), which search replicas on other nodes open in
@@ -45,12 +46,14 @@ import scala.compiletime.uninitialized
   *
   * Each publish that succeeds and publishes a point announces it, while the shard has a search copy
   * (`hasSearchCopy`), through `announce(term, version)`: the term written in the point's user data and its
-  * `SegmentInfos.getVersion`, which search replicas compare with the point they show. `AspenNrtPublisher` publishes only
-  * when the writer's reader changed and says nothing of it, so the user-data callback, run once per point inside the
-  * publish, records the point, and the engine announces it after the publish returns (its record committed). A refresh
-  * with nothing new announces nothing; a failed publish announces nothing, and its retry announces once it succeeds; a
-  * fenced one announces nothing. `announce` (an `AspenAnnouncer`'s, from `AspenEngineFactory`) never blocks: the
-  * refresh never waits on the replicas. See docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md
+  * `SegmentInfos.getVersion`, which search replicas compare with the point they show. `AspenNrtPublisher` publishes
+  * only when the writer's reader changed and says nothing of it, so the user-data callback, run once per point inside
+  * the publish, records the point, and the engine announces it after the publish returns (its record committed). A
+  * refresh with nothing new announces nothing; a failed publish announces nothing, and its retry announces once it
+  * succeeds; a fenced one announces nothing. The announcement runs outside the publish's failure handling: one that
+  * throws is logged at debug and leaves the publish successful, not retried. `announce` (an `AspenAnnouncer`'s, from
+  * `AspenEngineFactory`) never blocks: the refresh never waits on the replicas. See
+  * docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md
   *
   * @param warm warms a new reader's segments that the previous reader did not have (`Prewarm.warm`; tests record
   *             the calls)
@@ -226,36 +229,45 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     /** Publishes the writer's newest point, building the publisher (which publishes it) on the first call once
       * translog recovery is done, then announces the point, if one was published and the shard has a search copy.
       * Runs inside the internal reader manager's refresh, after `beforeRefresh`. A failed publish announces nothing;
-      * its retry publishes, and so announces, again
+      * its retry publishes, and so announces, again. A failing announcement (`hasSearchCopy` or `announce` throwing)
+      * is logged at debug and leaves the publish successful: it is not retried
       */
     private def publish(): Unit =
       if !stopping && !pendingTranslogRecovery() then
-        try
-          val point = synchronized:
-            publishedPoint = None
-            if publisher == null then
-              if !stopping then publisher = new AspenNrtPublisher(writer, directory, Some(userData))
-            else
-              publisher.publish()
-            publishedPoint
-          retry = false
-          point.foreach: (term, version) =>
+        val point =
+          try
+            val p = synchronized:
+              publishedPoint = None
+              if publisher == null then
+                if !stopping then publisher = new AspenNrtPublisher(writer, directory, Some(userData))
+              else
+                publisher.publish()
+              publishedPoint
+            retry = false
+            p
+          catch
+            case e: Exception if stopping || isClosed.get =>
+              logger.debug(s"Publishing the NRT checkpoint of $shardId failed while the engine is closing", e)
+              None
+            case e: WriterFenced =>
+              retry = true
+              failEngine("the NRT checkpoint publish was fenced: another writer took over the index", e)
+              // Deliberate: the refresh fails too, so its caller sees the fence. failEngine has logged the failure,
+              // and the caller may log it again
+              throw e
+            case e: Exception =>
+              // A lost lease surfaces as WriterFenced (above); an IllegalStateException that the lock is "not held"
+              // arises only once the engine is closed, which the guard above covers. Anything else (an Aspen I/O
+              // failure) is transient: the next refresh publishes again
+              retry = true
+              logger.warn(s"Publishing the NRT checkpoint of $shardId failed; the next refresh publishes again", e)
+              None
+        // Outside the publish's try: the point is published, so a failure here must not mark it failed and retried
+        point.foreach: (term, version) =>
+          try
             if hasSearchCopy() then announce(term, version)
-        catch
-          case e: Exception if stopping || isClosed.get =>
-            logger.debug(s"Publishing the NRT checkpoint of $shardId failed while the engine is closing", e)
-          case e: WriterFenced =>
-            retry = true
-            failEngine("the NRT checkpoint publish was fenced: another writer took over the index", e)
-            // Deliberate: the refresh fails too, so its caller sees the fence. failEngine has logged the failure, and
-            // the caller may log it again
-            throw e
-          case e: Exception =>
-            // A lost lease surfaces as WriterFenced (above); an IllegalStateException that the lock is "not held"
-            // arises only once the engine is closed, which the guard above covers. Anything else (an Aspen I/O
-            // failure) is transient: the next refresh publishes again
-            retry = true
-            logger.warn(s"Publishing the NRT checkpoint of $shardId failed; the next refresh publishes again", e)
+          catch
+            case NonFatal(e) => logger.debug(s"Announcing the published point of $shardId failed", e)
 
     /** Stops publishing and closes the publisher, if built. Never fails: a failure is logged at debug */
     def close(): Unit =

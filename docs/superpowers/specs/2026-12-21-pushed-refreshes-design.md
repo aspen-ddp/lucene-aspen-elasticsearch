@@ -41,6 +41,8 @@ that message. A slow fallback poll covers a lost message.
 - Crash-only: nothing must be released on close. A notification in flight when either end dies is simply lost, and
   the fallback poll covers it.
 - Indices that are not Aspen indices are untouched.
+- The action is named in `internal:` (`internal:aspen/published`), not `indices:`: the system context it runs in is
+  granted `internal:*` under Elasticsearch security, and its request is not an `IndicesRequest` (see "The message").
 - Nothing is needed from lucene-aspen. The primary reads the published `SegmentInfos` version in the publisher's
   user-data callback, and the replica reads its shown reader's `DirectoryReader.getVersion()`.
 
@@ -60,9 +62,13 @@ that message. A slow fallback poll covers a lost message.
 
 ### The message
 
-A new action `TransportAspenPublishedAction`, named `indices:internal/aspen/published`. Its request carries the
-`ShardId`, the primary term, and the `SegmentInfos` version of the published point. It is registered through
-`AspenPlugin.getActions`.
+A new action `TransportAspenPublishedAction`, named `internal:aspen/published` (its node-level handler
+`internal:aspen/published[n]`). Its request carries the `ShardId`, the primary term, and the `SegmentInfos` version of
+the published point. It is registered through `AspenPlugin.getActions`. The name is in `internal:`, as are
+Elasticsearch's own node-internal actions that this plugin handles (`internal:index/data/read/eds`,
+`internal:index/shard/recovery/...`): under Elasticsearch security the system context's privileges cover
+`internal:*`, and an `indices:` action whose request is not an `IndicesRequest` may be refused, every announcement then
+failing silently.
 
 On the primary's node, the action looks up the shard's routing table in the applied cluster state and sends a
 node-level request to each node holding an assigned search copy (`assignedUnpromotableShards`, started or
@@ -100,12 +106,16 @@ fail a shard.
   still being created opens the newest point when it starts.
 - The handler runs on the refresh pool. It calls `engine.announced(term, version)`, which records the announcement
   and answers whether it is unshown; for an unshown one, it then calls `engine.refreshForAnnouncement()` if the shard
-  is searched, or `shard.scheduledRefresh(ActionListener.noop())` if it is search-idle (`shard.isSearchIdle`).
+  is searched, or `shard.scheduledRefresh` if it is search-idle (`shard.isSearchIdle`); once that completes (on
+  response or failure), if the shard has no refresh pending (`shard.hasRefreshPending`) and the announcement is still
+  unshown (`engine.announcementUnshown`), it calls `engine.refreshForAnnouncement()` (see "Known limits").
 - `announced` records the newest announcement: the highest term, then the highest version within that term. It then
   compares the announcement with the shown point:
   - **Already shown:** the shown point's term is higher, or its term is equal and its reader's version is at least the
-    announced one. Nothing to do. This absorbs the duplicate sent beside Elasticsearch's own unpromotable refresh on
-    explicit and `wait_for` refreshes.
+    announced one. Nothing to do. It does not absorb Elasticsearch's own unpromotable refresh on explicit and
+    `wait_for` refreshes: the announcement goes out during the primary's refresh, before that unpromotable refresh, so
+    it usually arrives first and the replica polls on it, then polls again for the unpromotable refresh (which always
+    polls). Such a refresh typically costs a replica two polls, not one.
   - **Not shown, replica searched:** `refreshForAnnouncement` queues a blocking refresh on the refresh pool, as `refreshForListeners` does and
     sharing its guard (`listenersRefreshQueued`, cleared as any refresh begins): at most one is queued per shard, and
     an announcement finding one queued that has not begun is covered by it. Blocking, not `maybeRefresh`: a poll in
@@ -128,16 +138,22 @@ fail a shard.
 - Starting state: no announcement recorded; the fallback clock starts as the engine opens, which reads the newest
   point. For the "already shown" test, a shown point with no term counts as not shown.
 - Known limits:
-  - Elasticsearch skips a search-idle shard's refresh only while the shard is active (`IndexShard.active`, cleared by
-    `flushOnIdle` after `indices.memory.shard_inactive_time`, 5 min, without writes, and set again only by indexing
-    operations, which a replica never receives, so once inactive it stays so). An inactive replica therefore
-    refreshes when its scheduled refresh is called, search-idle or not: it polls once per announcement, at most once
-    per primary publish. That is still fewer reads than today, where it polls at every scheduled refresh. Lifting it
-    (say, keeping replicas active while announcements arrive) belongs with group-wide idling.
+  - Every replica goes inactive about 5 minutes after its engine opens. Elasticsearch skips a search-idle shard's
+    refresh only while the shard is active (`IndexShard.active`, cleared by `flushOnIdle` once the engine's
+    `getLastWriteNanos` is `indices.memory.shard_inactive_time`, 5 min, old, and set again only by indexing
+    operations): a replica receives no writes, so its last write is its engine's opening, and once inactive it stays
+    so. The search-idle "no Aspen read on a push" therefore holds only in a replica's first 5 minutes. An inactive
+    replica refreshes when its scheduled refresh is called, search-idle or not: it polls once per announcement, at
+    most once per primary publish. That is still fewer reads than today, where it polls at every scheduled refresh.
+    Lifting it (say, keeping replicas active while announcements arrive) belongs with group-wide idling.
   - An explicit `index.refresh_interval` disables Elasticsearch's search-idle skipping
     (`IndexSettings.isExplicitRefresh`), so a search-idle replica of such an index polls on each announcement too.
     Aspen indices default to 5 s without writing the setting, so this applies only to an index that sets it. It also
     belongs with group-wide idling.
+  - In both cases (inactive, or an explicit interval) Elasticsearch runs the non-blocking `maybeRefresh`, which skips
+    behind a poll in flight that may have read Aspen before the publish; with `refresh_interval: -1` nothing would
+    retry. Hence the handler's check after `scheduledRefresh`: no refresh pending and the announcement unshown, it
+    queues the blocking `refreshForAnnouncement`.
   - A new replica can miss an announcement published between its engine's opening read of the newest point and the
     engine's install on its shard (the handler finds no search engine yet and ignores it). It catches up at the next
     publish, or at its fallback poll (30 s by default).

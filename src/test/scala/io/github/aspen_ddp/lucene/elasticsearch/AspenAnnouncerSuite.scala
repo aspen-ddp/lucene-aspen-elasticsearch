@@ -43,3 +43,16 @@ class AspenAnnouncerSuite extends AnyFunSuite:
     announcer.announce(1, 2)
     assert(sent.toList == List((1L, 1L), (1L, 2L)))
   }
+
+  test("a send that throws a fatal error ends the send and propagates the error") {
+    val sent = ArrayBuffer.empty[(Long, Long)]
+    var first = true
+    val announcer = AspenAnnouncer((term, version, done) =>
+      sent += ((term, version))
+      if first then
+        first = false
+        throw OutOfMemoryError("send failed"))
+    assertThrows[OutOfMemoryError](announcer.announce(1, 1))
+    announcer.announce(1, 2)
+    assert(sent.toList == List((1L, 1L), (1L, 2L)))
+  }

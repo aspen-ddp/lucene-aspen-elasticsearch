@@ -7,7 +7,7 @@ import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
 import org.elasticsearch.common.util.concurrent.EsExecutors
 import org.elasticsearch.core.TimeValue
-import org.elasticsearch.index.shard.ShardId
+import org.elasticsearch.index.shard.{IndexShard, ShardId}
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.injection.guice.Inject
 import org.elasticsearch.logging.LogManager
@@ -52,14 +52,20 @@ final class AspenPublishedRequest(val shardId: ShardId, val primaryTerm: Long, v
   * holding an assigned search copy of the shard (`assignedUnpromotableShards`: started or initializing, a relocating
   * copy's target included). It responds once every send has ended, by its (empty) reply, a failure or `SendTimeout`, so
   * the engine's announcer (`AspenAnnouncer`, one announcement in flight) sends to a slow replica no faster than it
-  * answers; with no such node it responds at once. A failed send is logged at debug and fails nothing. A lost announcement leaves a replica behind until the next one, or its fallback
-  * poll (`index.aspen.replica_fallback_poll_interval`).
+  * answers; with no such node it responds at once. A failed send is logged at debug and fails nothing. A lost
+  * announcement leaves a replica behind until the next one, or its fallback poll
+  * (`index.aspen.replica_fallback_poll_interval`). Named in `internal:`, as Elasticsearch's own node-internal actions
+  * are: under Elasticsearch security the system context it runs in is granted `internal:*`, and its request is not an
+  * `IndicesRequest`, which an `indices:` action may need.
   *
   * On a replica's node, on the refresh pool, the handler gives the announcement to the shard's `AspenSearchEngine`. If
   * it is not shown yet, a searched replica queues a refresh (`refreshForAnnouncement`), and a search-idle one runs
-  * Elasticsearch's scheduled refresh, which skips the refresh and records it pending, so its next search polls. A
-  * missing shard, or an engine that is not an `AspenSearchEngine` (a copy still recovering, which opens the newest point
-  * as it starts), ignores it. It answers OK in every case: the sender has nothing to do with a failure
+  * Elasticsearch's scheduled refresh, which skips the refresh and records it pending, so its next search polls. That
+  * skip happens only while the shard is active and its index has no explicit refresh interval; otherwise Elasticsearch
+  * runs the non-blocking `maybeRefresh`, skipped behind a poll in flight, so once the scheduled refresh completes,
+  * with no refresh pending and the announcement still unshown, the handler queues `refreshForAnnouncement`. A missing
+  * shard, or an engine that is not an `AspenSearchEngine` (a copy still recovering, which opens the newest point as it
+  * starts), ignores it. It answers OK in every case: the sender has nothing to do with a failure
   */
 final class TransportAspenPublishedAction @Inject() (transportService: TransportService,
                                                      actionFilters: ActionFilters,
@@ -110,11 +116,27 @@ final class TransportAspenPublishedAction @Inject() (transportService: Transport
           case _ => None
         .filter(_.announced(request.primaryTerm, request.version))
         .foreach: engine =>
-          if s.isSearchIdle then s.scheduledRefresh(ActionListener.noop())
+          if s.isSearchIdle then
+            // Elasticsearch skips the refresh, recording it pending, only if the shard is also active and its index
+            // has no explicit refresh interval; otherwise it runs the non-blocking maybeRefresh, which skips behind a
+            // poll in flight that may have read Aspen before the publish. Then, with nothing pending, the
+            // announcement still unshown, a blocking refresh is queued: nothing else may poll (refresh_interval -1)
+            s.scheduledRefresh(ActionListener.running(() => afterScheduledRefresh(s, engine)))
           else engine.refreshForAnnouncement()
 
+  /** After a search-idle shard's scheduled refresh for an announcement, on response or failure (perhaps on another
+    * thread): queues a blocking refresh unless the shard recorded a refresh pending, which its next search runs, or the
+    * announcement is shown
+    */
+  private def afterScheduledRefresh(shard: IndexShard, engine: AspenSearchEngine): Unit =
+    try
+      if !shard.hasRefreshPending && engine.announcementUnshown then
+        engine.refreshForAnnouncement()
+    catch
+      case NonFatal(e) => log.debug(s"${shard.shardId}: refreshing for an announcement failed on this node", e)
+
 object TransportAspenPublishedAction:
-  val Name = "indices:internal/aspen/published"
+  val Name = "internal:aspen/published"
 
   val TYPE: ActionType[ActionResponse.Empty] = new ActionType[ActionResponse.Empty](Name)
 

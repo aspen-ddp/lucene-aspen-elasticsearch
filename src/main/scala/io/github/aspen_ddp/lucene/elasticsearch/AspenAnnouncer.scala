@@ -3,6 +3,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import org.apache.logging.log4j.LogManager
 
 import java.util.concurrent.atomic.AtomicBoolean
+import scala.util.control.NonFatal
 
 /** Sends an engine's announcements of published points, one at a time, keeping only the newest while one is sent.
   *
@@ -13,7 +14,8 @@ import java.util.concurrent.atomic.AtomicBoolean
   * newest point, so the older ones are dropped, and the sends never queue up behind a slow or unreachable replica.
   *
   * A `send` that throws counts as ended (logged at debug), so a failing send never stops later announcements. Calls to
-  * `done` after the first for a send are ignored. `announce` never throws.
+  * `done` after the first for a send are ignored. `announce` throws only a fatal error (`NonFatal` false) from `send`,
+  * which still ends the send first.
   *
   * @param send starts sending (primary term, version) and calls the function it is given when the send ends
   */
@@ -53,9 +55,13 @@ final class AspenAnnouncer(send: (Long, Long, () => Unit) => Unit):
     try
       send(primaryTerm, version, () => end())
     catch
-      case e: Throwable =>
+      case NonFatal(e) =>
         log.debug(s"announcing ($primaryTerm, $version) failed: $e")
         end()
+      case e: Throwable =>
+        // Fatal (an OutOfMemoryError): the send still ends, so the announcer is not left in flight, then it propagates
+        try end()
+        finally throw e
 
 object AspenAnnouncer:
   private val log = LogManager.getLogger(classOf[AspenAnnouncer])
