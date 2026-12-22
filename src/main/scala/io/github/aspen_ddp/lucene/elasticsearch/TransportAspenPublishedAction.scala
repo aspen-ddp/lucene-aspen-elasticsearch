@@ -2,19 +2,22 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.action.{ActionListener, ActionRequest, ActionRequestValidationException, ActionResponse,
   ActionType}
-import org.elasticsearch.action.support.{ActionFilters, TransportAction}
+import org.elasticsearch.action.support.{ActionFilters, RefCountingRunnable, TransportAction}
 import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
 import org.elasticsearch.common.util.concurrent.EsExecutors
+import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.shard.ShardId
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.injection.guice.Inject
 import org.elasticsearch.logging.LogManager
 import org.elasticsearch.tasks.{Task, TaskId}
 import org.elasticsearch.threadpool.ThreadPool
-import org.elasticsearch.transport.{TransportChannel, TransportResponseHandler, TransportService}
+import org.elasticsearch.transport.{TransportChannel, TransportRequestOptions, TransportResponseHandler,
+  TransportService}
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** An announcement that a shard's primary published a point to Aspen: its primary term and its `SegmentInfos` version.
@@ -47,8 +50,9 @@ final class AspenPublishedRequest(val shardId: ShardId, val primaryTerm: Long, v
   * On the primary's node (`AspenEngineFactory`'s `send`, through the node client, after each publish while the shard
   * has a search copy) it reads the applied cluster state, and sends one node-level request (`NodeName`) to each node
   * holding an assigned search copy of the shard (`assignedUnpromotableShards`: started or initializing, a relocating
-  * copy's target included). It responds at once, without waiting for the replies, which are empty; a failed send is
-  * logged at debug and fails nothing. A lost announcement leaves a replica behind until the next one, or its fallback
+  * copy's target included). It responds once every send has ended, by its (empty) reply, a failure or `SendTimeout`, so
+  * the engine's announcer (`AspenAnnouncer`, one announcement in flight) sends to a slow replica no faster than it
+  * answers; with no such node it responds at once. A failed send is logged at debug and fails nothing. A lost announcement leaves a replica behind until the next one, or its fallback
   * poll (`index.aspen.replica_fallback_poll_interval`).
   *
   * On a replica's node, on the refresh pool, the handler gives the announcement to the shard's `AspenSearchEngine`. If
@@ -82,13 +86,17 @@ final class TransportAspenPublishedAction @Inject() (transportService: Transport
       val copies =
         if routing.isEmpty || shardId.id >= routing.get.size then Seq.empty
         else routing.get.shard(shardId.id).assignedUnpromotableShards().asScala.toSeq
-      for nodeId <- copies.map(_.currentNodeId).distinct do
-        Option(state.nodes().get(nodeId)).foreach: node =>
+      val nodes = copies.map(_.currentNodeId).distinct.flatMap(id => Option(state.nodes().get(id)))
+      // Responds once every send has ended (a reply, a failure or the timeout), at once with no node: the announcer
+      // keeps one announcement in flight per engine, so a slow replica delays the next rather than piling them up
+      Using.resource(new RefCountingRunnable(() => l.onResponse(ActionResponse.Empty.INSTANCE))): refs =>
+        for node <- nodes do
           transportService.sendRequest(node, TransportAspenPublishedAction.NodeName, request,
-            TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, ActionListener.wrap(
-              (_: Void) => (),
-              (e: Exception) => log.debug(s"$shardId: announcing to ${node.getName} failed", e))))
-      l.onResponse(ActionResponse.Empty.INSTANCE))
+            TransportRequestOptions.timeout(TransportAspenPublishedAction.SendTimeout),
+            TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, ActionListener.releaseAfter(
+              ActionListener.wrap((_: Void) => (),
+                (e: Exception) => log.debug(s"$shardId: announcing to ${node.getName} failed", e)),
+              refs.acquire()))))
 
   /** Gives `request`'s announcement to this node's copy of its shard, if that copy is a search engine */
   private def received(request: AspenPublishedRequest): Unit =
@@ -112,6 +120,11 @@ object TransportAspenPublishedAction:
 
   /** The node-level request, sent to each node holding a search copy */
   val NodeName: String = Name + "[n]"
+
+  /** The longest a node-level send is waited for: a replica that does not answer delays its shard's next
+    * announcement by at most this
+    */
+  val SendTimeout: TimeValue = TimeValue.timeValueSeconds(10)
 
   /** Tests: names of indices whose announcements each node answers OK and ignores */
   val dropped: java.util.Set[String] = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()

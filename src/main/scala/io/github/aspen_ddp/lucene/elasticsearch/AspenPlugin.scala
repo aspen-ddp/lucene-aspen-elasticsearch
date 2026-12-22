@@ -24,6 +24,7 @@ import org.elasticsearch.plugins.ActionPlugin.ActionHandler
 import org.elasticsearch.action.{ActionListener, ActionResponse}
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
 import org.elasticsearch.client.internal.Client
+import org.elasticsearch.common.util.concurrent.ThreadContext
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy
 import org.elasticsearch.indices.recovery.{RecoverySettings, StatelessPrimaryRelocationAction,
   StatelessUnpromotableRelocationAction}
@@ -34,7 +35,7 @@ import java.util.{Collections, Optional}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
+import scala.util.{Try, Using}
 
 /** The plugin that stores shards of Aspen indices in Aspen through lucene-aspen. Its parts (the translog, the store,
   * replicas, allocation, caches and tiers) are added stage by stage: see docs/Design.md. For an index whose
@@ -56,17 +57,20 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     send = (shardId, term, version, done) =>
       nodeClient match
         case None => done()
-        case Some(c) =>
-          c.execute(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
-            ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
-              (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
-              () => done())))
+        case Some((c, threadContext)) =>
+          // As the node's own, not as whatever request's context the publishing thread carries (a user's refresh)
+          Using.resource(threadContext.stashContext()): _ =>
+            threadContext.markAsSystemContext()
+            c.execute(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
+              ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
+                (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
+                () => done())))
 
   /** The node's cluster service, set by `createComponents` */
   @volatile private var clusterService: Option[ClusterService] = None
 
-  /** The node's client, set by `createComponents` */
-  @volatile private var nodeClient: Option[Client] = None
+  /** The node's client and its thread pool's context, set by `createComponents` */
+  @volatile private var nodeClient: Option[(Client, ThreadContext)] = None
   private lazy val translogProvider = AspenTranslogProvider()
 
   /** The node's connection to Aspen, set once by `startAspen`; `None` on a node without `aspen.client.config` */
@@ -130,7 +134,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
     clusterService = Some(services.clusterService())
-    nodeClient = Some(services.client())
+    nodeClient = Some((services.client(), services.threadPool().getThreadContext))
     startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())

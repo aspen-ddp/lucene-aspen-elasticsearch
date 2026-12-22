@@ -345,7 +345,7 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
     searchEngineOn(cluster, node, index).beforeAspenRefresh = () => polls.incrementAndGet(): Unit
     polls
 
-  atest("a replica shows a new document pushed by the primary, with no poll of its own"):
+  atest("a replica shows a new document pushed by the primary, polling only on the push"):
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", aspen(1, pushed*))
       val replica = replicaNodes(cluster, "aspen").head
@@ -375,6 +375,8 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       val replica = replicaNodes(cluster, "aspen").head
       val primary = primaryNode(cluster, "aspen")
       val polls = countPolls(cluster, replica, "aspen")
+      // The replica's own scheduled refresh would also record the pending refresh within 5 s, so this test does not
+      // show the handler records it at once: "Review Focus 4" does, its search coming right after the publish
       eventually(30.seconds)(shardOn(cluster, replica, "aspen").isSearchIdle) shouldBe true
       polls.set(0)
       put(cluster, "aspen", "a")
@@ -384,6 +386,17 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       Thread.sleep(2000)
       polls.get shouldBe 0
       foundOn(cluster, replica, "aspen", "a") shouldBe 1
+
+  atest("a burst of wait_for writes, each announced, completes and the replica finds every document"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", aspen(1, pushed*))
+      val replica = replicaNodes(cluster, "aspen").head
+      // Concurrent, so publishes come while announcements are in flight: the announcer coalesces them
+      val writes = (0 until 20).map: i =>
+        cluster.client(cluster.master).prepareIndex("aspen").setId(s"d$i").setSource("body", s"hello $i")
+          .setRefreshPolicy(WriteRequest.RefreshPolicy.WAIT_UNTIL).execute()
+      writes.foreach(_.actionGet(timeout))
+      countOn(cluster, replica, "aspen") shouldBe 20
 
   atest("with announcements dropped, a replica catches up at its fallback poll"):
     withAspenCluster(2): cluster =>
