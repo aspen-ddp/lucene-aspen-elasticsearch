@@ -52,14 +52,18 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
           Try(dir.close())
     yield res
 
-  /** What a reader on another directory of `index` shows: its document count and decoded user data */
-  private def published(index: AspenIndex): (Int, CheckpointUserData.Decoded) =
+  /** What a reader on another directory of `index` shows: its document count, decoded user data and point's version
+    * (`SegmentInfos.getVersion`)
+    */
+  private def published(index: AspenIndex): (Int, CheckpointUserData.Decoded, Long) =
     val dir = open(index)
     try
       val manager = new AspenNrtReaderManager(dir)
       try
         val reader = manager.acquire()
-        try (reader.numDocs, CheckpointUserData.decode(AspenNrtReaderManager.segmentInfos(reader).getUserData))
+        try
+          val infos = AspenNrtReaderManager.segmentInfos(reader)
+          (reader.numDocs, CheckpointUserData.decode(infos.getUserData), infos.getVersion)
         finally manager.release(reader)
       finally manager.close()
     finally dir.close()
@@ -71,7 +75,7 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         assert(engine.isInstanceOf[AspenPrimaryEngine], s"the factory made a ${engine.getClass.getName}")
         (0 until 3).foreach(i => fixture.index(engine, s"doc-$i"))
         engine.refresh("test")
-        val (docs, data) = published(index)
+        val (docs, data, _) = published(index)
         docs shouldBe 3
         data.primaryTerm shouldBe Some(fixture.primaryTerm.get)
         data.localCheckpoint shouldBe 2
@@ -120,16 +124,16 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         (0 until 3).foreach(i => fixture.index(first, s"doc-$i"))
         first.refresh("test")
       finally first.close()
-      published(index) shouldBe (3, CheckpointUserData.Decoded(2, 2, Some(1)))
+      published(index).take(2) shouldBe (3, CheckpointUserData.Decoded(2, 2, Some(1)))
       // The new engine's writer holds the last commit (no documents) until its translog is replayed
       fixture.primaryTerm.set(2)
       val engine = fixture.newEngine()
       try
         engine.refresh("before-recovery")
-        published(index) shouldBe (3, CheckpointUserData.Decoded(2, 2, Some(1)))
+        published(index).take(2) shouldBe (3, CheckpointUserData.Decoded(2, 2, Some(1)))
         engine.recoverFromTranslog(new TranslogHandler(fixture.mapperService), Long.MaxValue)
         engine.refresh("after-recovery")
-        val (docs, data) = published(index)
+        val (docs, data, _) = published(index)
         docs shouldBe 3
         data.primaryTerm shouldBe Some(2)
         data.localCheckpoint shouldBe 2
@@ -172,6 +176,87 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         f.actionGet(30, TimeUnit.SECONDS)
         published(index)._1 shouldBe 2
         engine.refreshNeeded() shouldBe false
+      finally engine.close()
+
+  // Announcements: each publish that succeeds tells the search replicas of the point's (primary term, version)
+
+  /** The announcements an engine made, in order */
+  private final class Announcements:
+    val made = new ConcurrentLinkedQueue[(Long, Long)]()
+    val announce: (Long, Long) => Unit = (term, version) => made.add((term, version)): Unit
+    def all: Seq[(Long, Long)] = made.asScala.toSeq
+
+  atest("each refresh that publishes announces the published point's term and version, once"):
+    onShard(term = 2L): (index, _, fixture) =>
+      val announcements = Announcements()
+      val engine = fixture.openEngine(announce = announcements.announce)
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        fixture.index(engine, "doc-1")
+        engine.refresh("test")
+        val made = announcements.all
+        made should have size 2
+        made.map(_._1) shouldBe Seq(2L, 2L)
+        made(1)._2 shouldBe published(index)._3
+        made(0)._2 should be < made(1)._2
+      finally engine.close()
+
+  atest("a refresh with nothing new announces nothing"):
+    onShard(): (_, _, fixture) =>
+      val announcements = Announcements()
+      val engine = fixture.openEngine(announce = announcements.announce)
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        announcements.all should have size 1
+        engine.refresh("test")
+        announcements.all should have size 1
+      finally engine.close()
+
+  atest("a primary without a search copy announces nothing"):
+    onShard(): (index, _, fixture) =>
+      val announcements = Announcements()
+      val engine = fixture.openEngine(hasSearchCopy = () => false, announce = announcements.announce)
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        published(index)._1 shouldBe 1
+        announcements.all shouldBe empty
+      finally engine.close()
+
+  atest("a failed publish announces nothing; its retry announces once it succeeds"):
+    onShard(): (index, _, fixture) =>
+      val announcements = Announcements()
+      val engine = fixture.openEngine(announce = announcements.announce)
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        announcements.all should have size 1
+        fixture.index(engine, "doc-1")
+        @volatile var failed = false
+        engine.asInstanceOf[AspenPrimaryEngine].beforePublish = () =>
+          if !failed then
+            failed = true
+            throw new IOException("Aspen unreachable")
+        engine.refresh("failing")
+        assert(failed, "the publish never ran")
+        announcements.all should have size 1
+        val f = new PlainActionFuture[Engine.RefreshResult]()
+        engine.maybeRefresh("scheduled", f)
+        f.actionGet(30, TimeUnit.SECONDS)
+        announcements.all should have size 2
+        announcements.all.last._2 shouldBe published(index)._3
+      finally engine.close()
+
+  atest("the first publish, after translog recovery, is announced"):
+    onShard(): (index, _, fixture) =>
+      val announcements = Announcements()
+      val engine = fixture.openEngine(announce = announcements.announce)
+      try
+        announcements.all shouldBe empty
+        engine.refresh("test")
+        announcements.all shouldBe Seq((fixture.primaryTerm.get, published(index)._3))
       finally engine.close()
 
   atest("a relocation's pre-flush whose publish fails refuses nothing; the hand-off refuses until a publish succeeds"):

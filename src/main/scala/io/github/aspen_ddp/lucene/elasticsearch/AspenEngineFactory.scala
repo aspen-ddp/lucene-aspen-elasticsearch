@@ -20,12 +20,19 @@ import org.elasticsearch.index.shard.ShardId
   * being handed off to a relocation target (its store marked in `AspenHandoffs`): `IndexShard.resetEngine` swaps its
   * primary engine for that search engine, whose writer-mode directory it never writes through
   *
+  * Each primary engine announces the points it publishes, while its shard has a search copy, through its own
+  * `AspenAnnouncer` over `send` for its shard: one announcement in flight per engine, the newest waiting.
+  *
   * @param warm how primary engines warm new segments (`Prewarm.warm`; tests record the calls)
   * @param hasSearchCopy whether a shard has an assigned search copy (`AspenSearchCopies`), asked by its primary engine
-  *   at each scheduled refresh: only without one may it go search-idle. By default every shard has one
+  *   at each scheduled refresh, where only without one may it go search-idle, and at each publish, which only with
+  *   one is announced. By default every shard has one
+  * @param send starts sending a shard's announcement (primary term, version) to its search replicas, and calls the
+  *   function it is given once the send ends; see `AspenAnnouncer`. By default nothing is sent
   */
 final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
-                               hasSearchCopy: ShardId => Boolean = _ => true) extends EngineFactory:
+                               hasSearchCopy: ShardId => Boolean = _ => true,
+                               send: AspenEngineFactory.Send = AspenEngineFactory.NoSend) extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
     * replica's engine, or a handed-off primary's, is opened as is
@@ -43,4 +50,12 @@ final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
         throw new LockObtainFailedException(s"cannot set the lock token to primary term $term", e)
     config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
     val shardId = config.getShardId
-    new AspenPrimaryEngine(config, warm, () => hasSearchCopy(shardId))
+    val announcer = AspenAnnouncer(send(shardId, _, _, _))
+    new AspenPrimaryEngine(config, warm, () => hasSearchCopy(shardId), announcer.announce)
+
+object AspenEngineFactory:
+  /** Starts sending a shard's announcement (primary term, version), calling the function given once the send ends */
+  type Send = (ShardId, Long, Long, () => Unit) => Unit
+
+  /** Sends nothing: the send ends at once */
+  val NoSend: Send = (_, _, _, done) => done()

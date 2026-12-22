@@ -130,16 +130,22 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     AspenEngineFactory().newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending; a primary engine
-    * warms through `warm`, and answers whether its shard has a search copy through `hasSearchCopy`
+    * warms through `warm`, answers whether its shard has a search copy through `hasSearchCopy`, and announces each
+    * published point's (primary term, version) through `announce`, called by a send that then ends at once
     */
-  def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true): Engine =
-    AspenEngineFactory(warm, _ => hasSearchCopy()).newReadWriteEngine(config)
+  def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true,
+                announce: (Long, Long) => Unit = (_, _) => ()): Engine =
+    val send: AspenEngineFactory.Send = (_, term, version, done) =>
+      try announce(term, version)
+      finally done()
+    AspenEngineFactory(warm, _ => hasSearchCopy(), send).newReadWriteEngine(config)
 
   /** Opens an engine on the shard through `AspenEngineFactory` and recovers it from its translog, as
-    * `EngineTestCase.createEngine` does; a primary engine warms through `warm`
+    * `EngineTestCase.createEngine` does; a primary engine warms through `warm` and announces through `announce`
     */
-  def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true): Engine =
-    val engine = newEngine(warm, hasSearchCopy)
+  def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true,
+                 announce: (Long, Long) => Unit = (_, _) => ()): Engine =
+    val engine = newEngine(warm, hasSearchCopy, announce)
     try
       engine.recoverFromTranslog(new TranslogHandler(mapperService), Long.MaxValue)
       engine

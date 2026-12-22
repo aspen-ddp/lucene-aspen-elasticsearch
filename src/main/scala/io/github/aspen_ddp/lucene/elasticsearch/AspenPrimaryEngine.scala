@@ -43,11 +43,25 @@ import scala.compiletime.uninitialized
   * the whole index, runs in the background (see `warmNewSegments`). With warming disabled no listener is registered.
   * Ported from lucene-aspen-opensearch's `AspenPrimaryEngine`; see docs/Design.md, "Caches and warming"
   *
+  * Each publish that succeeds and publishes a point announces it, while the shard has a search copy
+  * (`hasSearchCopy`), through `announce(term, version)`: the term written in the point's user data and its
+  * `SegmentInfos.getVersion`, which search replicas compare with the point they show. `AspenNrtPublisher` publishes only
+  * when the writer's reader changed and says nothing of it, so the user-data callback, run once per point inside the
+  * publish, records the point, and the engine announces it after the publish returns (its record committed). A refresh
+  * with nothing new announces nothing; a failed publish announces nothing, and its retry announces once it succeeds; a
+  * fenced one announces nothing. `announce` (an `AspenAnnouncer`'s, from `AspenEngineFactory`) never blocks: the
+  * refresh never waits on the replicas. See docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md
+  *
   * @param warm warms a new reader's segments that the previous reader did not have (`Prewarm.warm`; tests record
   *             the calls)
+  * @param hasSearchCopy whether the shard has an assigned search copy: only without one may the primary go
+  *                      search-idle, and only with one are its publishes announced
+  * @param announce announces a published point's (primary term, version) to the shard's search replicas; must never
+  *                 block or throw
   */
 final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Warm = Prewarm.warm,
-                               hasSearchCopy: () => Boolean = () => true)
+                               hasSearchCopy: () => Boolean = () => true,
+                               announce: (Long, Long) => Unit = (_, _) => ())
     extends InternalEngine(config):
 
   /** The engine's `IndexWriter`, kept by `createWriter` */
@@ -189,27 +203,44 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     /** Built at the first refresh once translog recovery is done; null until then. Guarded by `this` */
     private var publisher: AspenNrtPublisher = null
 
+    /** The (primary term, version) of the point the current publishing call published, set by `userData` as it
+      * writes the point; cleared before each call, so it is set after one only if that call published a point.
+      * Guarded by `this`
+      */
+    private var publishedPoint: Option[(Long, Long)] = None
+
     override def beforeRefresh(): Unit = localCheckpoint = getProcessedLocalCheckpoint
 
     override def afterRefresh(didRefresh: Boolean): Unit =
       if didRefresh || retry || synchronized(publisher == null) then publish()
 
+    /** The user data of the point being published, `infos`; records its term and version (`publishedPoint`). Runs
+      * inside a publishing call, with `this` held
+      */
     private def userData(infos: SegmentInfos): java.util.Map[String, String] =
       beforePublish()
-      CheckpointUserData.encode(localCheckpoint, engineConfig.getPrimaryTermSupplier.getAsLong)
+      val term = engineConfig.getPrimaryTermSupplier.getAsLong
+      publishedPoint = Some((term, infos.getVersion))
+      CheckpointUserData.encode(localCheckpoint, term)
 
     /** Publishes the writer's newest point, building the publisher (which publishes it) on the first call once
-      * translog recovery is done. Runs inside the internal reader manager's refresh, after `beforeRefresh`
+      * translog recovery is done, then announces the point, if one was published and the shard has a search copy.
+      * Runs inside the internal reader manager's refresh, after `beforeRefresh`. A failed publish announces nothing;
+      * its retry publishes, and so announces, again
       */
     private def publish(): Unit =
       if !stopping && !pendingTranslogRecovery() then
         try
-          synchronized:
+          val point = synchronized:
+            publishedPoint = None
             if publisher == null then
               if !stopping then publisher = new AspenNrtPublisher(writer, directory, Some(userData))
             else
               publisher.publish()
+            publishedPoint
           retry = false
+          point.foreach: (term, version) =>
+            if hasSearchCopy() then announce(term, version)
         catch
           case e: Exception if stopping || isClosed.get =>
             logger.debug(s"Publishing the NRT checkpoint of $shardId failed while the engine is closing", e)
