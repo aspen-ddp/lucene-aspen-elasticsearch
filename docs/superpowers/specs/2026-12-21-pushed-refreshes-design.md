@@ -1,0 +1,199 @@
+# Pushed refreshes to search replicas (`Todo.txt` item 1)
+
+**Status:** designed, not yet built.
+
+## Intent
+
+A search replica of an Aspen index learns of new data by polling. `AspenSearchEngine.refreshNeeded` is always true, so
+each scheduled refresh (5 s by default) runs lucene-aspen's `AspenNrtReaderManager.maybeRefreshBlocking`, which lists
+the shard's file table (O(files)) and reads the checkpoint object, even when nothing changed. That puts a steady load on
+Aspen of shards × replicas / interval, and a replica lags its primary by up to two intervals: the primary's refresh,
+then the replica's next poll.
+
+Elasticsearch's stateless search shards never poll: the indexing shard notifies them of each new commit. This item does
+the same here. After each publish that moves the point forward, the primary tells its search copies, which refresh on
+that message. A slow fallback poll covers a lost message.
+
+## Goals, non-goals, anti-goals
+
+- Goal: a replica that is being searched shows a published point about one network round trip after the primary's
+  refresh returns. Today it can take up to one refresh interval.
+- Goal: a replica with nothing new to show reads nothing from Aspen between fallback polls (30 s by default), searched
+  or not.
+- Goal: a search-idle replica reads nothing from Aspen when it is told of a new point. Its next search refreshes it, as
+  Elasticsearch's search-idle does today.
+- Non-goal: **group-wide idling** (a primary with search copies skipping its scheduled refreshes while no copy is
+  searched, a waking replica asking it to refresh). The user chose to make it a follow-up item; this design leaves room
+  for it.
+- Non-goal: batching the notifications of many shards bound for one node into one message.
+- Non-goal: changing explicit refreshes and `refresh=wait_for`. They keep sending Elasticsearch's
+  `indices:admin/refresh/unpromotable` and waiting for the replicas' replies.
+- Anti-goal: a lost or failed notification failing a shard, or leaving a replica behind for longer than the fallback
+  interval.
+- Anti-goal: notifications slowing the primary's refresh. The refresh never waits on the network.
+
+## Constraints
+
+- No fork change, no reflection, no copied server code, nothing copied from `x-pack/` (`CLAUDE.md`). Stateless's commit
+  notification is a reference for the shape only.
+- Crash-only: nothing must be released on close. A notification in flight when either end dies is simply lost, and
+  the fallback poll covers it.
+- Indices that are not Aspen indices are untouched.
+- Nothing is needed from lucene-aspen. The primary reads the published `SegmentInfos` version in the publisher's
+  user-data callback, and the replica reads its shown reader's `DirectoryReader.getVersion()`.
+
+## Approaches
+
+1. **Send Elasticsearch's unpromotable refresh** (`UnpromotableShardRefreshRequest` sent straight to the
+   `indices:admin/refresh/unpromotable[u]` handler). It reuses Elasticsearch's receiving side, but depends on an
+   internal handler name and a request that is not plugin API. Its broadcast base also fails the replica on error
+   unless the sender opts out.
+2. **The plugin's own action (chosen by the user).** A small transport action the plugin registers and owns, as
+   stateless owns its commit notification. The plugin sets the semantics: fire-and-forget, never failing a shard, and
+   the replica deciding what to do with it (ignoring a duplicate, deferring while search-idle).
+3. **A fork change** making Elasticsearch fan out unpromotable refreshes after scheduled refreshes. This is hard to
+   justify upstream, since stateless doesn't need it.
+
+## Design
+
+### The message
+
+A new action `TransportAspenPublishedAction`, named `indices:internal/aspen/published`. Its request carries the
+`ShardId`, the primary term, and the `SegmentInfos` version of the published point. It is registered through
+`AspenPlugin.getActions`.
+
+On the primary's node, the action looks up the shard's routing table in the applied cluster state and sends a
+node-level request to each node holding an assigned search copy (`assignedUnpromotableShards`, started or
+initializing; that list already holds a relocating search copy's target, so nothing is added for relocations). The replies are empty. Failures are logged at debug
+and never fail a shard.
+
+### Primary side (`AspenPrimaryEngine`)
+
+- After each publish that succeeds and published a point, the engine calls an `announce(term, version)` callback.
+  `AspenNrtPublisher.publish()` returns nothing and publishes only when the writer's reader changed, so the engine
+  learns of a published point from the user-data callback, which runs once per point inside the publish, before its
+  record is written. The callback records the point's version and term; the engine announces after the publish
+  returns (the record committed), and only if the callback ran during that call. Both publishing calls announce: the
+  publisher's construction (the first point) and `publisher.publish()`. A failed publish keeps the publisher's old
+  reader, so its retry opens a changed reader again and re-publishes, running the callback: the retry announces. `AspenEngineFactory` builds it from the plugin's `NodeClient`
+  and cluster service; tests stub it. It is only called when `hasSearchCopy()` is true, so a primary without replicas
+  sends nothing.
+- `version` is the `SegmentInfos.getVersion()` of the point just published, captured in the existing user-data
+  callback, which receives the infos. `term` is the term written into the point's user data.
+- The send is asynchronous (`client.execute` with a logging listener). The refresh never waits on it.
+- Coalescing per engine: at most one announcement in flight. One that arrives while another is in flight replaces any
+  waiting one, and is sent when the first completes. A burst of `wait_for` refreshes then costs two messages, not one
+  per refresh. This is my call.
+- Publishing is unchanged otherwise: a retried publish announces when it succeeds, and a fenced one announces nothing.
+
+### Replica side (`AspenSearchEngine` and the node-level handler)
+
+- The handler finds the shard (`indicesService.indexService(...).getShardOrNull`). A missing shard, or an engine that
+  is not an `AspenSearchEngine` (a primary relocation target still recovering), is answered OK and ignored: a shard
+  still being created opens the newest point when it starts.
+- It calls `engine.announced(term, version, searchIdle = shard.isSearchIdle())`.
+- `announced` records the newest announcement: the highest term, then the highest version within that term. It then
+  compares the announcement with the shown point:
+  - **Already shown:** the shown point's term is higher, or its term is equal and its reader's version is at least the
+    announced one. Nothing to do. This absorbs the duplicate sent beside Elasticsearch's own unpromotable refresh on
+    explicit and `wait_for` refreshes.
+  - **Not shown, replica searched:** queue a blocking refresh on the refresh pool, as `refreshForListeners` does and
+    sharing its guard (`listenersRefreshQueued`, cleared as any refresh begins): at most one is queued per shard, and
+    an announcement finding one queued that has not begun is covered by it. Blocking, not `maybeRefresh`: a poll in
+    flight may have read Aspen before the primary published, and a non-blocking refresh would be skipped behind it,
+    leaving the replica behind until the next scheduled refresh. (Builder check; my call.)
+  - **Not shown, replica search-idle:** record it and do nothing else. No Aspen read.
+- `refreshNeeded` becomes true when either:
+  - a recorded announcement is not shown yet, or
+  - the last poll that reached Aspen began at least the fallback interval ago.
+
+  Otherwise it is false, so `IndexShard.scheduledRefresh` skips the engine entirely and nothing reads Aspen.
+- What Elasticsearch already does then covers the search-idle case unchanged. A search-idle replica with an unshown
+  announcement has `refreshNeeded` true, so its scheduled refresh is skipped for idleness and records a pending
+  refresh (`setRefreshPending`). Its next search then waits for a refresh (`awaitShardSearchActive`), which polls. A
+  replica whose fallback interval elapsed while idle is the same.
+- Starting state: no announcement recorded; the fallback clock starts as the engine opens, which reads the newest
+  point. For the "already shown" test, a shown point with no term counts as not shown.
+- One gap, accepted: Elasticsearch records a search-idle shard's pending refresh only inside its scheduled refresh
+  (`setRefreshPending`). A search reaching an idle replica between an announcement and the next scheduled refresh
+  finds nothing pending, so it does not wait and may read the older point; the search ends the idleness, and the
+  next scheduled refresh polls. Today `refreshNeeded` is always true, so every tick of an idle replica records a
+  pending refresh. The window is at most one refresh interval, and closing it would need a fork change.
+- A refresh that keeps its reader behind (`lastRefreshKeptBehind`) leaves the announcement unshown, so
+  `refreshNeeded` stays true and the next scheduled refresh retries. A failed poll is the same.
+- `addPrimaryTermAndGenerationListener`, `getTranslogLastWriteLocation`, the listener retries and the handed-off
+  primary's engine are unchanged. A handed-off primary's engine ignores announcements: its point is frozen until it is
+  removed.
+- An explicit `refresh` or `maybeRefresh` still always polls (`IndexShard` calls them only when it decided to
+  refresh). The fallback clock restarts at every poll, whatever started it.
+
+### Setting
+
+`index.aspen.replica_fallback_poll_interval`: index scope, dynamic, default `30s`, minimum `1s`. It is the longest a
+replica goes without polling while nothing is announced. It is my call to make it a setting rather than a constant,
+because tests need a short value and operators may want to trade Aspen load against the cost of a lost message. In
+practice the poll runs at the first scheduled refresh after the interval has passed. With `refresh_interval: -1`
+there is no scheduled refresh, so no fallback poll: a replica then shows only pushed and explicit refreshes, which
+matches what that setting means on the primary.
+
+### Failure and ordering
+
+- A lost notification (network, node restart, a replica not yet in the applied state) leaves that replica behind by at
+  most the fallback interval plus one refresh interval. The next notification also catches it up, since every
+  notification makes it poll for the newest point, not for the announced one.
+- A notification arrives only after the primary's publish returned, so any poll it starts shows that point or a newer
+  one. This is the same argument `addPrimaryTermAndGenerationListener` already relies on.
+- The "already shown" test uses (term, version), which only orders points within one writer's history. Its only
+  effect is skipping a poll. A primary-term change always increases the term. A same-term writer change (primary
+  relocation) flushes before the hand-off, so the new writer continues from a version at least the last published.
+  An announcement that is wrongly judged shown is still caught by the fallback poll.
+
+## Tests
+
+- `AspenPrimaryEngineSuite`:
+  - with a search copy, each refresh that publishes calls `announce` once with the published point's term and version;
+  - a refresh with nothing new announces nothing;
+  - without a search copy, nothing is announced;
+  - a failed publish announces only when its retry succeeds;
+  - coalescing: with the stub holding the first announcement in flight, three more publishes send exactly one more,
+    the newest.
+- `AspenSearchEngineSuite`:
+  - the shown reader's `DirectoryReader.getVersion()` equals the `SegmentInfos` version the primary published (a
+    mismatch would make every announcement look unshown);
+  - an announcement arriving while a poll is in flight still leads to a poll that shows it;
+  - `refreshNeeded` is false after a poll and turns true after the fallback interval, or at an unshown announcement;
+  - an announcement for the shown point does nothing (no Aspen read: `beforeAspenRefresh` counts);
+  - an unshown one with `searchIdle = false` polls and shows it;
+  - with `searchIdle = true` it reads nothing and leaves `refreshNeeded` true;
+  - a refresh that kept its reader behind leaves the announcement unshown.
+- `AspenReplicaSuite` (a `TestCluster`, `refresh_interval: 1s`, fallback interval `1h`):
+  - a document indexed on the primary becomes searchable on the replica's node without an explicit refresh, so only
+    the push can have shown it;
+  - with nothing indexed, the replica's engine reads Aspen no more than the fallback allows over several intervals;
+  - a search-idle replica (`index.search.idle.after: 1s`) does not poll on a push, and its next search finds the
+    document;
+  - with notifications dropped (a test hook on the handler) and a short fallback interval, the replica still catches
+    up within the fallback interval.
+- Existing tests of explicit refresh, `wait_for`, realtime term vectors and relocation keep passing unchanged.
+- `scripts/check-plugin-aspen.sh` (store and replica paths): the one-shard index with a search replica finds every
+  document on both nodes.
+
+## Docs
+
+- `docs/Design.md`:
+  - the comparison table row "replicas see refreshes" (pushed, with the fallback poll);
+  - the "Search engine" paragraph (`refreshNeeded`, announcements);
+  - the "Primary engine" paragraph (announcing after a publish);
+  - settings;
+  - the Status line.
+- `docs/ElasticsearchForkDesign.md`: unchanged (no fork change).
+- `Todo.txt`: item 1 removed, and group-wide idling added as a new item. It covers the primary with search copies
+  idling while no copy is searched, and a waking replica asking it to refresh, with its reasoning from this design's
+  non-goal.
+
+## Left to the builder
+
+- Where the node-level fan-out lives: a broadcast-by-node shape or one `TransportRequest` per target node through
+  `TransportService.sendRequest`, with the handler registered on the plugin's action.
+- How the factory reaches the `NodeClient` (the cluster service already arrives through `createComponents`).
+- The exact test hook for dropping notifications, and how the replica suite counts Aspen polls.
