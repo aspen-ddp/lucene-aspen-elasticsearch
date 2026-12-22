@@ -2,6 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.cluster.metadata.IndexMetadata
 import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.{IndexModule, IndexVersion}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -129,3 +130,13 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
     validators should have size 1
     intercept[IllegalArgumentException](validators.head.validate(null, metadata(enabled, aspenStore),
       metadata(enabled, store -> "fs")))
+
+  test("the replica fallback poll interval defaults to 30s and is a dynamic index setting"):
+    val setting = AspenStoreSettings.ReplicaFallbackPollInterval
+    assert(setting.getKey == "index.aspen.replica_fallback_poll_interval")
+    assert(setting.get(Settings.EMPTY) == TimeValue.timeValueSeconds(30))
+    assert(setting.isDynamic && setting.hasIndexScope)
+
+  test("the replica fallback poll interval refuses less than 1s"):
+    intercept[IllegalArgumentException]:
+      AspenStoreSettings.ReplicaFallbackPollInterval.get(settings("index.aspen.replica_fallback_poll_interval" -> "500ms"))

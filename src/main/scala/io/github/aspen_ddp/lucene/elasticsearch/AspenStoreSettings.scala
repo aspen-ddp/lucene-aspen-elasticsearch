@@ -5,6 +5,7 @@ import org.elasticsearch.cluster.routing.UnassignedInfo
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.compress.CompressedXContent
 import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.{IndexMode, IndexModule, IndexSettingProvider, IndexVersion}
 
 import java.time.Instant
@@ -43,6 +44,14 @@ object AspenStoreSettings:
     // restored index is Aspen exactly when its snapshot's was
     Setting.boolSetting("index.aspen.enabled", false, Setting.Property.IndexScope, Setting.Property.Final,
       Setting.Property.UnmodifiableOnRestore)
+
+  /** The longest a search replica goes without polling the primary's index for a new commit or refresh while nothing is
+    * announced to it (the fallback for a lost announcement); at least 1s. Dynamic, and read from the live index
+    * settings at each use, so a change applies at once
+    */
+  val ReplicaFallbackPollInterval: Setting[TimeValue] =
+    Setting.timeSetting("index.aspen.replica_fallback_poll_interval", TimeValue.timeValueSeconds(30),
+      TimeValue.timeValueSeconds(1), Setting.Property.IndexScope, Setting.Property.Dynamic)
 
   /** Refuses auto-expanded replicas for an Aspen index */
   def checkAutoExpand(autoExpand: AutoExpandReplicas): Unit =
