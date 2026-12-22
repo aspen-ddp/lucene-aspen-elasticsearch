@@ -73,7 +73,8 @@ import scala.util.control.NonFatal
   * closes fail with `AlreadyClosedException`.
   *
   * A shown point whose state cannot be read (malformed user data) keeps the previous state, logged at warn; the
-  * refresh's other listeners still run.
+  * refresh's other listeners still run. An announcement of that point then stays unshown, so the replica polls at
+  * each scheduled refresh, as before announcements.
   *
   * Closing closes the reader manager. Nothing depends on it: the readers' open files are registered under the
   * directory's lease, which expires on its own

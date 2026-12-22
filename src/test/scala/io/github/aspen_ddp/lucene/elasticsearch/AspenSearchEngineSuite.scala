@@ -206,9 +206,11 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         val entered = new CountDownLatch(1)
         val release = new CountDownLatch(1)
         try
-          engine.beforeAspenRefresh = () =>
+          // Held after its Aspen read, before it shows anything: it has read the 5-document point
+          engine.keptBehind = () =>
             entered.countDown()
             release.await()
+            false
           val inFlight = Future(blocking(maybeRefresh(search)))(using ExecutionContext.global)
           entered.await(30, TimeUnit.SECONDS) shouldBe true
           indexAndRefresh(p.primary, primary, docs(5, 8))
@@ -243,6 +245,27 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           waitUntil(10.seconds)(begun.get >= 1)
           // The refresh ends under the refresh lock: a blocking refresh after it waits for it, and keeps behind too
           search.refresh("after")
+          count(search) shouldBe 1
+          engine.refreshNeeded() shouldBe true
+        finally search.close()
+      finally primary.close()
+
+  atest("a failed poll leaves the announcement unshown"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          val failed = new AtomicInteger()
+          engine.beforeAspenRefresh = () =>
+            if failed.getAndIncrement() == 0 then throw new IOException("Aspen unreachable")
+          indexAndRefresh(p.primary, primary, docs(1, 2))
+          val (term, version) = publishedPoint(p.index)
+          engine.announced(term, version) shouldBe true
+          maybeRefresh(search).refreshed shouldBe false
+          failed.get shouldBe 1
           count(search) shouldBe 1
           engine.refreshNeeded() shouldBe true
         finally search.close()

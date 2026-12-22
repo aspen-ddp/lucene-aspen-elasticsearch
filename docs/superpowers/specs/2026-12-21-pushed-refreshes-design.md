@@ -113,7 +113,8 @@ and never fail a shard.
     "Review Focus 4" fails without it.
 - `refreshNeeded` becomes true when either:
   - a recorded announcement is not shown yet, or
-  - the last poll that reached Aspen began at least the fallback interval ago.
+  - the last poll began at least the fallback interval ago (any poll, failed ones included, so an Aspen
+    outage is not polled harder).
 
   Otherwise it is false, so `IndexShard.scheduledRefresh` skips the engine entirely and nothing reads Aspen.
 - A search-idle replica whose fallback interval elapsed is handled by Elasticsearch unchanged: `refreshNeeded` turns
