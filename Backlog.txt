@@ -68,7 +68,7 @@ an item moves there when it is decided.
 4. Propose the fork's changes upstream
    Each fork change (docs/ElasticsearchForkDesign.md) as its own pull request with its tests, under Elastic's
    contributor agreement; then target a stock Elasticsearch release that includes them. Item 1 and item 7 here are
-   best raised alongside, and Todo.txt item 2's fork change with them.
+   best raised alongside, and Todo.txt item 1's fork change with them.
 
 5. Builds for released Elasticsearch 9.x versions
    A branch of the fork's changes on a release branch, and a plugin built for each version (a classic plugin must match
@@ -108,7 +108,7 @@ an item moves there when it is decided.
 
 10. An aspen snapshot repository
    Possible behaviour: a RepositoryPlugin whose blob store is Aspen, so snapshots need no separate object store; with
-   chunk sharing (Todo.txt item 6's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
+   chunk sharing (Todo.txt item 2's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
    API does not offer today.
    Drawbacks: snapshots then share the failure domain of the indices they protect.
 

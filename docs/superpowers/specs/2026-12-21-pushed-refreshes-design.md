@@ -1,6 +1,7 @@
 # Pushed refreshes to search replicas (`Todo.txt` item 1)
 
-**Status:** designed, not yet built.
+**Status:** implemented (commits 0bcb604..458d25e). Where this spec and the code differed, the spec was corrected to
+the code; `docs/Design.md` ("Pushed refreshes") describes it as built.
 
 ## Intent
 
@@ -21,8 +22,8 @@ that message. A slow fallback poll covers a lost message.
 - Goal: a replica with nothing new to show reads nothing from Aspen between fallback polls (30 s by default), searched
   or not.
 - Goal: a search-idle replica reads nothing from Aspen when it is told of a new point. Its next search refreshes it, as
-  Elasticsearch's search-idle does today. (Within Elasticsearch's own limit: an inactive shard, see "Known limit",
-  refreshes on schedule even when search-idle.)
+  Elasticsearch's search-idle does today. (Within Elasticsearch's own limits, see "Known limits": an inactive shard,
+  or one of an index with an explicit `index.refresh_interval`, refreshes on schedule even when search-idle.)
 - Non-goal: **group-wide idling** (a primary with search copies skipping its scheduled refreshes while no copy is
   searched, a waking replica asking it to refresh). The user chose to make it a follow-up item; this design leaves room
   for it.
@@ -65,8 +66,11 @@ A new action `TransportAspenPublishedAction`, named `indices:internal/aspen/publ
 
 On the primary's node, the action looks up the shard's routing table in the applied cluster state and sends a
 node-level request to each node holding an assigned search copy (`assignedUnpromotableShards`, started or
-initializing; that list already holds a relocating search copy's target, so nothing is added for relocations). The replies are empty. Failures are logged at debug
-and never fail a shard.
+initializing; that list already holds a relocating search copy's target, so nothing is added for relocations), each
+with a 10 s transport timeout. The replies are empty. The local action responds once every node send has ended (a
+reply, a failure or the timeout), at once with no such node, so the announcer's one-in-flight coalescing holds: a slow
+or hung replica delays the shard's next announcement by at most the timeout. Failures are logged at debug and never
+fail a shard.
 
 ### Primary side (`AspenPrimaryEngine`)
 
@@ -81,7 +85,9 @@ and never fail a shard.
   sends nothing.
 - `version` is the `SegmentInfos.getVersion()` of the point just published, captured in the existing user-data
   callback, which receives the infos. `term` is the term written into the point's user data.
-- The send is asynchronous (`client.execute` with a logging listener). The refresh never waits on it.
+- The send is asynchronous (`client.execute` with a logging listener), in a stashed system thread context: the
+  node's own, not that of whatever request the publishing thread carries (a user's refresh). The refresh never waits
+  on it.
 - Coalescing per engine: at most one announcement in flight. One that arrives while another is in flight replaces any
   waiting one, and is sent when the first completes. A burst of `wait_for` refreshes then costs two messages, not one
   per refresh. This is my call.
@@ -121,19 +127,27 @@ and never fail a shard.
   true, its next scheduled refresh is skipped for idleness and records a pending refresh, and its next search polls.
 - Starting state: no announcement recorded; the fallback clock starts as the engine opens, which reads the newest
   point. For the "already shown" test, a shown point with no term counts as not shown.
-- Known limit: Elasticsearch skips a search-idle shard's refresh only while the shard is active (`IndexShard.active`,
-  cleared by `flushOnIdle` after `indices.memory.shard_inactive_time`, 5 min, without writes, and set again only by
-  indexing operations, which a replica never receives). An inactive replica therefore refreshes when its scheduled
-  refresh is called, search-idle or not: it polls once per announcement, at most once per primary publish. That is
-  still fewer reads than today, where it polls at every scheduled refresh. Lifting it (say, keeping replicas active
-  while announcements arrive) belongs with group-wide idling.
+- Known limits:
+  - Elasticsearch skips a search-idle shard's refresh only while the shard is active (`IndexShard.active`, cleared by
+    `flushOnIdle` after `indices.memory.shard_inactive_time`, 5 min, without writes, and set again only by indexing
+    operations, which a replica never receives, so once inactive it stays so). An inactive replica therefore
+    refreshes when its scheduled refresh is called, search-idle or not: it polls once per announcement, at most once
+    per primary publish. That is still fewer reads than today, where it polls at every scheduled refresh. Lifting it
+    (say, keeping replicas active while announcements arrive) belongs with group-wide idling.
+  - An explicit `index.refresh_interval` disables Elasticsearch's search-idle skipping
+    (`IndexSettings.isExplicitRefresh`), so a search-idle replica of such an index polls on each announcement too.
+    Aspen indices default to 5 s without writing the setting, so this applies only to an index that sets it. It also
+    belongs with group-wide idling.
+  - A new replica can miss an announcement published between its engine's opening read of the newest point and the
+    engine's install on its shard (the handler finds no search engine yet and ignores it). It catches up at the next
+    publish, or at its fallback poll (30 s by default).
 - A refresh that keeps its reader behind (`lastRefreshKeptBehind`) leaves the announcement unshown, so
   `refreshNeeded` stays true and the next scheduled refresh retries. A failed poll is the same.
 - `addPrimaryTermAndGenerationListener`, `getTranslogLastWriteLocation`, the listener retries and the handed-off
   primary's engine are unchanged. A handed-off primary's engine ignores announcements: its point is frozen until it is
   removed.
 - An explicit `refresh` or `maybeRefresh` still always polls (`IndexShard` calls them only when it decided to
-  refresh). The fallback clock restarts at every poll, whatever started it.
+  refresh). The fallback clock restarts at every poll begun, whatever started it, failed ones included.
 
 ### Setting
 
@@ -174,7 +188,8 @@ matches what that setting means on the primary.
   - an unshown one with `searchIdle = false` polls and shows it;
   - with `searchIdle = true` it reads nothing and leaves `refreshNeeded` true;
   - a refresh that kept its reader behind leaves the announcement unshown.
-- `AspenReplicaSuite` (a `TestCluster`, `refresh_interval: 1s`, fallback interval `1h`):
+- `AspenReplicaSuite` (a `TestCluster`, `refresh_interval: 1s`, fallback interval `1h`; the search-idle test keeps the
+  default 5 s interval instead, since an explicit one disables search-idle skipping, see "Known limits"):
   - a document indexed on the primary becomes searchable on the replica's node without an explicit refresh, so only
     the push can have shown it;
   - with nothing indexed, the replica's engine reads Aspen no more than the fallback allows over several intervals;
