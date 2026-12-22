@@ -21,7 +21,9 @@ import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentPa
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
 import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
+import org.elasticsearch.action.{ActionListener, ActionResponse}
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
+import org.elasticsearch.client.internal.Client
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy
 import org.elasticsearch.indices.recovery.{RecoverySettings, StatelessPrimaryRelocationAction,
   StatelessUnpromotableRelocationAction}
@@ -45,13 +47,26 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   LinkageCheck.run()
 
   /** Primary engines go search-idle only while their shard has no assigned search copy, read from the node's applied
-    * cluster state (`createComponents` runs before any engine is made; without it, every shard counts as having one)
+    * cluster state (`createComponents` runs before any engine is made; without it, every shard counts as having one).
+    * They announce each point they publish through the node client (`TransportAspenPublishedAction`); a failed
+    * announcement is logged at debug and lost (the replicas' fallback poll covers it)
     */
-  private lazy val engineFactory = AspenEngineFactory(hasSearchCopy = shardId =>
-    clusterService.forall(c => AspenSearchCopies.exist(c.state(), shardId)))
+  private lazy val engineFactory = AspenEngineFactory(
+    hasSearchCopy = shardId => clusterService.forall(c => AspenSearchCopies.exist(c.state(), shardId)),
+    send = (shardId, term, version, done) =>
+      nodeClient match
+        case None => done()
+        case Some(c) =>
+          c.execute(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
+            ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
+              (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
+              () => done())))
 
   /** The node's cluster service, set by `createComponents` */
   @volatile private var clusterService: Option[ClusterService] = None
+
+  /** The node's client, set by `createComponents` */
+  @volatile private var nodeClient: Option[Client] = None
   private lazy val translogProvider = AspenTranslogProvider()
 
   /** The node's connection to Aspen, set once by `startAspen`; `None` on a node without `aspen.client.config` */
@@ -115,6 +130,7 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
     clusterService = Some(services.clusterService())
+    nodeClient = Some(services.client())
     startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())
@@ -273,13 +289,15 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   /** The recovery of a search replica, an open (`TransportAspenReplicaRecoveryAction`), the relocation of a primary, a
     * hand-off (`TransportAspenPrimaryRelocationAction`), and making documents searchable on replicas for realtime term
     * vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch sends these actions but registers handlers for
-    * them only in stateless mode
+    * them only in stateless mode. And the plugin's own: a primary's announcement of each point it publishes to its
+    * search replicas (`TransportAspenPublishedAction`)
     */
   override def getActions: java.util.List[ActionHandler] =
     java.util.List.of(
       new ActionHandler(StatelessUnpromotableRelocationAction.TYPE, classOf[TransportAspenReplicaRecoveryAction]),
       new ActionHandler(StatelessPrimaryRelocationAction.TYPE, classOf[TransportAspenPrimaryRelocationAction]),
-      new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]))
+      new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]),
+      new ActionHandler(TransportAspenPublishedAction.TYPE, classOf[TransportAspenPublishedAction]))
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =

@@ -334,6 +334,70 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
       shardOn(cluster, node, "aspen").isSearchIdle shouldBe true
       foundOn(cluster, node, "aspen", "a") shouldBe 1
 
+  /** Settings of the announcement tests: a 1 s refresh interval, and a fallback poll so far off that within a test
+    * only an announcement (or a search) can make the replica poll
+    */
+  private val pushed = Seq("index.refresh_interval" -> "1s", "index.aspen.replica_fallback_poll_interval" -> "1h")
+
+  /** Counts the Aspen polls of node `node`'s replica of `index` from now on */
+  private def countPolls(cluster: TestCluster, node: Int, index: String): java.util.concurrent.atomic.AtomicInteger =
+    val polls = new java.util.concurrent.atomic.AtomicInteger()
+    searchEngineOn(cluster, node, index).beforeAspenRefresh = () => polls.incrementAndGet(): Unit
+    polls
+
+  atest("a replica shows a new document pushed by the primary, with no poll of its own"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", aspen(1, pushed*))
+      val replica = replicaNodes(cluster, "aspen").head
+      val polls = countPolls(cluster, replica, "aspen")
+      put(cluster, "aspen", "a")
+      // No explicit refresh, and no fallback poll within the test: only the primary's announcement of its scheduled
+      // refresh's point can have made the replica poll
+      eventually(10.seconds)(foundOn(cluster, replica, "aspen", "a") == 1) shouldBe true
+      polls.get should be > 0
+
+  atest("a replica of an index with no writes does not poll Aspen"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", aspen(1, pushed*))
+      settled(cluster, "aspen")
+      val replica = replicaNodes(cluster, "aspen").head
+      val polls = countPolls(cluster, replica, "aspen")
+      // Five scheduled refreshes of the replica, each skipped: nothing announced, and the fallback is an hour off
+      Thread.sleep(5000)
+      polls.get shouldBe 0
+
+  atest("a search-idle replica does not poll on a push, and its next search finds the document"):
+    withAspenCluster(2): cluster =>
+      // The default refresh interval (5 s), not an explicit one: Elasticsearch skips a search-idle shard's scheduled
+      // refresh only when its interval is not set explicitly (`IndexSettings.isExplicitRefresh`)
+      create(cluster, "aspen", aspen(1, "index.aspen.replica_fallback_poll_interval" -> "1h",
+        "index.search.idle.after" -> "1s"))
+      val replica = replicaNodes(cluster, "aspen").head
+      val primary = primaryNode(cluster, "aspen")
+      val polls = countPolls(cluster, replica, "aspen")
+      eventually(30.seconds)(shardOn(cluster, replica, "aspen").isSearchIdle) shouldBe true
+      polls.set(0)
+      put(cluster, "aspen", "a")
+      // Published (read from the primary's engine, which neither counts as a search nor refreshes), so announced;
+      // the idle replica records a pending refresh rather than polling
+      eventually(30.seconds)(shownByEngine(cluster, primary, "aspen", "a")) shouldBe true
+      Thread.sleep(2000)
+      polls.get shouldBe 0
+      foundOn(cluster, replica, "aspen", "a") shouldBe 1
+
+  atest("with announcements dropped, a replica catches up at its fallback poll"):
+    withAspenCluster(2): cluster =>
+      // Its own name: `dropped` is shared by every cluster of the test run
+      val index = "aspen-dropped"
+      TransportAspenPublishedAction.dropped.add(index)
+      try
+        create(cluster, index, aspen(1, "index.refresh_interval" -> "1s",
+          "index.aspen.replica_fallback_poll_interval" -> "2s"))
+        val replica = replicaNodes(cluster, index).head
+        put(cluster, index, "a")
+        eventually(15.seconds)(foundOn(cluster, replica, index, "a") == 1) shouldBe true
+      finally TransportAspenPublishedAction.dropped.remove(index)
+
   /** `index`'s primary node, once its copy is search-idle */
   private def idlePrimary(cluster: TestCluster, index: String): Int =
     val primary = primaryNode(cluster, index)
