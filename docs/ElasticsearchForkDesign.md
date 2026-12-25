@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** eleven changes are implemented (sections 4 to 14), and all five stages of
+**Status:** thirteen changes are implemented (sections 4 to 16), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -44,9 +44,10 @@ and warm tiers", "Local size").
 13. [wait_for refresh reaching a searchable primary's search copies](#13-wait_for-refresh-reaching-a-searchable-primarys-search-copies)
 14. [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary)
 15. [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators)
-16. [New public API at a glance](#16-new-public-api-at-a-glance)
-17. [Compatibility](#17-compatibility)
-18. [Reviewing tips](#18-reviewing-tips)
+16. [No search warmers on an unsearchable copy](#16-no-search-warmers-on-an-unsearchable-copy)
+17. [New public API at a glance](#17-new-public-api-at-a-glance)
+18. [Compatibility](#18-compatibility)
+19. [Reviewing tips](#19-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -107,6 +108,7 @@ extension points.
 | [Per-index shard roles](#10-per-index-shard-roles) | implemented (`Let role strategies see index metadata`, stage 3) | `ShardRoutingRoleStrategy`, `IndexRoutingTable`, `RoutingTable`, `AllocationService`, `MetadataUpdateSettingsService` |
 | [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary) | implemented (`Relocate shared-store primaries copy-free`, stage 3) | `IndexStorePlugin.DirectoryFactory`, `Store`, `IndexService`, `PeerRecoveryTargetService` |
 | [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators) | implemented (`Default 5s refresh for shared-store allocators`) | `IndexSettings` |
+| [No search warmers on an unsearchable copy](#16-no-search-warmers-on-an-unsearchable-copy) | implemented (`Skip search warmers on unsearchable shards`) | `IndexWarmer` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -635,7 +637,39 @@ The setting is not serialized differently, so there is no transport version.
 `testSharedStoreAllocatorExplicitRefreshInterval` (1 s set on a `test_shared` index is accepted and explicit); the
 existing `testDefaultRefreshInterval` and stateless tests are unchanged.
 
-## 16. New public API at a glance
+## 16. No search warmers on an unsearchable copy
+
+### The problem
+
+Each external refresh runs an index's warmers (`IndexWarmer`): they load the global ordinals of fields mapped with
+`eager_global_ordinals`, and the bitset filters of nested documents, so that the next search finds them ready. On an
+`INDEX_ONLY` copy no search ever runs, so this only spends the indexing node's heap and CPU. Elasticsearch leaves both
+warmers out on indexing nodes, but only in stateless mode, where it goes by the node's role. Outside it, an index given
+an `INDEX_ONLY` primary by a role strategy (the plugin's separated indices) warmed for searches it never serves.
+
+### The change
+
+`IndexWarmer.warm` returns before it runs any listener, or records a warm, when the shard's routing entry is not
+searchable.
+
+### Why it is built this way
+
+The copy's role says exactly what matters, whether searches run on it, so nothing about the node or the deployment has
+to be asked. The check is in `warm` rather than where the listeners are registered because they belong to the index on
+the node, not to one copy of it: a node may hold an index-only copy of one shard and a search copy of another.
+
+### Compatibility
+
+`DEFAULT` and `SEARCH_ONLY` copies warm as before. In stateless mode an indexing node already registers no global
+ordinals warmer and loads no bitset filters eagerly; its shards now also report no warms in the warmer stats, where they
+counted empty ones.
+
+### Tests
+
+`IndexWarmerTests.testWarmsOnlySearchableCopies`: a listener runs, and a warm is recorded, for a copy of each role but
+`INDEX_ONLY`. `ShardRoutingRoleIT` and `FieldDataLoadingIT` pass unchanged.
+
+## 17. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -654,10 +688,10 @@ existing `testDefaultRefreshInterval` and stateless tests are unchanged.
 | `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 | `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
-| (none) | Sections 13 and 15 add behaviour only |
+| (none) | Sections 13, 15 and 16 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 17. Compatibility
+## 18. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -678,8 +712,9 @@ For clusters that do not use these extension points, nothing changes:
 - **Copy-free primary relocation:** false unless a store type declares a shared store; no other store changes.
 - **The 5 s refresh default:** indices on the gateway allocator keep 1 s; searchable snapshot indices report a 5 s
   default, which changes nothing for a read-only index.
+- **No search warmers on an unsearchable copy:** only `INDEX_ONLY` copies differ, and only a role strategy makes one.
 
-## 18. Reviewing tips
+## 19. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
