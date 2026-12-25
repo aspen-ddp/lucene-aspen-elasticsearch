@@ -49,6 +49,14 @@ How the primary stops searching:
    they then land on an ingest node, and it needs a new hook in search routing.
 3. A stateless-style engine committing at each refresh: dropped, as it would undo the pushed refreshes.
 
+How writes continue with no active search copy (Elasticsearch's default `wait_for_active_shards` of 1 counts only
+searchable copies where a shard has any):
+
+1. **Default `index.write.wait_for_active_shards` to 0 for separated indices (chosen by the user).** Plugin only.
+2. An opt-in fork change letting an active `INDEX_ONLY` primary satisfy 1: creation would still wait for the primary,
+   but it is a second fork change, to a rule stateless mode shares.
+3. Elasticsearch's rule kept: ingest would stop whenever a shard has no active search replica.
+
 ## What the review of `INDEX_ONLY` outside stateless mode found
 
 | Path | Outside stateless mode | Action |
@@ -57,6 +65,7 @@ How the primary stops searching:
 | Realtime get and multi-get on a replica; `_update`; `refresh=true` | already go through the primary, as for today's replicas | none |
 | `refresh=wait_for` (`PostWriteRefresh`) | for an unsearchable primary, waits for a **flush** through `Engine.addFlushListener`; `InternalEngine` completes that only at the next flush, so the write stalls | engine override |
 | Elasticsearch's warmers (`IndexWarmer`) | run on every refresh; only stateless mode exempts indexing nodes | fork change |
+| `wait_for_active_shards` (`ActiveShardCount.enoughShardsActive`) | a count of 1 or more needs that many active **searchable** copies, so with no active replica each write is retried until it times out | provider default of 0 |
 | Placement | no decider reads the role; `DesiredBalanceComputer` uses it only to simulate `ClusterInfo` | plugin decider |
 | `DesiredBalanceComputer`, `UndesiredAllocationsTracker` | look for the `index`/`search` node roles, so a moved shard's source is not found in the simulation and one diagnostic log line is skipped; already so for today's `SEARCH_ONLY` replicas | none, documented |
 | Bulk (`BulkPrimaryExecutionContext`) | drops the parsed request once done, as no replica needs it: right here too | none |
@@ -75,11 +84,17 @@ How the primary stops searching:
   refused before anything is created, through the existing `RestoredIndexMetadataValidator`.
 - When neither the request nor a template names a replica count, the setting provider gives a separated index 1 replica
   instead of 0.
+- Likewise, when neither names `index.write.wait_for_active_shards`, the provider sets it to 0, so writes need only the
+  primary, which they wait for anyway. Index creation then returns without waiting for shards
+  (`wait_for_active_shards` on the create request still can), and a search sent at once may fail until a replica starts.
+  An explicit value, in the setting or on a request, is honoured: 1 or more means no write without that many active
+  search copies. Resetting the setting to null returns to Elasticsearch's 1. Both are documented.
 - As in `AspenStoreSettings.check` today, an unset replica count is accepted there: template validation builds an index
   without the provider's values.
 - A restore may change it either way (it is not `UnmodifiableOnRestore`): the restored index's roles are made afresh.
   This is how an existing index is converted. A 0-replica index needs `index.number_of_replicas` raised in the same
-  restore.
+  restore. Providers do not run on a restore, so one that separates an index should also set
+  `index.write.wait_for_active_shards: 0`; without it, writes stop while no replica is active. Documented, not refused.
 - An ILM `allocate` action with `number_of_replicas: 0` fails on a separated index. Documented.
 
 ### Shard roles
@@ -141,17 +156,21 @@ tested in Elasticsearch's own suites and becomes a new section of `docs/Elastics
 - **One data node:** a separated index can never be searched there, as Elasticsearch keeps a shard's copies on
   different nodes.
 
+"Writes continue" and "takes writes" above hold for the default `wait_for_active_shards` of 0.
+
 ## Tests
 
-- Unit: the settings, defaults and refusals; the role strategy; the decider's full table, both methods, with absent
-  attributes and indices that are not separated; the attribute published and the hand-set one refused; the directory
-  opened without warming or mirror on a hot node; `addFlushListener` completing without a flush.
+- Unit: the settings, defaults (1 replica, `wait_for_active_shards` 0, neither overriding a given value) and refusals;
+  the role strategy; the decider's full table, both methods, with absent attributes and indices that are not separated;
+  the attribute published and the hand-set one refused; the directory opened without warming or mirror on a hot node;
+  `addFlushListener` completing without a flush.
 - In-process cluster, with `index`, `search` and `all` nodes:
   - placement, and copies staying unassigned with the reason, then assigned once a suitable node joins;
   - searches served by replicas only, with the primary's search counters staying 0;
   - `wait_for` completing with flushes made impossible by a high threshold, with the document found;
   - `refresh=true`, realtime get, multi-get, term vectors and `_update`;
   - moving a primary while indexing, with no warm;
+  - creating and writing with no search node present; an explicit `wait_for_active_shards: 1` refusing such a write;
   - losing the search node (writes continue, searches return) and losing the ingest node (no acknowledged write lost);
   - closing and reopening; a node restarted with another value;
   - restores converting both ways, and one to 0 replicas refused with nothing created;
