@@ -2,6 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenIndex
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
+import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.common.settings.Settings
 
 import java.nio.file.Files
@@ -45,6 +46,9 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
   private def messages(request: => Any): String =
     val e = intercept[Exception](request)
     Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
+
+  private def primaryRole(cluster: TestCluster, index: String): ShardRouting.Role =
+    shardsOf(cluster, index).find(_.primary).get.role
 
   private def settingOf(cluster: TestCluster, index: String, key: String): String =
     cluster.client(cluster.master).admin().indices().prepareGetSettings(timeout, index).get().getSetting(index, key)
@@ -118,6 +122,28 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
       cluster.waitForGreen("aspen")
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen")
+
+  atest("a restore separates an Aspen index, and joins it again"):
+    withAspenCluster(2): cluster =>
+      repository(cluster)
+      create(cluster, "joined", aspenIndex(1))
+      indexDocs(cluster, "joined", 0 until 20)
+      snapshot(cluster, "before", "joined")
+      restore(cluster, "before", Settings.builder().put("index.aspen.primary_searchable", false)
+        .put("index.number_of_replicas", 1).put("index.write.wait_for_active_shards", 0).build(),
+        rename = Some("joined" -> "separated"))
+      cluster.waitForGreen("separated")
+      primaryRole(cluster, "separated") shouldBe ShardRouting.Role.INDEX_ONLY
+      count(cluster, "separated") shouldBe 20
+      indexDocs(cluster, "separated", 20 until 25)
+      count(cluster, "separated") shouldBe 25
+
+      snapshot(cluster, "after", "separated")
+      cluster.client(cluster.master).admin().indices().prepareClose("separated").get().isAcknowledged shouldBe true
+      restore(cluster, "after", Settings.builder().put("index.aspen.primary_searchable", true).build())
+      cluster.waitForGreen("separated")
+      primaryRole(cluster, "separated") shouldBe ShardRouting.Role.DEFAULT
+      count(cluster, "separated") shouldBe 25
 
   atest("a restore that separates a 0-replica index is refused and creates nothing"):
     withAspenCluster(2): cluster =>
