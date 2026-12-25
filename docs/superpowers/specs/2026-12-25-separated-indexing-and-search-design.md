@@ -1,6 +1,6 @@
 # Indexing and search separated per index (`Todo.txt` item 1)
 
-**Status:** draft, awaiting approval.
+**Status:** approved 2026-12-25, not yet built.
 
 ## Intent
 
