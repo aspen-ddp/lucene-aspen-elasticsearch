@@ -32,7 +32,7 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     assert(AspenNodeSettings.all.map(_.getKey) == Seq("aspen.client.config", "aspen.index.metadata_allocator",
       "aspen.index.content_allocator", "aspen.index.chunk_size", "aspen.cache.memory_size", "aspen.cache.disk_size",
       "aspen.prewarm.max_bytes", "aspen.prewarm.timeout", "aspen.node.tier", "aspen.mirror.serve_first",
-      "aspen.mirror.wait_timeout"))
+      "aspen.mirror.wait_timeout", "aspen.node.copies"))
     assert(!AspenNodeSettings.all.exists(_.isDynamic))
     assert(AspenNodeSettings.ClientConfig.get(Settings.EMPTY) == "")
     assert(AspenNodeSettings.ChunkSize.get(Settings.EMPTY).getBytes == IndexConfig.DefaultChunkSize)
@@ -111,6 +111,28 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     val s = Settings.builder().put("aspen.prewarm.timeout", "1s").put("aspen.cache.memory_size", "8mb")
       .put("aspen.index.chunk_size", "1mb").build()
     assert(AspenNodeSettings.clientOnlySettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+
+  private def copies(value: String): Settings = Settings.builder().put("aspen.node.copies", value).build()
+
+  test("aspen.node.copies defaults to all and takes index or search"):
+    val s = AspenNodeSettings.NodeCopies
+    assert(s.getKey == "aspen.node.copies" && s.hasNodeScope && !s.isDynamic)
+    assert(s.get(Settings.EMPTY) == "all")
+    Seq("all", "index", "search").foreach(v => assert(s.get(copies(v)) == v))
+    val e = intercept[IllegalArgumentException](s.get(copies("both")))
+    assert(e.getMessage.contains("aspen.node.copies") && e.getMessage.contains("both"), e.getMessage)
+    assert(AspenNodeSettings.clientOnlySettingsSet(copies("index")) == Seq("aspen.node.copies"))
+
+  test("a node publishes aspen.node.copies as an attribute only when it is not all"):
+    assert(AspenNodeSettings.copiesAttribute(Settings.EMPTY).isEmpty)
+    assert(AspenNodeSettings.copiesAttribute(copies("all")).isEmpty)
+    assert(AspenNodeSettings.copiesAttribute(copies("index")) ==
+      Settings.builder().put("node.attr.aspen_copies", "index").build())
+
+  test("a node attribute aspen_copies set by hand is refused, naming aspen.node.copies"):
+    val s = Settings.builder().put("node.attr.aspen_copies", "index").build()
+    val e = intercept[IllegalArgumentException](AspenNodeSettings.copiesAttribute(s))
+    assert(e.getMessage.contains("aspen.node.copies") && e.getMessage.contains("node.attr.aspen_copies"), e.getMessage)
 
   private def roles(rs: String*): Settings =
     Settings.builder().putList("node.roles", rs*).build()

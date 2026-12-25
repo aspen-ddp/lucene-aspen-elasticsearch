@@ -29,7 +29,14 @@ class AspenPluginSuite extends AnyFunSuite:
     assert(d.stringPropertyNames().stream().noneMatch(k => d.getProperty(k).contains("@")), d.toString)
     val cls = Class.forName(d.getProperty("classname"))
     assert(classOf[Plugin].isAssignableFrom(cls))
-    cls.getDeclaredConstructor().newInstance()
+    // Elasticsearch loads a plugin through its one public constructor, here the one taking the node's settings
+    assert(cls.getConstructors.length == 1)
+    cls.getConstructor(classOf[Settings]).newInstance(Settings.EMPTY)
+
+  test("the plugin publishes aspen.node.copies as a node attribute"):
+    val settings = Settings.builder().put("aspen.node.copies", "search").build()
+    assert(new AspenPlugin(settings).additionalSettings == AspenNodeSettings.copiesAttribute(settings))
+    assert(new AspenPlugin(settings).additionalSettings.get("node.attr.aspen_copies") == "search")
 
   test("the entitlement policy grants only what the plugin's libraries need"):
     // Each grant needs an observed or documented need (CLAUDE.md): the block cache's disk tier and the hot tier's

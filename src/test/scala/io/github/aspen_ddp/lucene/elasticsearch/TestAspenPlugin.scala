@@ -26,15 +26,11 @@ import scala.jdk.CollectionConverters.*
   * Each shard's `AspenDirectory` is wrapped in a `TestAspenSystems.CrashableDirectory`, registered under the system
   * and the node's name, so a test can make the node behave as a crashed process (`TestAspenSystems.crash`)
   */
-class TestAspenPlugin extends AspenPlugin:
-  /** The node's settings, kept by `newAspenNode` for `aspenOpenDirectory` */
-  @volatile private var nodeSettings: Settings = Settings.EMPTY
-
+class TestAspenPlugin(nodeSettings: Settings) extends AspenPlugin(nodeSettings):
   override def getSettings: java.util.List[Setting[?]] =
     (super.getSettings.asScala.toSeq :+ TestAspenPlugin.SystemSetting).asJava
 
   override protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
-    nodeSettings = settings
     val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
     val node = nodeDirectoryOptions(nodeId)
     Some(new AspenNode(system.client, system.config,

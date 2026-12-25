@@ -132,8 +132,33 @@ object AspenNodeSettings:
   val MirrorWaitTimeout: Setting[TimeValue] = Setting.timeSetting("aspen.mirror.wait_timeout",
     TimeValue.timeValueMinutes(20), TimeValue.ZERO, Setting.Property.NodeScope)
 
+  /** Which copies of separated indices (`index.aspen.primary_searchable: false`) the node takes: `all`, unless set, or
+    * only their primaries (`index`) or only their search replicas (`search`). Other indices ignore it. See
+    * `AspenCopiesDecider`
+    */
+  val NodeCopies: Setting[String] = new Setting[String]("aspen.node.copies", "all",
+    (value: String) =>
+      if Set("all", "index", "search").contains(value) then value
+      else throw new IllegalArgumentException(s"aspen.node.copies must be all, index or search, not \"$value\""),
+    Setting.Property.NodeScope)
+
+  /** The node attribute that carries `aspen.node.copies` to the master */
+  val CopiesAttribute = "aspen_copies"
+
+  /** The settings that publish `aspen.node.copies` as the node attribute `CopiesAttribute`: none for `all`, so a
+    * cluster that does not use the setting shows no attribute. Throws if the attribute is set by hand, as it would
+    * disagree with the setting
+    */
+  def copiesAttribute(settings: Settings): Settings =
+    val key = s"node.attr.$CopiesAttribute"
+    if settings.hasValue(key) then
+      throw new IllegalArgumentException(s"$key must not be set: set ${NodeCopies.getKey}, which publishes it")
+    NodeCopies.get(settings) match
+      case "all" => Settings.EMPTY
+      case copies => Settings.builder().put(key, copies).build()
+
   def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
-    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout)
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout, NodeCopies)
 
   def isHot(settings: Settings): Boolean = NodeTier.get(settings) == "hot"
 
@@ -149,12 +174,12 @@ object AspenNodeSettings:
     DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
       timeout = PrewarmTimeout.get(settings).millis.millis)
 
-  /** The keys of the block cache, warming and hot tier settings that `settings` sets, in `all`'s order: those that
-    * mean nothing on a node without an Aspen client. A tier derived from the roles is not set
+  /** The keys of the block cache, warming, hot tier and placement settings that `settings` sets, in `all`'s order:
+    * those that mean nothing on a node without an Aspen client. A tier derived from the roles is not set
     */
   def clientOnlySettingsSet(settings: Settings): Seq[String] =
     Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst,
-      MirrorWaitTimeout).filter(_.exists(settings)).map(_.getKey)
+      MirrorWaitTimeout, NodeCopies).filter(_.exists(settings)).map(_.getKey)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =

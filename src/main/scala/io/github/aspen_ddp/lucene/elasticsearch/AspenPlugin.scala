@@ -16,6 +16,7 @@ import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import org.elasticsearch.cluster.NamedDiff
 import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
+import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
@@ -42,9 +43,12 @@ import scala.util.{Try, Using}
   * `index.store.type` is `aspen` it supplies the engine factory and the translog provider; for any other index,
   * nothing, so Elasticsearch's own apply. Its shard role strategy makes an Aspen index's replicas search replicas,
   * which its actions recover copy-free and keep searchable. Each node has one connection to Aspen
-  * (`AspenNodeConnection`), started in the background of node startup when `aspen.client.config` is set
+  * (`AspenNodeConnection`), started in the background of node startup when `aspen.client.config` is set.
+  *
+  * Elasticsearch constructs it with the node's settings, through its one public constructor
   */
-class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with ClusterPlugin with ActionPlugin:
+class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with EnginePlugin with IndexStorePlugin
+    with ClusterPlugin with ActionPlugin:
   LinkageCheck.run()
 
   /** Primary engines go search-idle only while their shard has no assigned search copy, read from the node's applied
@@ -97,6 +101,13 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
   override def getSettings: java.util.List[Setting[?]] =
     (Seq(AspenStoreSettings.Enabled, AspenStoreSettings.PrimarySearchable,
       AspenStoreSettings.ReplicaFallbackPollInterval) ++ AspenNodeSettings.all).asJava
+
+  /** Publishes `aspen.node.copies` to the master, for `AspenCopiesDecider` */
+  override def additionalSettings: Settings = AspenNodeSettings.copiesAttribute(nodeSettings)
+
+  override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
+      : java.util.Collection[AllocationDecider] =
+    Collections.singletonList(AspenCopiesDecider())
 
   /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings` */
   override def getAdditionalIndexSettingProviders(parameters: IndexSettingProvider.Parameters)
