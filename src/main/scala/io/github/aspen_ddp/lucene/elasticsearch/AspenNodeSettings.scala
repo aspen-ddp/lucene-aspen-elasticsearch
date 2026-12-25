@@ -174,12 +174,13 @@ object AspenNodeSettings:
     DefaultPrewarm.copy(maxBytes = PrewarmMaxBytes.get(settings).getBytes,
       timeout = PrewarmTimeout.get(settings).millis.millis)
 
-  /** The keys of the block cache, warming, hot tier and placement settings that `settings` sets, in `all`'s order:
-    * those that mean nothing on a node without an Aspen client. A tier derived from the roles is not set
+  /** The keys of the block cache, warming and hot tier settings that `settings` sets, in `all`'s order: those that
+    * mean nothing on a node without an Aspen client. A tier derived from the roles is not set. `aspen.node.copies` is
+    * not among them: the master places copies by it whether or not the node has a client
     */
   def clientOnlySettingsSet(settings: Settings): Seq[String] =
     Seq(CacheMemorySize, CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst,
-      MirrorWaitTimeout, NodeCopies).filter(_.exists(settings)).map(_.getKey)
+      MirrorWaitTimeout).filter(_.exists(settings)).map(_.getKey)
 
   /** Parses `pool:<uuid>` or `group:<uuid>`; anything else is an `IllegalArgumentException` naming `key` */
   def parseAllocator(key: String, value: String): ObjectAllocatorId =

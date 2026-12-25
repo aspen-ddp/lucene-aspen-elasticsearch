@@ -121,7 +121,8 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     Seq("all", "index", "search").foreach(v => assert(s.get(copies(v)) == v))
     val e = intercept[IllegalArgumentException](s.get(copies("both")))
     assert(e.getMessage.contains("aspen.node.copies") && e.getMessage.contains("both"), e.getMessage)
-    assert(AspenNodeSettings.clientOnlySettingsSet(copies("index")) == Seq("aspen.node.copies"))
+    // A node without an Aspen client publishes it too, and placement honours it: not to be reported as ignored
+    assert(AspenNodeSettings.clientOnlySettingsSet(copies("index")).isEmpty)
 
   test("a node publishes aspen.node.copies as an attribute only when it is not all"):
     assert(AspenNodeSettings.copiesAttribute(Settings.EMPTY).isEmpty)

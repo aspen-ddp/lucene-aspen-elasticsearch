@@ -985,8 +985,9 @@ indexing, and each side scales and fails on its own. Spec:
   hand fails startup. `AspenCopiesDecider` refuses a separated index's primary on a `search` node and its replica on an
   `index` node, for both allocating and remaining. It is strict: a copy with no node to take it stays unassigned, and
   allocation explain says why, and a node replacement (a `REPLACE` shutdown) does not override it. A node restarted with
-  another value is given only the copies it now takes. Every other index ignores the setting, so data tiers or
-  allocation filters must keep them off these nodes if that is wanted; tiers also still apply to separated indices.
+  another value is given only the copies it now takes. It holds on a node without `aspen.client.config` too. Every other
+  index ignores the setting, so data tiers or allocation filters must keep them off these nodes if that is wanted; tiers
+  also still apply to separated indices.
 - **What the primary leaves out.** Its directory opens without warming and, even on a hot node, without a mirror
   (`AspenDirectoryFactory`, from the shard's routing): both only make searches fast. Serve-first waits do not apply to
   it, and a leftover mirror is removed as on a warm node. Elasticsearch's own warmers skip it (fork change 16). Its

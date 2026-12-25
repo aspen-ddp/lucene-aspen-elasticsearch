@@ -119,7 +119,8 @@ searchable copies where a shard has any):
 - It decides from the index setting and `ShardRouting.primary`, never forcing or relaxing any other decider. Data tiers
   still apply: with `_tier_preference: data_hot`, both kinds of node need the `data_hot` role.
 - Indices that are not separated ignore it, Aspen or not. Operators keep them off these nodes with tiers or filters.
-- On a node without `aspen.client.config` it is listed in the existing "ignored" warning.
+- On a node without `aspen.client.config` it still applies, so it is not listed in the existing "ignored" warning
+  (corrected after the final review: the first version listed it).
 
 ### The primary
 

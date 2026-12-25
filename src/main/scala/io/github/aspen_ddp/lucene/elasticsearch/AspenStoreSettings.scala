@@ -60,7 +60,7 @@ object AspenStoreSettings:
     Setting.boolSetting("index.aspen.primary_searchable", true, Setting.Property.IndexScope, Setting.Property.Final)
 
   /** Whether an index of these settings is an Aspen index whose primary serves no searches */
-  def isSeparated(settings: Settings): Boolean = Enabled.get(settings) && !PrimarySearchable.get(settings)
+  def isSeparated(settings: Settings): Boolean = !PrimarySearchable.get(settings) && Enabled.get(settings)
 
   /** Refuses a replica count that leaves a separated index with no copy to search */
   def checkReplicas(replicas: Int): Unit =

@@ -24,7 +24,8 @@ final class AspenCopiesDecider extends AllocationDecider:
                                              allocation: RoutingAllocation): Decision =
     canAllocate(shard, node, allocation)
 
-  private def decide(index: IndexMetadata, shard: ShardRouting, node: RoutingNode,
+  /** Looks at the index only if the node does not take every such copy: this runs for each shard and node */
+  private def decide(index: => IndexMetadata, shard: ShardRouting, node: RoutingNode,
                      allocation: RoutingAllocation): Decision =
     val copies = Option(node.node.getAttributes.get(AspenNodeSettings.CopiesAttribute))
     if AspenCopiesDecider.allowed(shard.primary, copies) || !AspenStoreSettings.isSeparated(index.getSettings) then
