@@ -789,10 +789,10 @@ came from (`aspen.node.tier` or the node's roles).
   custom-data-path location too), and index deletion removes the index's folders on every node. A shard that comes back
   to a node whose folder is still there reuses its complete files. The tier is read once (node startup), the index's
   state when the shard is created (closing or opening an index recreates its shards).
-- **Off the applier thread.** `newDirectory` decides only whether the shard mirrors (the node's tier, the index's state,
-  whether its path is a custom `index.data_path`), registers a mirrored open with `AspenMirrors.opening` before the open
-  starts, and returns its `AspenPendingDirectory` at once; the mirror's options, and the leftover move below, are
-  applied inside the open, on the factory's own threads.
+- **Off the applier thread.** `newDirectory` decides only whether the shard mirrors (the node's tier, whether its path
+  is a custom `index.data_path`, whether the copy is searchable), registers a mirrored open with `AspenMirrors.opening`
+  before the open starts, and returns its `AspenPendingDirectory` at once; the mirror's options, and the leftover move
+  below, are applied inside the open, on the factory's own threads.
 - **Closed indices keep their mirror (a departure from lucene-aspen-opensearch).** On a hot node a closed index's
   shards (`NoOpEngine`) open mirrored too. A closed index's commit does not change, so a complete mirror downloads
   nothing, its bytes stay counted on the node's disk, and reopening the index (which Elasticsearch requires to change
@@ -800,17 +800,18 @@ came from (`aspen.node.tier` or the node's roles).
   opensearch opened closed shards remote and moved their mirror out, so every close and reopen downloaded each hot copy
   in full. The cost: a closed index allocated to a hot node where it has no mirror (a relocation while closed)
   downloads it, as an open index's shard would.
-- **Warm nodes and leftovers.** Shards on a warm node, and shards with a custom `index.data_path` (below), open
-  remote. Such a shard moves a leftover `aspen-mirror` (a node switched from hot to warm) out of its shard folder with
-  one atomic rename into `<root data path>/aspen-mirror-trash/<index UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path,
-  or the custom `index.data_path` root, so the rename never crosses file systems), never while a mirror in that folder
-  is open, or opening, in this JVM (`AspenMirrors.inUse`: an earlier copy's late close, a new copy's open). The
-  check and the rename run under the folder's entry in `AspenMirrors`' registry, which a mirrored open's registration
-  also takes, so no mirror starts opening in a folder between the check and the rename. One daemon thread
-  (`aspen-mirror-delete`) empties the trash: at node start for every node data path, and at each shard's open for its
-  root data path. A failed move or delete is logged at debug and retried at the next open, or left for Elasticsearch's
-  removal of the shard folder. The move runs in the shard's open, possibly after the shard closed and released its
-  `ShardLock`, so an open no longer wanted (the shard closed or abandoned meanwhile) moves nothing.
+- **Warm nodes and leftovers.** Shards on a warm node, shards with a custom `index.data_path` (below), and a separated
+  index's primaries, which serve no searches, open remote. Such a shard moves a leftover `aspen-mirror` (a node switched
+  from hot to warm) out of its shard folder with one atomic rename into `<root data path>/aspen-mirror-trash/<index
+  UUID>-<shard>-<random>` (`ShardPath.getRootDataPath`: the node data path, or the custom `index.data_path` root, so the
+  rename never crosses file systems), never while a mirror in that folder is open, or opening, in this JVM
+  (`AspenMirrors.inUse`: an earlier copy's late close, a new copy's open). The check and the rename run under the
+  folder's entry in `AspenMirrors`' registry, which a mirrored open's registration also takes, so no mirror starts
+  opening in a folder between the check and the rename. One daemon thread (`aspen-mirror-delete`) empties the trash: at
+  node start for every node data path, and at each shard's open for its root data path. A failed move or delete is
+  logged at debug and retried at the next open, or left for Elasticsearch's removal of the shard folder. The move runs
+  in the shard's open, possibly after the shard closed and released its `ShardLock`, so an open no longer wanted (the
+  shard closed or abandoned meanwhile) moves nothing.
 - **Known limitation.** A hot shard reopened on the same node while an earlier open of its folder is still pending
   (bounded by the open timeout) fails with lucene-aspen's `MirrorInUse`, and Elasticsearch's allocation retries try
   again.
@@ -968,8 +969,10 @@ indexing, and each side scales and fails on its own. Spec:
 `docs/superpowers/specs/2026-12-25-separated-indexing-and-search-design.md`. Nothing changes for any other index.
 
 - **The index setting.** `index.aspen.primary_searchable`: boolean, default `true`, index scope, final. `false` needs
-  `index.aspen.enabled` and at least 1 replica, as no search reaches the primary: 0 is refused at creation, on updates
-  of open and closed indices, and on a restore, before it creates anything. When neither the request nor a template
+  `index.aspen.enabled` and at least 1 replica, as no search reaches the primary: 0 is refused at creation (by the
+  setting provider, which alone sees what the request and templates say: Elasticsearch validates a component or legacy
+  template on a temporary index with 0 replicas if it names none), on updates of open and closed indices, and on a
+  restore, before it creates anything. When neither the request nor a template
   gives them, the provider sets `index.number_of_replicas: 1` and `index.write.wait_for_active_shards: 0`. The second,
   because Elasticsearch counts only searchable copies there: its default of 1 would stop writes whenever no replica is
   active, which is what the separation is meant to prevent. A write still waits for its primary.
@@ -981,9 +984,9 @@ indexing, and each side scales and fails on its own. Spec:
   attribute `aspen_copies` (`Plugin.additionalSettings`), only when it is not `all`; setting `node.attr.aspen_copies` by
   hand fails startup. `AspenCopiesDecider` refuses a separated index's primary on a `search` node and its replica on an
   `index` node, for both allocating and remaining. It is strict: a copy with no node to take it stays unassigned, and
-  allocation explain says why. A node restarted with another value gives up the copies it no longer takes, by an
-  ordinary copy-free move. Every other index ignores the setting, so data tiers or allocation filters must keep them off
-  these nodes if that is wanted; tiers also still apply to separated indices.
+  allocation explain says why, and a node replacement (a `REPLACE` shutdown) does not override it. A node restarted with
+  another value is given only the copies it now takes. Every other index ignores the setting, so data tiers or
+  allocation filters must keep them off these nodes if that is wanted; tiers also still apply to separated indices.
 - **What the primary leaves out.** Its directory opens without warming and, even on a hot node, without a mirror
   (`AspenDirectoryFactory`, from the shard's routing): both only make searches fast. Serve-first waits do not apply to
   it, and a leftover mirror is removed as on a warm node. Elasticsearch's own warmers skip it (fork change 16). Its
@@ -991,7 +994,8 @@ indexing, and each side scales and fails on its own. Spec:
   (`aspen.cache.memory_size`). Its engine is the same `AspenPrimaryEngine`, publishing and announcing each refresh.
 - **`refresh=wait_for`.** For an unsearchable primary Elasticsearch waits, after the refresh, for a flush
   (`Engine.addFlushListener`), as in stateless mode only a commit reaches search copies. Here a refresh publishes, so
-  `AspenPrimaryEngine` completes that listener at once; the replicas are then asked to refresh and show the write.
+  `AspenPrimaryEngine` completes that listener at once; the replicas are then asked to refresh and show the write. So
+  does the `AspenSearchEngine` a hand-off leaves on the old primary, which such a write may just meet.
 - **Failures.** Losing a search node stops searches on its shards until another takes them, never writes. Losing an
   ingest node is a primary failover as for any Aspen index: no acknowledged write is lost, and searches on its shards
   fail until it ends ("Failures with replicas").
@@ -1239,8 +1243,8 @@ listener have unit tests in `AspenStoreSettingsSuite`, `AspenNodeSettingsSuite`,
   - Losing an ingest node interrupts searches on its shards too, for the seconds of the failover, though their search
     nodes are up: Elasticsearch unassigns a lost primary's search replicas (`Backlog.txt` item 1 would keep them).
   - It needs two data nodes: Elasticsearch keeps a shard's copies on different nodes, so on one it cannot be searched.
-  - Index creation returns without waiting for shards (`wait_for_active_shards` on the create request still can), so a
-    search sent right after it may fail until a replica has started.
+  - Creating or opening an index waits for its primaries, not for a replica (`wait_for_active_shards` on the request
+    still can), so a search sent right after it may fail until a replica has started.
   - `index.write.wait_for_active_shards` set to 1 or more, or reset to null (Elasticsearch's 1), refuses writes while
     that many replicas are not active. A restore that separates an index must set it to 0 itself.
   - An ILM `allocate` action with `number_of_replicas: 0` fails.

@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction
-import org.elasticsearch.cluster.metadata.{ComposableIndexTemplate, Template}
+import org.elasticsearch.action.admin.indices.template.put.{PutComponentTemplateAction,
+  TransportPutComposableIndexTemplateAction}
+import org.elasticsearch.cluster.metadata.{ComponentTemplate, ComposableIndexTemplate, Template}
 import org.elasticsearch.common.settings.Settings
 
 /** `index.aspen.enabled` on a running cluster: what is refused when an index is created, and that other indices are
@@ -85,6 +86,32 @@ class AspenSettingsClusterSuite extends AspenElasticsearchSuite:
       replicasOf(cluster, "sep-1") shouldBe "1"
       cluster.client().admin().indices().prepareGetSettings(TestCluster.timeValue(TestCluster.Timeout), "sep-1").get()
         .getSetting("sep-1", "index.write.wait_for_active_shards") shouldBe "0"
+
+  atest("component templates and a legacy template naming only Aspen settings are accepted and separate their indices"):
+    withAspenCluster(2): cluster =>
+      val enabled = Settings.builder().put("index.aspen.enabled", true).build()
+      val unsearchable = Settings.builder().put("index.aspen.primary_searchable", false).build()
+      val both = Settings.builder().put(enabled).put(unsearchable).build()
+      for (name, settings) <- Seq("both" -> both, "enabled" -> enabled, "unsearchable" -> unsearchable) do
+        withClue(s"component $name: "):
+          cluster.client().execute(PutComponentTemplateAction.INSTANCE, new PutComponentTemplateAction.Request(name)
+            .componentTemplate(new ComponentTemplate(Template.builder().settings(settings).build(), null, null))).get()
+            .isAcknowledged shouldBe true
+      for (name, components) <- Seq("one" -> Seq("both"), "two" -> Seq("enabled", "unsearchable")) do
+        val template = ComposableIndexTemplate.builder().indexPatterns(java.util.List.of(s"$name-*"))
+          .componentTemplates(java.util.List.of(components*)).build()
+        cluster.client().execute(TransportPutComposableIndexTemplateAction.TYPE,
+          TransportPutComposableIndexTemplateAction.Request(name).indexTemplate(template)).get()
+          .isAcknowledged shouldBe true
+      cluster.client().admin().indices().preparePutTemplate("legacy")
+        .setPatterns(java.util.List.of("legacy-*")).setSettings(both).get().isAcknowledged shouldBe true
+      for name <- Seq("one-1", "two-1", "legacy-1") do
+        withClue(s"$name: "):
+          cluster.client().admin().indices().prepareCreate(name).get()
+          cluster.waitForGreen(name)
+          replicasOf(cluster, name) shouldBe "1"
+      createRefused(cluster, "legacy-2", Settings.builder().put("index.number_of_replicas", 0).build()) should
+        include(AspenStoreSettings.SeparatedWithoutReplicasMessage)
 
   atest("a plain index and a hidden dot index get none of the Aspen settings"):
     withCluster(2): cluster =>

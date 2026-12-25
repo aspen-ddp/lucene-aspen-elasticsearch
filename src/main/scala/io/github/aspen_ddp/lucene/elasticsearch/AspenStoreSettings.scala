@@ -96,7 +96,11 @@ object AspenStoreSettings:
     * `index.write.wait_for_active_shards: 0`: Elasticsearch counts only searchable copies there, so its default of 1
     * would stop writes whenever no replica is active. It does not overrule the request or templates: an explicit value
     * wins, and `check` (from `onIndexModule`) and the update validators judge the result; `Enabled` has no validator
-    * of its own
+    * of its own.
+    *
+    * It refuses a new index that would be separated without being an Aspen index, or with 0 replicas. Only here are the
+    * request's and templates' own settings seen: the temporary index that validates a component or legacy template has
+    * a replica count of 0 when the template names none, and lacks what its sibling components set
     */
   val provider: IndexSettingProvider = new IndexSettingProvider:
     override def affectedSettings(): java.util.Set[String] =
@@ -108,6 +112,9 @@ object AspenStoreSettings:
                                            combinedTemplateMappings: java.util.List[CompressedXContent],
                                            indexVersion: IndexVersion, additionalSettings: Settings.Builder): Unit =
       val input = indexTemplateAndCreateRequestSettings
+      checkSeparatedIsAspen(input)
+      if isSeparated(input) && input.hasValue(ReplicasKey) then
+        checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(input))
       if Enabled.get(input) then
         if !input.keySet.contains(StoreTypeKey) then
           additionalSettings.put(StoreTypeKey, AspenPlugin.StoreType)
@@ -148,14 +155,13 @@ object AspenStoreSettings:
     s"${Enabled.getKey} index keeps $StoreTypeKey [${AspenPlugin.StoreType}] on restore"
 
   /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses auto-expanded replicas on an
-    * Aspen index, and a separated index that is no Aspen index or has no replica. For a new index those are its final
-    * settings, with the provider's values; an index template's validation may build a temporary index without the
-    * provider's values, so an unset store type, allocator and replica count are accepted (the provider fills them in
-    * when an index is created from the template), while an explicitly empty store type is refused, as it would override
-    * the provider's
+    * Aspen index. For a new index those are its final settings, with the provider's values; an index template's
+    * validation may build a temporary index without the provider's values, so an unset store type and allocator are
+    * accepted (the provider fills them in when an index is created from the template), while an explicitly empty store
+    * type is refused, as it would override the provider's. What a separated index requires is not checked here, for the
+    * same reason, but by the provider, the replica count's update validator and `checkRestore`
     */
   def check(settings: Settings): Unit =
-    checkSeparatedIsAspen(settings)
     val enabled = Enabled.get(settings)
     val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(settings)
     if enabled && explicitlyEmpty(settings, StoreTypeKey) then
@@ -169,5 +175,3 @@ object AspenStoreSettings:
       allocator.filter(_ != AllocatorName).foreach: a =>
         throw new IllegalArgumentException(EnabledWithOtherAllocatorMessage.format(a))
       checkAutoExpand(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.get(settings))
-      if isSeparated(settings) && settings.hasValue(ReplicasKey) then
-        checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(settings))

@@ -86,12 +86,13 @@ searchable copies where a shard has any):
 - When neither the request nor a template names a replica count, the setting provider gives a separated index 1 replica
   instead of 0.
 - Likewise, when neither names `index.write.wait_for_active_shards`, the provider sets it to 0, so writes need only the
-  primary, which they wait for anyway. Index creation then returns without waiting for shards
-  (`wait_for_active_shards` on the create request still can), and a search sent at once may fail until a replica starts.
+  primary, which they wait for anyway. Index creation then waits for the primaries, not for
+  a replica (`wait_for_active_shards` on the create request still can), and a search sent at once may fail until a replica starts.
   An explicit value, in the setting or on a request, is honoured: 1 or more means no write without that many active
   search copies. Resetting the setting to null returns to Elasticsearch's 1. Both are documented.
-- As in `AspenStoreSettings.check` today, an unset replica count is accepted there: template validation builds an index
-  without the provider's values.
+- The setting provider makes the refusals at creation, not `AspenStoreSettings.check` (corrected in the final review):
+  Elasticsearch validates component and legacy templates on a temporary index without the provider's values, giving it
+  0 replicas if the template names none, so `check` cannot tell an unset count from an explicit 0.
 - A restore may change it either way (it is not `UnmodifiableOnRestore`): the restored index's roles are made afresh.
   This is how an existing index is converted. A 0-replica index needs `index.number_of_replicas` raised in the same
   restore. Providers do not run on a restore, so one that separates an index should also set

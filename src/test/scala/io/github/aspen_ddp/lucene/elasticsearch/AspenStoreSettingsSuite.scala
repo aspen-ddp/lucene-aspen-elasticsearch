@@ -105,11 +105,15 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
   test("the provider sets no wait_for_active_shards on an Aspen index that is not separated"):
     assert(provided(settings(enabled)).get("index.write.wait_for_active_shards") == null)
 
-  test("check refuses a separated index without Aspen or with 0 replicas, and accepts an unset count"):
-    assert(refused(settings(separated)) == AspenStoreSettings.SeparatedWithoutAspenMessage)
-    assert(refused(settings(enabled, separated, noReplicas)) == AspenStoreSettings.SeparatedWithoutReplicasMessage)
-    AspenStoreSettings.check(settings(enabled, separated))
-    AspenStoreSettings.check(settings(enabled, separated, "index.number_of_replicas" -> 1))
+  test("the provider refuses a new separated index without Aspen or with 0 replicas"):
+    def refusedNew(s: Settings) = intercept[IllegalArgumentException](provided(s)).getMessage
+    assert(refusedNew(settings(separated)) == AspenStoreSettings.SeparatedWithoutAspenMessage)
+    assert(refusedNew(settings(enabled, separated, noReplicas)) == AspenStoreSettings.SeparatedWithoutReplicasMessage)
+
+  test("check accepts what template validation makes of a separated index's settings"):
+    // A component or legacy template's temporary index: no provider values, and a replica count of 0 if it names none
+    AspenStoreSettings.check(settings(enabled, separated, noReplicas))
+    AspenStoreSettings.check(settings(separated, noReplicas))
 
   test("the plugin registers index.aspen.enabled and the provider"):
     val plugin = AspenPlugin()

@@ -143,6 +143,24 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         finally search.close()
       finally primary.close()
 
+  atest("a flush listener completes at once: a wait_for write may meet the engine a hand-off left its primary with"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        val listener = new PlainActionFuture[java.lang.Long]()
+        try
+          search.addFlushListener(search.getTranslogLastWriteLocation, listener)
+          assert(listener.isDone, "the listener waits")
+          listener.actionGet().longValue shouldBe search.getLastCommittedSegmentInfos.getGeneration
+        finally search.close()
+        val closed = new PlainActionFuture[java.lang.Long]()
+        search.addFlushListener(null, closed)
+        intercept[AlreadyClosedException](closed.actionGet(TestCluster.timeValue(10.seconds)))
+        succeed
+      finally primary.close()
+
   atest("an announcement of the shown point is already shown: the replica's version equals the primary's"):
     onPair: p =>
       val primary = p.primary.openEngine()

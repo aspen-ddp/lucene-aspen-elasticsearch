@@ -7,7 +7,8 @@ import org.elasticsearch.cluster.routing.allocation.decider.{AllocationDecider, 
 
 /** Places the copies of separated indices (`AspenStoreSettings.isSeparated`) by each node's `aspen.node.copies`:
   * primaries only on nodes taking `index` or `all`, search replicas only on nodes taking `search` or `all`. It is
-  * strict: a copy with no node to take it stays unassigned, and one on a node that no longer takes it moves away. Every
+  * strict: a copy with no node to take it stays unassigned, one on a node that no longer takes it moves away, and a
+  * node replacement (a `REPLACE` shutdown), which overrides most deciders, does not override it. Every
   * other index ignores the setting. The master decides, so it reads each node's value from the attribute the node
   * publishes (`AspenNodeSettings.copiesAttribute`)
   */
@@ -18,6 +19,10 @@ final class AspenCopiesDecider extends AllocationDecider:
   override def canRemain(index: IndexMetadata, shard: ShardRouting, node: RoutingNode,
                          allocation: RoutingAllocation): Decision =
     decide(index, shard, node, allocation)
+
+  override def canForceAllocateDuringReplace(shard: ShardRouting, node: RoutingNode,
+                                             allocation: RoutingAllocation): Decision =
+    canAllocate(shard, node, allocation)
 
   private def decide(index: IndexMetadata, shard: ShardRouting, node: RoutingNode,
                      allocation: RoutingAllocation): Decision =

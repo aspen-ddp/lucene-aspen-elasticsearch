@@ -396,6 +396,16 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     else
       listener.onFailure(new AlreadyClosedException(s"$shardId engine is closed", failedEngine.get))
 
+  /** Completes `listener` at once with the last commit's generation, as `AspenPrimaryEngine` does. Never called on a
+    * search replica: only on a separated index's old primary, when a hand-off has swapped this engine in just after a
+    * `refresh=wait_for` write was refreshed, and so published, and before `PostWriteRefresh` asks. `Engine`'s own would
+    * report that write failed, though it is durable
+    */
+  override def addFlushListener(location: Translog.Location, listener: ActionListener[java.lang.Long]): Unit =
+    ActionListener.completeWith(listener, () =>
+      ensureOpen()
+      java.lang.Long.valueOf(getLastCommittedSegmentInfos.getGeneration))
+
   override protected def getReferenceManager(scope: Engine.SearcherScope)
     : ReferenceManager[ElasticsearchDirectoryReader] = readerManager
 
