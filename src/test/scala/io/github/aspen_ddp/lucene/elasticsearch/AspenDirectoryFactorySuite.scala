@@ -65,11 +65,12 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
       factory.newDirectory(settings, new ShardPath(false, path, path, shardId), routing)
     finally IOUtils.rm(root)
 
-  /** A primary's routing of shard 0 of `settings`' index, initializing on node-a */
-  private def primaryRouting(settings: IndexSettings): ShardRouting =
+  /** A primary's routing of shard 0 of `settings`' index, with `role`, initializing on node-a */
+  private def primaryRouting(settings: IndexSettings, role: ShardRouting.Role = ShardRouting.Role.DEFAULT)
+      : ShardRouting =
     ShardRouting.newUnassigned(new ShardId(settings.getIndex, 0), true,
       RecoverySource.EmptyStoreRecoverySource.INSTANCE, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "test"),
-      ShardRouting.Role.DEFAULT, RecoveryPriority.UNASSIGNED_EXPECTED)
+      role, RecoveryPriority.UNASSIGNED_EXPECTED)
       .initialize("node-a", null, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE)
 
   /** Opens shard 0 of `settings`' index through `factory` at `path` (which the caller keeps), as a primary */
@@ -468,6 +469,33 @@ class AspenDirectoryFactorySuite extends AspenElasticsearchSuite:
           aspenOf(dir).localBytes shouldBe 0L
           AspenMirrors.inUse(AspenMirrors.folder(path)) shouldBe true
         finally dir.close()
+
+  atest("an index-only primary's directory opens without warming or a mirror, on a hot node too"):
+    val n = hotNode()
+    val seen = AtomicReference[DirectoryOptions]()
+    val f = factory(n, (node, name, o, mayCreate) =>
+      seen.set(o)
+      AspenDirectoryFactory.openOrCreate(node, name, o, mayCreate))
+    blockingly:
+      val uuid = UUID.randomUUID().toString
+      withShardPath(uuid): path =>
+        val settings = indexSettings(uuid = uuid)
+        val folder = leaveMirror(path)
+        val indexOnly = f.newDirectory(settings, path, primaryRouting(settings, ShardRouting.Role.INDEX_ONLY))
+        try
+          indexOnly.listAll()
+          seen.get.prewarm.enabled shouldBe false
+          seen.get.mirror shouldBe None
+          Files.exists(folder) shouldBe false
+          AspenMirrors.inUse(folder) shouldBe false
+        finally indexOnly.close()
+        val searchable = openAt(f, settings, path)
+        try
+          searchable.listAll()
+          seen.get.prewarm.enabled shouldBe true
+          seen.get.mirror should not be empty
+          AspenMirrors.inUse(folder) shouldBe true
+        finally searchable.close()
 
   atest("a closed index's shard on a hot node keeps its mirror: nothing downloads again"):
     val settings = indexSettings()

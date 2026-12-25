@@ -4,8 +4,10 @@ import io.github.aspen_ddp.lucene.{AspenDirectory, AspenNrtPublisher, Prewarm, P
 import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.Directory
+import org.elasticsearch.action.ActionListener
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
 import org.elasticsearch.index.engine.{ElasticsearchReaderManager, Engine, EngineConfig, InternalEngine}
+import org.elasticsearch.index.translog.Translog
 
 import java.util.concurrent.{ExecutorService, Executors}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
@@ -354,6 +356,17 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     * (`refreshNeeded`)
     */
   override def allowSearchIdleOptimization(): Boolean = !hasSearchCopy()
+
+  /** Completes `listener` at once with the last commit's generation, where `InternalEngine` waits for a flush to cover
+    * `location`: there, only a commit shows an operation to search copies, but here a refresh does, by publishing. Its
+    * only caller is Elasticsearch's `PostWriteRefresh`, for a `refresh=wait_for` write to an unsearchable primary (a
+    * separated index's), once `location` has been refreshed, and so published. The generation is what it sends the
+    * search replicas, which ignore it: they show the newest published point. Fails the listener if the engine is closed
+    */
+  override def addFlushListener(location: Translog.Location, listener: ActionListener[java.lang.Long]): Unit =
+    ActionListener.completeWith(listener, () =>
+      ensureOpen()
+      java.lang.Long.valueOf(getLastCommittedSegmentInfos.getGeneration))
 
 object AspenPrimaryEngine:
   /** Warms a new reader's segments that the previous reader (if any) did not have, within the options' limits */

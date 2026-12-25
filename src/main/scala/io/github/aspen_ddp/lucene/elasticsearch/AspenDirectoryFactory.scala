@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexNameInUse, NoSuchIndex}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexNameInUse, NoSuchIndex,
+  PrewarmOptions}
 import org.apache.lucene.store.{Directory, FilterDirectory}
 import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.index.IndexSettings
@@ -37,11 +38,14 @@ import scala.util.Try
   *
   * On a hot node, a shard mirrors its index under its shard folder (`AspenMirrors.mirrorOptions` through
   * `AspenNode.mirror`, never waiting on open for a download), a closed index's shard too, so that closing and reopening
-  * an index never downloads it again; a shard on a warm node, or with a custom `index.data_path`, opens remote and moves
-  * a leftover mirror out of its folder (`AspenMirrors.deleteLeftover`). Both
+  * an index never downloads it again; a shard on a warm node, an index-only primary, or a shard with a custom
+  * `index.data_path`, opens remote and moves a leftover mirror out of its folder (`AspenMirrors.deleteLeftover`). Both
   * happen in the open, off the cluster applier thread; a mirrored open is registered (`AspenMirrors.opening`) before
   * `newDirectory` returns, so a leftover move never takes a folder about to be opened. See "Mirrored shards" in
   * docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md
+  *
+  * An index-only primary (of a separated index) warms nothing either: warming and the mirror both make searches fast,
+  * and it serves none. What it reads for merges and gets comes from Aspen through the block cache
   *
   * @param node          the node's Aspen client and options (`AspenPlugin.aspenNode`), waiting at most the given time
   *                      for the connection: `None` on a node without `aspen.client.config`, and an `IOException` while
@@ -92,7 +96,8 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
     // Every shard on a hot node mirrors, a closed index's too: its commit does not change, so a complete mirror
     // downloads nothing and stays counted on the node's disk, and reopening the index reuses it. A custom
     // `index.data_path` shard is remote: its mirror folder, under `path.shared_data`, is outside the entitlements
-    val mirrored = hot() && !shardPath.isCustomDataPath
+    // An index-only primary's too: the mirror is for searches
+    val mirrored = hot() && !shardPath.isCustomDataPath && shardRouting.isSearchable
     // Registered before the open starts, so a leftover move never takes the folder from under it
     val opened = Promise[Directory]()
     if mirrored then
@@ -109,7 +114,9 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
               AspenMirrors.deleteLeftover(shardPath, wanted)
             else
               AspenMirrors.sweepTrash(Seq(shardPath.getRootDataPath))
-            AspenDirectoryFactory.bounded(name, openDirectory(n, name, n.options.copy(mirror = mirror), mayCreate),
+            val prewarm = if shardRouting.isSearchable then n.options.prewarm else AspenDirectoryFactory.NoPrewarm
+            val options = n.options.copy(mirror = mirror, prewarm = prewarm)
+            AspenDirectoryFactory.bounded(name, openDirectory(n, name, options, mayCreate),
               openTimeout(n.options))
           .map: directory =>
             try
@@ -134,6 +141,9 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
       case other => throw new IllegalStateException(s"Expected an AspenDirectory, got ${other.getClass.getName}")
 
 object AspenDirectoryFactory:
+  /** Disables warming, for a copy no search reaches */
+  private val NoPrewarm = PrewarmOptions(maxBytes = 0)
+
   /** The default outer bound on a shard's open: its steps (open, create, open again, the directory's open and its
     * lease) are each bounded by `ioTimeout`, so four of them and a lease's expiry is a bound none should reach
     */

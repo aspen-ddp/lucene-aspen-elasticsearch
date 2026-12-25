@@ -188,10 +188,11 @@ object AspenServeFirstWait:
       catch case NonFatal(_) => None
 
   /** Whether the copy `routing` recovers waits on a node where `enabled` (hot, serve-first off): a peer recovery target
-    * (a replica, or a relocation target, replica or primary) of an open Aspen index
+    * (a replica, or a relocation target, replica or primary) of an open Aspen index. Not an index-only primary: it
+    * has no mirror to wait for
     */
   def waits(enabled: Boolean, routing: ShardRouting, indexSettings: IndexSettings): Boolean =
-    enabled && AspenStoreSettings.Enabled.get(indexSettings.getSettings) &&
+    enabled && routing.isSearchable && AspenStoreSettings.Enabled.get(indexSettings.getSettings) &&
       indexSettings.getIndexMetadata.getState == IndexMetadata.State.OPEN &&
       routing.recoverySource != null && routing.recoverySource.getType == RecoverySource.Type.PEER &&
       (!routing.primary || routing.isRelocationTarget)

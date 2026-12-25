@@ -68,6 +68,26 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
       finally manager.close()
     finally dir.close()
 
+  atest("a flush listener completes at once with the last commit's generation, flushing nothing"):
+    onShard(): (_, _, fixture) =>
+      val engine = fixture.openEngine()
+      val location =
+        try
+          val before = engine.getLastCommittedSegmentInfos.getGeneration
+          val location = fixture.index(engine, "1").getTranslogLocation
+          val listener = new PlainActionFuture[java.lang.Long]()
+          engine.addFlushListener(location, listener)
+          assert(listener.isDone, "the listener waits for a flush")
+          listener.actionGet().longValue shouldBe before
+          engine.getLastCommittedSegmentInfos.getGeneration shouldBe before
+          location
+        finally engine.close()
+      val closed = new PlainActionFuture[java.lang.Long]()
+      engine.addFlushListener(location, closed)
+      assert(closed.isDone, "the listener of a closed engine waits")
+      intercept[AlreadyClosedException](closed.actionGet())
+      succeed
+
   atest("a refresh publishes the writer's point, carrying the primary term and local checkpoint"):
     onShard(): (index, _, fixture) =>
       val engine = fixture.openEngine()

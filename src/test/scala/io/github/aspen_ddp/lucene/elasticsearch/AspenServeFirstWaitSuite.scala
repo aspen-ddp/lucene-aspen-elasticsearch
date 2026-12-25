@@ -40,9 +40,10 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
   private val shardId = new ShardId(open.getIndex, 0)
   private val unassigned = new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "test")
 
-  private def initializing(primary: Boolean, source: RecoverySource): ShardRouting =
+  private def initializing(primary: Boolean, source: RecoverySource,
+                           role: Option[ShardRouting.Role] = None): ShardRouting =
     ShardRouting.newUnassigned(shardId, primary, source, unassigned,
-      if primary then ShardRouting.Role.DEFAULT else ShardRouting.Role.SEARCH_ONLY,
+      role.getOrElse(if primary then ShardRouting.Role.DEFAULT else ShardRouting.Role.SEARCH_ONLY),
       RecoveryPriority.UNASSIGNED_EXPECTED).initialize("node-a", null, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE)
 
   private val newReplica = initializing(false, RecoverySource.PeerRecoverySource.INSTANCE)
@@ -59,6 +60,11 @@ class AspenServeFirstWaitSuite extends AnyFunSuite:
   test("a primary's and a replica's relocation targets wait"):
     assert(AspenServeFirstWait.waits(enabled = true, relocationTarget(startedPrimary), open))
     assert(AspenServeFirstWait.waits(enabled = true, relocationTarget(startedReplica), open))
+
+  test("an index-only primary's relocation target does not wait: it has no local copy"):
+    val indexOnly = initializing(true, RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+      Some(ShardRouting.Role.INDEX_ONLY)).moveToStarted(0L)
+    assert(!AspenServeFirstWait.waits(enabled = true, relocationTarget(indexOnly), open))
 
   test("a primary's recovery from its store does not wait"):
     assert(!AspenServeFirstWait.waits(enabled = true,
