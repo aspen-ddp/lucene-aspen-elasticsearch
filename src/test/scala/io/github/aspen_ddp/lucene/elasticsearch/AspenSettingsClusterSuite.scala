@@ -45,6 +45,47 @@ class AspenSettingsClusterSuite extends AspenElasticsearchSuite:
       cluster.client().admin().indices().prepareCreate("logs-1").setSettings(aspen()).setWaitForActiveShards(0).get()
       replicasOf(cluster, "logs-1") shouldBe "1"
 
+  /** The messages of the `IllegalArgumentException` that setting `index`'s replica count to `replicas` fails with and
+    * of its causes: Elasticsearch wraps an update validator's refusal in its own
+    */
+  private def updateRefused(cluster: TestCluster, index: String, replicas: Int): String =
+    val e = intercept[IllegalArgumentException](updateReplicas(cluster, index, replicas))
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
+
+  private def updateReplicas(cluster: TestCluster, index: String, replicas: Int): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.number_of_replicas", replicas)).get()
+
+  atest("Review Focus 2: a separated index refuses 0 replicas, at creation, open and closed"):
+    withAspenCluster(2): cluster =>
+      val message = AspenStoreSettings.SeparatedWithoutReplicasMessage
+      val separated = "index.aspen.primary_searchable" -> false
+      createRefused(cluster, "none", aspen(separated, "index.number_of_replicas" -> 0)) should include(message)
+      AspenClusterOps.create(cluster, "s", aspen(separated))
+      replicasOf(cluster, "s") shouldBe "1"
+      updateRefused(cluster, "s", 0) should include(message)
+      replicasOf(cluster, "s") shouldBe "1"
+      updateReplicas(cluster, "s", 2)
+      replicasOf(cluster, "s") shouldBe "2"
+      updateReplicas(cluster, "s", 1)
+      cluster.client().admin().indices().prepareClose("s").get().isAcknowledged shouldBe true
+      updateRefused(cluster, "s", 0) should include(message)
+      replicasOf(cluster, "s") shouldBe "1"
+
+  atest("Review Focus 3: a template naming only the two Aspen settings makes separated indices"):
+    withAspenCluster(2): cluster =>
+      val template = ComposableIndexTemplate.builder().indexPatterns(java.util.List.of("sep-*"))
+        .template(Template.builder().settings(Settings.builder().put("index.aspen.enabled", true)
+          .put("index.aspen.primary_searchable", false))).build()
+      cluster.client().execute(TransportPutComposableIndexTemplateAction.TYPE,
+        TransportPutComposableIndexTemplateAction.Request("t").indexTemplate(template)).get()
+        .isAcknowledged shouldBe true
+      cluster.client().admin().indices().prepareCreate("sep-1").get()
+      cluster.waitForGreen("sep-1")
+      replicasOf(cluster, "sep-1") shouldBe "1"
+      cluster.client().admin().indices().prepareGetSettings(TestCluster.timeValue(TestCluster.Timeout), "sep-1").get()
+        .getSetting("sep-1", "index.write.wait_for_active_shards") shouldBe "0"
+
   atest("a plain index and a hidden dot index get none of the Aspen settings"):
     withCluster(2): cluster =>
       for name <- Seq("plain", ".hidden-plain") do

@@ -23,6 +23,7 @@ object AspenStoreSettings:
   private val AllocatorKey = ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.getKey
   private val ReplicasKey = IndexMetadata.SETTING_NUMBER_OF_REPLICAS
   private val AutoExpandKey = IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS
+  private val WaitForActiveShardsKey = IndexMetadata.SETTING_WAIT_FOR_ACTIVE_SHARDS.getKey
   private val NodeLeftDelayKey = UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING.getKey
 
   val EnabledWithOtherStoreMessage: String = "index.aspen.enabled requires index.store.type = aspen (or unset), not %s"
@@ -34,6 +35,11 @@ object AspenStoreSettings:
   val AutoExpandMessage: String = s"index.aspen.enabled indices cannot have $AutoExpandKey (%s): " +
     s"set $ReplicasKey instead"
 
+  val SeparatedWithoutAspenMessage: String =
+    "index.aspen.primary_searchable = false requires index.aspen.enabled = true"
+  val SeparatedWithoutReplicasMessage: String = s"index.aspen.primary_searchable = false requires $ReplicasKey of at " +
+    "least 1: the primary serves no searches, so only a replica can"
+
   /** Whether an index keeps its Lucene index and translog in Aspen; fixed at index creation. It has no validator
     * depending on the replica settings: Elasticsearch validates a create request's own settings, with dependencies,
     * before setting providers add theirs. Auto-expanded replicas are refused by `check` and the plugin's update
@@ -44,6 +50,27 @@ object AspenStoreSettings:
     // restored index is Aspen exactly when its snapshot's was
     Setting.boolSetting("index.aspen.enabled", false, Setting.Property.IndexScope, Setting.Property.Final,
       Setting.Property.UnmodifiableOnRestore)
+
+  /** Whether an Aspen index's primary serves searches. When false the index is *separated* (`isSeparated`): its primary
+    * only indexes and its replicas only search, on the nodes that take each (`aspen.node.copies`). Fixed at index
+    * creation, but a restore may change it, which is how an existing index is separated or joined again: a restored
+    * index's shard roles are made afresh. See docs/superpowers/specs/2026-12-25-separated-indexing-and-search-design.md
+    */
+  val PrimarySearchable: Setting[java.lang.Boolean] =
+    Setting.boolSetting("index.aspen.primary_searchable", true, Setting.Property.IndexScope, Setting.Property.Final)
+
+  /** Whether an index of these settings is an Aspen index whose primary serves no searches */
+  def isSeparated(settings: Settings): Boolean = Enabled.get(settings) && !PrimarySearchable.get(settings)
+
+  /** Refuses a replica count that leaves a separated index with no copy to search */
+  def checkReplicas(replicas: Int): Unit =
+    if replicas == 0 then
+      throw new IllegalArgumentException(SeparatedWithoutReplicasMessage)
+
+  /** Refuses `index.aspen.primary_searchable: false` on an index that is not an Aspen index */
+  private def checkSeparatedIsAspen(settings: Settings): Unit =
+    if !PrimarySearchable.get(settings) && !Enabled.get(settings) then
+      throw new IllegalArgumentException(SeparatedWithoutAspenMessage)
 
   /** The longest a search replica goes without polling the primary's index for a new commit or refresh while nothing is
     * announced to it (the fallback for a lost announcement); at least 1s. Dynamic, and read from the live index
@@ -65,12 +92,15 @@ object AspenStoreSettings:
   /** Adds, to a new index whose request and template settings enable Aspen: `index.store.type: aspen`, the `aspen`
     * existing-shards allocator, no node-left delay (replicas reopen in place; nothing to wait for), and no replicas
     * when the request and templates name none (replicas are optional: the primary searches too, and a one-node cluster
-    * stays green). It does not overrule the request or templates: an explicit value wins, and `check` (from
-    * `onIndexModule`) and the auto-expand update validator judge the result; `Enabled` has no validator of its own
+    * stays green). A separated index gets 1 replica instead, as only its replicas search, and
+    * `index.write.wait_for_active_shards: 0`: Elasticsearch counts only searchable copies there, so its default of 1
+    * would stop writes whenever no replica is active. It does not overrule the request or templates: an explicit value
+    * wins, and `check` (from `onIndexModule`) and the update validators judge the result; `Enabled` has no validator
+    * of its own
     */
   val provider: IndexSettingProvider = new IndexSettingProvider:
     override def affectedSettings(): java.util.Set[String] =
-      java.util.Set.of(StoreTypeKey, AllocatorKey, NodeLeftDelayKey, ReplicasKey)
+      java.util.Set.of(StoreTypeKey, AllocatorKey, NodeLeftDelayKey, ReplicasKey, WaitForActiveShardsKey)
 
     override def provideAdditionalSettings(indexName: String, dataStreamName: String, templateIndexMode: IndexMode,
                                            registryInstalledTemplate: Boolean, projectMetadata: ProjectMetadata,
@@ -84,18 +114,24 @@ object AspenStoreSettings:
         additionalSettings.put(AllocatorKey, AllocatorName)
         additionalSettings.put(NodeLeftDelayKey, "0")
         if !input.keySet.contains(ReplicasKey) then
-          additionalSettings.put(ReplicasKey, 0)
+          additionalSettings.put(ReplicasKey, if isSeparated(input) then 1 else 0)
+        if isSeparated(input) && !input.keySet.contains(WaitForActiveShardsKey) then
+          additionalSettings.put(WaitForActiveShardsKey, "0")
 
   /** Throws if a restore would give an Aspen index's snapshot a store type other than `aspen` (through `index_settings`
     * or `ignore_index_settings`), or a plain index's store type `aspen` (an index is made an Aspen index only with
     * `index.aspen.enabled` at creation): either index would be created, then fail every shard. Run by the plugin's
     * `RestoredIndexMetadataValidator` (a fork hook) before the restore changes anything. `index.aspen.enabled` itself
-    * cannot change on a restore (`UnmodifiableOnRestore`)
+    * cannot change on a restore (`UnmodifiableOnRestore`). Throws too if the restored index would be separated without
+    * being an Aspen index, or without a replica
     *
     * @param snapshot the index's metadata as snapshotted
     * @param restored the index's metadata as it would be restored
     */
   def checkRestore(snapshot: IndexMetadata, restored: IndexMetadata): Unit =
+    checkSeparatedIsAspen(restored.getSettings)
+    if isSeparated(restored.getSettings) then
+      checkReplicas(restored.getNumberOfReplicas)
     if Enabled.get(snapshot.getSettings) then
       val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings)
       if storeType != AspenPlugin.StoreType then
@@ -112,12 +148,14 @@ object AspenStoreSettings:
     s"${Enabled.getKey} index keeps $StoreTypeKey [${AspenPlugin.StoreType}] on restore"
 
   /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses auto-expanded replicas on an
-    * Aspen index. For a new index those are its final settings, with the provider's values; an index template's
-    * validation may build a temporary index without the provider's values, so an unset store type and allocator are
-    * accepted (the provider fills them in when an index is created from the template), while an explicitly empty store
-    * type is refused, as it would override the provider's
+    * Aspen index, and a separated index that is no Aspen index or has no replica. For a new index those are its final
+    * settings, with the provider's values; an index template's validation may build a temporary index without the
+    * provider's values, so an unset store type, allocator and replica count are accepted (the provider fills them in
+    * when an index is created from the template), while an explicitly empty store type is refused, as it would override
+    * the provider's
     */
   def check(settings: Settings): Unit =
+    checkSeparatedIsAspen(settings)
     val enabled = Enabled.get(settings)
     val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(settings)
     if enabled && explicitlyEmpty(settings, StoreTypeKey) then
@@ -131,3 +169,5 @@ object AspenStoreSettings:
       allocator.filter(_ != AllocatorName).foreach: a =>
         throw new IllegalArgumentException(EnabledWithOtherAllocatorMessage.format(a))
       checkAutoExpand(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.get(settings))
+      if isSeparated(settings) && settings.hasValue(ReplicasKey) then
+        checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(settings))

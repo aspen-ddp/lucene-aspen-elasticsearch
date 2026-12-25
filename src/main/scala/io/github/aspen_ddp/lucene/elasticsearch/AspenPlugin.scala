@@ -95,7 +95,8 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
     ExecutionContext.fromExecutorService(aspenPool, AspenPlugin.reportFailure)
 
   override def getSettings: java.util.List[Setting[?]] =
-    (AspenStoreSettings.Enabled +: AspenStoreSettings.ReplicaFallbackPollInterval +: AspenNodeSettings.all).asJava
+    (Seq(AspenStoreSettings.Enabled, AspenStoreSettings.PrimarySearchable,
+      AspenStoreSettings.ReplicaFallbackPollInterval) ++ AspenNodeSettings.all).asJava
 
   /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings` */
   override def getAdditionalIndexSettingProviders(parameters: IndexSettingProvider.Parameters)
@@ -132,6 +133,10 @@ class AspenPlugin extends Plugin with EnginePlugin with IndexStorePlugin with Cl
       // index)
       indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING,
         (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
+      // Likewise a separated index's last replica is not taken away
+      if AspenStoreSettings.isSeparated(settings) then
+        indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING,
+          (_: Integer) => (), (n: Integer) => AspenStoreSettings.checkReplicas(n))
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
     clusterService = Some(services.clusterService())

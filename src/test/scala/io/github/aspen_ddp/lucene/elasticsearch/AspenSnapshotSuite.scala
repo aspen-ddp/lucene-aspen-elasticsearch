@@ -119,6 +119,17 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen")
 
+  atest("a restore that separates a 0-replica index is refused and creates nothing"):
+    withAspenCluster(2): cluster =>
+      repository(cluster)
+      create(cluster, "aspen", aspenIndex(1))
+      snapshot(cluster, "snap", "aspen")
+      messages(restore(cluster, "snap", Settings.builder().put("index.aspen.primary_searchable", false).build(),
+        rename = Some("aspen" -> "aspen-separated"), indices = Seq("aspen"))) should
+        include(AspenStoreSettings.SeparatedWithoutReplicasMessage)
+      cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
+        Set("aspen")
+
   atest("a restore of a plain index changing its store type still succeeds, unless to aspen"):
     withAspenCluster(2): cluster =>
       repository(cluster)

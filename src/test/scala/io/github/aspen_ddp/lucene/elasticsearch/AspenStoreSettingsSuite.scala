@@ -20,6 +20,7 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
 
   private val enabled = "index.aspen.enabled" -> true
   private val noReplicas = "index.number_of_replicas" -> 0
+  private val separated = "index.aspen.primary_searchable" -> false
   private val store = "index.store.type"
   private val allocator = "index.allocation.existing_shards_allocator"
 
@@ -80,8 +81,35 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
     assert(provided(Settings.EMPTY).isEmpty)
 
   test("the provider declares every setting it adds"):
-    val added = provided(settings(enabled)).keySet.asScala
+    val added = provided(settings(enabled)).keySet.asScala ++ provided(settings(enabled, separated)).keySet.asScala
     assert(added.subsetOf(AspenStoreSettings.provider.affectedSettings.asScala))
+
+  test("index.aspen.primary_searchable defaults to true, is final, and a restore may change it"):
+    val s = AspenStoreSettings.PrimarySearchable
+    assert(s.getKey == "index.aspen.primary_searchable")
+    assert(s.get(Settings.EMPTY) && s.hasIndexScope && s.isFinal)
+    assert(!s.getProperties.contains(Setting.Property.UnmodifiableOnRestore))
+    assert(AspenPlugin().getSettings.contains(s))
+
+  test("the provider gives a separated index 1 replica and no wait for active shards"):
+    val p = provided(settings(enabled, separated))
+    assert(p.get("index.number_of_replicas") == "1")
+    assert(p.get("index.write.wait_for_active_shards") == "0")
+
+  test("the provider overrides neither default of a separated index"):
+    val p = provided(settings(enabled, separated, "index.number_of_replicas" -> 2,
+      "index.write.wait_for_active_shards" -> 1))
+    assert(p.get("index.number_of_replicas") == null)
+    assert(p.get("index.write.wait_for_active_shards") == null)
+
+  test("the provider sets no wait_for_active_shards on an Aspen index that is not separated"):
+    assert(provided(settings(enabled)).get("index.write.wait_for_active_shards") == null)
+
+  test("check refuses a separated index without Aspen or with 0 replicas, and accepts an unset count"):
+    assert(refused(settings(separated)) == AspenStoreSettings.SeparatedWithoutAspenMessage)
+    assert(refused(settings(enabled, separated, noReplicas)) == AspenStoreSettings.SeparatedWithoutReplicasMessage)
+    AspenStoreSettings.check(settings(enabled, separated))
+    AspenStoreSettings.check(settings(enabled, separated, "index.number_of_replicas" -> 1))
 
   test("the plugin registers index.aspen.enabled and the provider"):
     val plugin = AspenPlugin()
@@ -124,6 +152,19 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
   test("checkRestore refuses a plain index restored with store type aspen, naming index.aspen.enabled"):
     val e = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(metadata(), metadata(aspenStore)))
     e.getMessage should include("index.aspen.enabled")
+
+  test("checkRestore accepts separating an index with a replica and joining it again, and refuses 0 replicas"):
+    val one = "index.number_of_replicas" -> 1
+    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, aspenStore, separated, one))
+    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore, separated, one), metadata(enabled, aspenStore))
+    val m = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(metadata(enabled, aspenStore),
+      metadata(enabled, aspenStore, separated))).getMessage
+    assert(m == AspenStoreSettings.SeparatedWithoutReplicasMessage)
+
+  test("checkRestore refuses separating a plain index"):
+    val m = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(metadata(), metadata(separated)))
+      .getMessage
+    assert(m == AspenStoreSettings.SeparatedWithoutAspenMessage)
 
   test("the plugin registers a restore validator that runs checkRestore"):
     val validators = AspenPlugin().getRestoredIndexMetadataValidators.asScala.toSeq
