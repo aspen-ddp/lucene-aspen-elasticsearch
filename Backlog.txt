@@ -20,6 +20,8 @@ an item moves there when it is decided.
    - No reallocation and reopen of every replica of the shard, so less allocation churn and fewer Aspen opens at the
      moment a node is lost, when the cluster is busiest.
    - The replicas' caches stay warm (once stage 4 adds caches).
+   - Worth most to a separated index (index.aspen.primary_searchable: false), which is meant to keep search apart from
+     indexing: today losing an ingest node still stops searches on its shards, though every search node is up.
    Drawbacks:
    - It breaks an invariant Elasticsearch relies on: an assigned replica without an active primary. Routing code,
      allocation deciders, ReplicationGroup, health (a shard reporting searchable while red or yellow), the refresh
@@ -68,7 +70,7 @@ an item moves there when it is decided.
 4. Propose the fork's changes upstream
    Each fork change (docs/ElasticsearchForkDesign.md) as its own pull request with its tests, under Elastic's
    contributor agreement; then target a stock Elasticsearch release that includes them. Item 1 and item 7 here are
-   best raised alongside, and Todo.txt item 1's fork change with them.
+   best raised alongside.
 
 5. Builds for released Elasticsearch 9.x versions
    A branch of the fork's changes on a release branch, and a plugin built for each version (a classic plugin must match
@@ -108,7 +110,7 @@ an item moves there when it is decided.
 
 10. An aspen snapshot repository
    Possible behaviour: a RepositoryPlugin whose blob store is Aspen, so snapshots need no separate object store; with
-   chunk sharing (Todo.txt item 2's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
+   chunk sharing (Todo.txt item 1's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
    API does not offer today.
    Drawbacks: snapshots then share the failure domain of the indices they protect.
 

@@ -1,28 +1,17 @@
 lucene-aspen-elasticsearch: what is left, in order
 
-Stages 0 to 5 are built, as are search-idle primaries without search copies, the 5 s refresh default and pushed
-refreshes to search replicas (docs/Design.md, its "Status"; their specs and plans are in docs/superpowers/). The items
-below change approaches the first design took from lucene-aspen-opensearch where Elasticsearch's own architecture,
-mostly its stateless mode, has a better fit, then add features beyond parity. Each gets its own spec and plan in
-docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested. Ideas not yet
-scheduled, with their reasoning, are in Backlog.txt.
+Stages 0 to 5 are built, as are search-idle primaries without search copies, the 5 s refresh default, pushed refreshes
+to search replicas, and indexing and search separated per index (docs/Design.md, its "Status"; their specs and plans are
+in docs/superpowers/). The items below change approaches the first design took from lucene-aspen-opensearch where
+Elasticsearch's own architecture, mostly its stateless mode, has a better fit, then add features beyond parity. Each
+gets its own spec and plan in docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends
+tested. Ideas not yet scheduled, with their reasoning, are in Backlog.txt.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
 
-1. Indexing and search separated per index (INDEX_ONLY primaries)
-   Gap: an Aspen primary is a DEFAULT (searchable) copy, so ingest and search share its node, heap and block cache.
-   Elasticsearch has ShardRouting.Role.INDEX_ONLY (promotable, not searchable), and DesiredBalanceComputer places it.
-   Fix: an index setting (say index.aspen.primary_searchable: false) giving the index an INDEX_ONLY primary and
-   SEARCH_ONLY replicas: ingest and search nodes that scale and fail independently, primaries without warming or
-   block-cache use, heavy queries never slowing indexing. Realtime get through the primary (getFromTranslog) and the
-   unpromotable refresh already work. Needs the role strategy, a primary engine without searches, at least one replica
-   required (or searches fail), and a review of which INDEX_ONLY paths assume stateless mode.
-   Needs from lucene-aspen: nothing expected. Needs from the fork: whatever INDEX_ONLY paths outside stateless mode
-   need, found by the review.
-
-2. Shrink, split and clone of Aspen indices
+1. Shrink, split and clone of Aspen indices
    Gap: refused since stage 2, as lucene-aspen-opensearch refuses them. ILM's warm phase often shrinks, so this matters
    more on Elasticsearch: a policy with shrink stalls on an Aspen index.
    Fix: StoreRecovery.recoverFromLocalShards skips its hardlink wrapper for a target implementing Elasticsearch's
@@ -34,7 +23,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: copyFrom sharing chunks between indexes of one Aspen system (second step).
    Needs from the fork: nothing expected.
 
-3. Health indicators and metrics
+2. Health indicators and metrics
    Gap: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
    only in logs.
    Fix: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending aspen_deletions, shards
@@ -44,7 +33,7 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    Needs from lucene-aspen: counters it may not expose yet (cache hits, publish timings, mirror backlog).
    Needs from the fork: nothing expected.
 
-4. Group-wide search idling
+3. Group-wide search idling
    Gap: a primary with search copies refreshes on schedule even when no copy is searched, writing small segments and
    publishing (and announcing) for nobody; and inactive replicas refresh on each announcement even when search-idle
    (Elasticsearch skips a search-idle shard's refresh only while it is active, and a replica, receiving no writes,

@@ -1,6 +1,7 @@
 # Indexing and search separated per index (`Todo.txt` item 1)
 
-**Status:** approved 2026-12-25, not yet built.
+**Status:** approved 2026-12-25 and implemented the same day (commits c124cab to 16b0eb5 here, with the script and
+documentation after them; fork commit 14d820958644).
 
 ## Intent
 

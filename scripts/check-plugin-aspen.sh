@@ -9,6 +9,10 @@
 #     block cache disk tier (aspen.cache.disk_size), has block files in data/aspen-cache, and the master none;
 #   - moves that index's primary to the other node (a reroute move): green, every document on both nodes, writable,
 #     and the move, the index's only recovery then, is a peer recovery that copied 0 files and 0 bytes;
+#   - separated indexing and search: the master takes only the indexing copies of separated indices (aspen.node.copies:
+#     index) and the data node only their search copies (search); an index with index.aspen.primary_searchable false and
+#     no replica count goes green with its primary on the master and one replica on the data node, takes a bulk with
+#     refresh=wait_for, whose documents a search finds, and has no local index or translog folder; it is then deleted;
 #   - hot tier, in this order: the data node (roles data_hot, data_content) is hot by its roles; an index with
 #     _tier_preference data_hot allocated to it gets a local mirror of its Aspen shard under its data path
 #     (aspen-mirror) holding every file of the shard, whole, and the first node none; moving the index to the first
@@ -141,13 +145,14 @@ start_node() { # home name http-port transport-port extra-settings...
     -Easpen.client.config=aspen-client.yaml \
     -Easpen.index.metadata_allocator="pool:$pool" -Easpen.index.content_allocator="pool:$pool" "$@"
 }
-start_node "$scratch/es" check-node "$port" "$transport" > "$scratch/es.out" 2>&1 &
+# aspen.node.copies on both nodes matters to the separated index only: every other index's copies go to either node
+start_node "$scratch/es" check-node "$port" "$transport" -Easpen.node.copies=index > "$scratch/es.out" 2>&1 &
 es_pid=$!
 second_tier=() # extra settings for the second node's next start (aspen.node.tier), none: its roles make it hot
 start_second() {
   start_node "$scratch/es2" check-node-2 "$port2" "$transport2" -Enode.roles=data_hot,data_content \
     "${second_tier[@]}" -Elogger.io.github.aspen_ddp.lucene.elasticsearch=debug \
-    -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
+    -Easpen.node.copies=search -Easpen.cache.memory_size=64mb -Easpen.cache.disk_size=64mb >> "$scratch/es2.out" 2>&1 &
   es2_pid=$!
 }
 start_second
@@ -294,6 +299,32 @@ no_local_folders "$rep_uuid" || fail "a local index or translog folder exists af
 echo "The primary of index $rep_uuid moved from $from_node to $to_node: green, both nodes find all 11 documents," \
   "writable, 0 files and 0 bytes recovered"
 curl -s --max-time 60 -XDELETE "$h/aspen-replicas" | grep -q '"acknowledged":true' || fail "deleting the replica index"
+
+# A separated index: its primary only indexes, on the node taking index copies, and its replica (one by default) only
+# searches, on the node taking search copies. refresh=wait_for must not wait for a flush, which nothing here causes
+curl -s --max-time 120 -XPUT "$h/aspen-separated" "${json[@]}" \
+  -d '{"settings":{"index.aspen.enabled":true,"index.aspen.primary_searchable":false,"number_of_shards":1}}' \
+  > "$scratch/create-separated.out"
+grep -q '"acknowledged":true' "$scratch/create-separated.out" \
+  || { cat "$scratch/create-separated.out"; fail "creating the separated index"; }
+green aspen-separated || fail "the separated index did not go green"
+sep_uuid="$(uuid_of aspen-separated)"
+[ -n "$sep_uuid" ] || fail "no index UUID in the separated index's settings"
+curl -s "$h/_cat/shards/aspen-separated?h=prirep,state,node" | tr -s ' ' | sed 's/ *$//' | sort \
+  > "$scratch/separated-shards.out"
+[ "$(cat "$scratch/separated-shards.out")" = "$(printf 'p STARTED check-node\nr STARTED check-node-2')" ] \
+  || { cat "$scratch/separated-shards.out"; fail "the separated index's copies are not each on their kind of node"; }
+sbulk=""
+for i in $(seq 1 10); do sbulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"msg":"separated aspen '"$i"'"}'$'\n'; done
+curl -s --max-time 60 -XPOST "$h/aspen-separated/_bulk?refresh=wait_for" -H 'Content-Type: application/x-ndjson' \
+  --data-binary "$sbulk" | grep -q '"errors":false' || fail "bulk indexing with refresh=wait_for into the separated index"
+sfound="$(count aspen-separated)"
+[ "$sfound" = "10" ] || fail "a search of the separated index found '$sfound' documents, not 10"
+no_local_folders "$sep_uuid" || fail "a local index or translog folder exists under the separated index's shard path"
+echo "Separated index $sep_uuid: a wait_for bulk of 10 documents, all found by its search copy; its shards:"
+sed 's/^/  /' "$scratch/separated-shards.out"
+curl -s --max-time 60 -XDELETE "$h/aspen-separated" | grep -q '"acknowledged":true' \
+  || fail "deleting the separated index"
 
 # Hot tier: the data node's roles make it hot, so a shard of an index preferring data_hot is allocated there and
 # mirrored in a folder of its shard path; the first node (default roles, so warm) keeps none. Moving the index to the
