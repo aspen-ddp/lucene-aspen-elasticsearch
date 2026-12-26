@@ -79,6 +79,11 @@ import scala.util.control.NonFatal
   * and repeated after `RetryDelay`, until one succeeds, which ends the hold, or the engine closes. See `AspenHold`, and
   * docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
   *
+  * Elasticsearch neither counts a non-realtime get on a replica as a search nor makes it wait for a refresh, so the
+  * engine records when it served the last one (`timeSinceGet`), and for `index.search.idle.after` from then allows no
+  * search-idle skip (`allowSearchIdleOptimization`) and is not to be held back (`untilUnread`). The first such get
+  * after a quiet spell may read an old point; the next scheduled refresh then catches the replica up.
+  *
   * `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first refresh
   * that begins after the listener was added, reaches the newest point, and shows a point whose primary term is at least
   * the one asked
@@ -184,6 +189,9 @@ final class AspenSearchEngine(config: EngineConfig,
     * counts as one. `refreshNeeded` turns true once it is the fallback interval old
     */
   @volatile private var lastPollNanos = config.getThreadPool.relativeTimeInNanos
+
+  /** When the last non-realtime get began, on the thread pool's relative clock; `None` before the first */
+  @volatile private var lastGetNanos: Option[Long] = None
 
   /** Runs refreshes one at a time: each polls Aspen, then shows what it found */
   private val refreshLock = new ReentrantLock()
@@ -492,6 +500,26 @@ final class AspenSearchEngine(config: EngineConfig,
   override def refreshNeeded(): Boolean =
     hold.held || announcementUnshown || fallbackDue
 
+  /** How long since the last non-realtime get served from the shown point, on the thread pool's relative clock (cached,
+    * so up to its update interval, 200 ms by default, off); `None` before the first. Realtime gets do not count: each
+    * follows a refresh of the primary where it needs one, so it is current however idle the shard is. Nor does any get
+    * on a handed-off primary's engine, where Elasticsearch counts a non-realtime one as a search
+    */
+  def timeSinceGet: Option[FiniteDuration] =
+    lastGetNanos.map(last => (config.getThreadPool.relativeTimeInNanos - last).nanos)
+
+  /** In how long the last get will be `index.search.idle.after` old (read at each call: the setting is dynamic), so
+    * that the replica no longer counts as read by gets; `None` if it does not now
+    */
+  def untilUnread: Option[FiniteDuration] =
+    timeSinceGet.map(config.getIndexSettings.getSearchIdleAfter.nanos.nanos - _).filter(_ > Duration.Zero)
+
+  /** Whether `IndexShard.scheduledRefresh` may skip a refresh while the shard is search-idle: not while a get came
+    * within `index.search.idle.after`. Elasticsearch does not count such a get as a search, and no get waits for the
+    * refresh a skip records pending, so a replica only read by gets would stay old without bound
+    */
+  override def allowSearchIdleOptimization(): Boolean = untilUnread.isEmpty
+
   /** Whether the last poll began at least the fallback interval ago */
   private def fallbackDue: Boolean =
     val interval = AspenStoreSettings.ReplicaFallbackPollInterval.get(config.getIndexSettings.getSettings)
@@ -559,13 +587,16 @@ final class AspenSearchEngine(config: EngineConfig,
 
   /** From the shown point, as `ReadOnlyEngine` answers: a get that follows the primary's refresh finds what it shows.
     * A handed-off primary refuses a realtime get with `AlreadyClosedException`, so Elasticsearch retries it on another
-    * copy or at the next cluster state: its frozen point misses what the target has acknowledged since
+    * copy or at the next cluster state: its frozen point misses what the target has acknowledged since. A replica
+    * records a non-realtime get, whatever it finds, before reading: one that a hold did not see comes after the hold
     */
   override def get(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
                    splitShardCountSummary: SplitShardCountSummary,
                    searcherWrapper: Function[Engine.Searcher, Engine.Searcher]): Engine.GetResult =
     if handedOff && get.realtime then
       throw handedOffException("realtime gets")
+    if !handedOff && !get.realtime then
+      lastGetNanos = Some(config.getThreadPool.relativeTimeInNanos)
     getFromSearcher(get, acquireSearcher("get", Engine.SearcherScope.EXTERNAL, splitShardCountSummary,
       searcherWrapper), false)
 

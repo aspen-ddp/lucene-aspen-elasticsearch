@@ -61,10 +61,11 @@ final class AspenHoldBackResponse(val answer: HoldBackAnswer) extends ActionResp
   * the copy to, waiting up to `Timeout`. It never waits on the calling thread, a scheduled refresh's. A copy no longer
   * assigned, a failed send and a timeout fail the action, which its caller takes as a refusal.
   *
-  * On the copy's node, on the refresh pool, a copy that is being searched refuses until it could be search-idle. Any
-  * other marks its engine held (`AspenSearchEngine.holdBack`), so that Elasticsearch's scheduled refresh, run next,
-  * finds a refresh needed, skips it, and records it pending: what makes the copy's next search wait, and `can_match`
-  * not skip the shard. It consents only if the refresh is then pending, the shard is still search-idle, and no wake
+  * On the copy's node, on the refresh pool, a copy that is being searched, or read by non-realtime gets
+  * (`AspenSearchEngine.untilUnread`), refuses until it could be neither, and is not marked held. Any other marks its
+  * engine held (`AspenSearchEngine.holdBack`), so that Elasticsearch's scheduled refresh, run next, finds a refresh
+  * needed, skips it, and records it pending: what makes the copy's next search wait, and `can_match` not skip the
+  * shard. It consents only if the refresh is then pending, the shard is still neither searched nor read, and no wake
   * has begun since the mark. Anything else refuses, a failure included (logged at debug): the primary must never count
   * the consent of a copy that is not held, while a held copy it does not count costs one unneeded wake. Named in
   * `internal:`, for the reason `TransportAspenPublishedAction` gives
@@ -73,7 +74,7 @@ final class TransportAspenHoldBackAction @Inject() (transportService: TransportS
                                                     clusterService: ClusterService, indicesService: IndicesService)
     extends TransportAction[AspenHoldBackRequest, AspenHoldBackResponse](TransportAspenHoldBackAction.Name,
       actionFilters, transportService.getTaskManager, EsExecutors.DIRECT_EXECUTOR_SERVICE):
-  import TransportAspenHoldBackAction.{log, refuse, untilIdle}
+  import TransportAspenHoldBackAction.{log, refuse, untilIdle, untilUnused}
 
   transportService.registerRequestHandler(TransportAspenHoldBackAction.NodeName,
     transportService.getThreadPool.executor(ThreadPool.Names.REFRESH), (in: StreamInput) => AspenHoldBackRequest(in),
@@ -123,18 +124,20 @@ final class TransportAspenHoldBackAction @Inject() (transportService: TransportS
         shard.tryWithEngineOrNull[Option[AspenSearchEngine]]:
           case e: AspenSearchEngine => Some(e)
           case _ => None
-    (engine, untilIdle(shard)) match
-      case (None, _) => listener.onResponse(refuse(Duration.Zero))
-      case (_, Some(wait)) => listener.onResponse(refuse(wait))
-      case (Some(e), None) =>
-        e.holdBack(request.allocationId) match
-          case None => listener.onResponse(refuse(Duration.Zero))
-          case Some(ticket) =>
-            shard.scheduledRefresh(listener.map: _ =>
-              if shard.hasRefreshPending && shard.isSearchIdle && e.holdConfirmed(ticket) then
-                new AspenHoldBackResponse(HoldBackAnswer.Consent)
-              else
-                refuse(Duration.Zero))
+    engine match
+      case None => listener.onResponse(refuse(Duration.Zero))
+      case Some(e) =>
+        untilUnused(shard, e) match
+          case Some(wait) => listener.onResponse(refuse(wait))
+          case None =>
+            e.holdBack(request.allocationId) match
+              case None => listener.onResponse(refuse(Duration.Zero))
+              case Some(ticket) =>
+                shard.scheduledRefresh(listener.map: _ =>
+                  if shard.hasRefreshPending && untilUnused(shard, e).isEmpty && e.holdConfirmed(ticket) then
+                    new AspenHoldBackResponse(HoldBackAnswer.Consent)
+                  else
+                    refuse(Duration.Zero))
 
 object TransportAspenHoldBackAction:
   val Name = "internal:aspen/hold_back"
@@ -159,3 +162,9 @@ object TransportAspenHoldBackAction:
   private def untilIdle(shard: IndexShard): Option[FiniteDuration] =
     if shard.isSearchIdle then None
     else Some((shard.indexSettings.getSearchIdleAfter.millis - shard.searchIdleTime).max(0L).millis)
+
+  /** In how long the replica `shard`, whose engine is `engine`, could be neither searched nor read by gets, if nothing
+    * reads it until then: the longer of the two; `None` if it is neither now
+    */
+  private def untilUnused(shard: IndexShard, engine: AspenSearchEngine): Option[FiniteDuration] =
+    (untilIdle(shard) ++ engine.untilUnread).maxOption

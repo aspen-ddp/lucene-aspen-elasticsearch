@@ -84,6 +84,76 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     failures.asScala.toSeq shouldBe empty
     res
 
+  /** Whether a non-realtime get of `id` on node `node`'s copy of `index` finds it */
+  private def gets(cluster: TestCluster, node: Int, index: String, id: String): Boolean =
+    cluster.client(cluster.master).prepareGet(index, id).setRealtime(false)
+      .setPreference(s"_only_nodes:${cluster.nodeId(node)}").get(timeout).isExists
+
+  /** As `gets`, by a multi-get */
+  private def multiGets(cluster: TestCluster, node: Int, index: String, id: String): Boolean =
+    val item = cluster.client(cluster.master).prepareMultiGet().add(index, id).setRealtime(false)
+      .setPreference(s"_only_nodes:${cluster.nodeId(node)}").get(timeout).getResponses()(0)
+    item.getFailure shouldBe null
+    item.getResponse.isExists
+
+  /** Repeats `read` every 200 ms until it answers true or `within` passes; whether it did */
+  private def reading(within: FiniteDuration)(read: => Boolean): Boolean =
+    val end = within.fromNow
+    var done = read
+    while !done && end.hasTimeLeft() do
+      Thread.sleep(200)
+      done = read
+    done
+
+  /** How soon a replica that is only read by gets shows a write: two refresh intervals, and some time to do it */
+  private val CatchUp = Interval * 2 + 5.seconds
+
+  /** Holds a write back from a held replica, then reads it there by `get` alone until it is found */
+  private def catchesUp(get: (TestCluster, Int, String, String) => Boolean) =
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      searchEngineOn(cluster, replicas.head, "aspen").held shouldBe true
+      reading(CatchUp)(get(cluster, replicas.head, "aspen", "a")) shouldBe true
+
+  atest("a replica read only by non-realtime gets catches up"):
+    catchesUp(gets)
+
+  atest("the same by multi-get"):
+    catchesUp(multiGets)
+
+  atest("a replica being read by non-realtime gets is not held, and shows new writes"):
+    withAspenCluster(2): cluster =>
+      // Longer than the pauses a loaded machine puts between two gets, but shorter than the refresh interval
+      create(cluster, "aspen", idling(1, "index.search.idle.after" -> "3s"))
+      val replica = replicaNodes(cluster, "aspen").head
+      // Elasticsearch answers a get of an index without a mapping before it reaches the engine
+      put(cluster, "aspen", "seed")
+      awaitNotHeld(cluster, replica, "aspen")
+      // Until only the gets keep it from idling, not the search above
+      reading(30.seconds):
+        gets(cluster, replica, "aspen", "seed") && shardOn(cluster, replica, "aspen").isSearchIdle
+      .shouldBe(true)
+      // More than one: the first scheduled refresh with something to refresh runs whatever the replica answers
+      for i <- 0 until 2 do
+        withClue(s"a$i: "):
+          put(cluster, "aspen", s"a$i")
+          reading(CatchUp)(gets(cluster, replica, "aspen", s"a$i")) shouldBe true
+          searchEngineOn(cluster, replica, "aspen").held shouldBe false
+      succeed
+
+  atest("realtime gets on a replica leave the group idle"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      // Shown by the primary already, so its translog does not answer the get, and the replica's engine does
+      cluster.client(cluster.master).prepareGet("aspen", "seed").setRealtime(true)
+        .setPreference(s"_only_nodes:${cluster.nodeId(replicas.head)}").get(timeout).isExists shouldBe true
+      searchEngineOn(cluster, replicas.head, "aspen").timeSinceGet shouldBe None
+      putHeldBack(cluster, "aspen", primary, "a")
+      searchEngineOn(cluster, replicas.head, "aspen").held shouldBe true
+
   atest("with one replica unsearched, the primary holds writes back; the replica's next search finds them"):
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", idling(1))

@@ -324,17 +324,18 @@ explains each in full.
     announcement. Otherwise it records it (`announced`); if it is not shown yet, a searched replica queues a refresh
     (`refreshForAnnouncement`), and a search-idle one (`IndexShard.isSearchIdle`) runs Elasticsearch's own
     `IndexShard.scheduledRefresh` at once: `refreshNeeded` now true, the search-idle shard skips the refresh and records
-    a pending one, without reading Aspen, and its next search waits for a refresh (`ensureShardSearchActive`) that
-    polls. Recording it at once, not at the next scheduled refresh, matters: a search arriving in between would
-    otherwise find nothing pending and read the older point. Elasticsearch skips the refresh only while the shard is
-    also active, which a replica always is ("Search engine", `getLastWriteNanos`), and its index has no explicit refresh
-    interval (see "Replicas lag their primary" under "Key trade-offs"); otherwise it runs the non-blocking
-    `maybeRefresh`, which skips behind a poll in flight that may have read Aspen before the publish, and with
-    `refresh_interval: -1` nothing would retry. So once `scheduledRefresh` completes (its listener, on response or
-    failure), if the shard recorded no pending refresh (`IndexShard.hasRefreshPending`) and the announcement is still
-    unshown (`announcementUnshown`), the handler queues `refreshForAnnouncement`. An announcement already shown does
-    nothing. One that reaches a held replica is recorded and handled likewise, but a poll it starts ends no wait and
-    leaves the replica held (see "Group-wide search idling"). The handler answers OK in every case.
+    a pending one, without reading Aspen (unless it is read by non-realtime gets: see "Group-wide search idling"), and
+    its next search waits for a refresh (`ensureShardSearchActive`) that polls. Recording it at once, not at the next
+    scheduled refresh, matters: a search arriving in between would otherwise find nothing pending and read the older
+    point. Elasticsearch skips the refresh only while the shard is also active, which a replica always is ("Search
+    engine", `getLastWriteNanos`), its index has no explicit refresh interval (see "Replicas lag their primary" under
+    "Key trade-offs"), and no such get came lately; otherwise it runs the non-blocking `maybeRefresh`, which skips
+    behind a poll in flight that may have read Aspen before the publish, and with `refresh_interval: -1` nothing would
+    retry. So once `scheduledRefresh` completes (its listener, on response or failure), if the shard recorded no pending
+    refresh (`IndexShard.hasRefreshPending`) and the announcement is still unshown (`announcementUnshown`), the handler
+    queues `refreshForAnnouncement`. An announcement already shown does nothing. One that reaches a held replica is
+    recorded and handled likewise, but a poll it starts ends no wait and leaves the replica held (see "Group-wide search
+    idling"). The handler answers OK in every case.
   - Explicit and `wait_for` refreshes typically cost a replica two polls, not one: the primary's refresh publishes and
     announces before Elasticsearch sends its own unpromotable refresh, so the announcement usually arrives first and
     the replica polls on it, then polls again for the unpromotable refresh, which always polls.
@@ -368,12 +369,21 @@ explains each in full.
     only while there are writes. After any other refusal, a failure or a timeout, it is asked again at the next
     scheduled refresh.
   - *Consenting.* The copy's node, on the refresh pool, refuses unless it has that allocation of the shard, with an
-    `AspenSearchEngine` that is not a handed-off primary's, search-idle, and with no wake under way. Otherwise it marks
-    the engine held and runs `IndexShard.scheduledRefresh`, which finds a refresh needed, skips it and records it
-    pending. It consents only if the refresh is then pending, the shard is still search-idle and no wake has begun since
-    the mark. The pending refresh is what makes the next search wait. It also keeps the `can_match` phase from skipping
-    the shard, which it otherwise may when a query's date range (the only range queries it checks this way) lies outside
-    the dates the shard shows.
+    `AspenSearchEngine` that is not a handed-off primary's, search-idle, not read by gets (below), and with no wake
+    under way. Otherwise it marks the engine held and runs `IndexShard.scheduledRefresh`, which finds a refresh needed,
+    skips it and records it pending. It consents only if the refresh is then pending, the shard is still search-idle and
+    unread by gets, and no wake has begun since the mark. The pending refresh is what makes the next search wait. It
+    also keeps the `can_match` phase from skipping the shard, which it otherwise may when a query's date range (the only
+    range queries it checks this way) lies outside the dates the shard shows.
+  - *Gets.* Elasticsearch neither counts a non-realtime get or multi-get on a replica as a search nor makes it wait for
+    a refresh, so a replica read only by them would look idle, and stay old, for good. Its engine therefore records
+    when it served the last one (`timeSinceGet`), whatever it found, and for `index.search.idle.after` from then
+    `allowSearchIdleOptimization` is false: the scheduled refresh runs, waking the primary first if the replica is held,
+    instead of only being recorded pending. An ask meanwhile is refused before the engine is marked held, with the
+    longer of the search's and the get's remaining delay. So the first such get after a quiet spell may be old, and
+    the replica catches up within about one refresh interval. Realtime gets do not count, though one that the
+    primary's translog does not answer ends on the replica's engine: they are current anyway, and would keep a shard
+    that is written and read by id, but never searched, refreshing for nobody.
   - *Held.* A held replica stays so through publishes, announcements and explicit refreshes. A poll that begins while it
     is held shows what it finds, but tells Elasticsearch's refresh listeners only of the location covered before: it
     completes no waiting search and leaves the pending refresh pending, since the primary may have writes it has not
@@ -1302,7 +1312,9 @@ replica's next search finds them, on a separated index too; one searched replica
 nobody), failing asks or an explicit interval keep refreshes going; a date range query that `can_match` would skip on
 what a held replica shows; an explicit refresh while held, then more writes; wakes failing for a while, or until the
 index is deleted; ten searches sharing a wake; a replica added to an idle group, its wake answered, failing or never
-answered; the primary moved, and its node lost; a replica never inactive; and `index.search.idle.after` 0.
+answered; the primary moved, and its node lost; a replica never inactive; `index.search.idle.after` 0; and
+non-realtime gets and multi-gets alone catching a held replica up and keeping it from being held, where realtime ones
+leave the group idle.
 `AspenStoreSettingsSuite` checks the fallback setting's key,
 default, minimum, and that it is a dynamic index setting.
 
@@ -1372,9 +1384,12 @@ listener have unit tests in `AspenStoreSettingsSuite`, `AspenNodeSettingsSuite`,
     began.
   - Some reads never wait on a search replica, in Elasticsearch's own code, and show what the replica last showed,
     however old. `_field_caps` with an index filter, `_terms_enum`, `_validate/query` and ES|QL lookup joins count as
-    searches, so the replica catches up within about one refresh interval. A get or multi-get with `realtime: false`
-    does not: repeated alone they end no idleness, and stay as old until a search, or a refresh of the index. (On a
-    searchable primary such a get waits, as a search does; realtime gets, the default, are always current.)
+    searches, so the replica catches up within about one refresh interval. So it does after a get or multi-get with
+    `realtime: false`, which the plugin counts itself (see "Group-wide search idling"): the first after a quiet spell
+    may be old, and while they go on the replica does not idle. That needs a scheduled refresh within
+    `index.search.idle.after` of such a get: with that set below the refresh interval, gets further apart than it may
+    stay old for longer, and with it 0 they count for nothing. (On a searchable primary such a get waits, as a search
+    does; realtime gets, the default, are always current, and end no idleness.)
   - Once `index.max_refresh_listeners` (1000) searches wait on one held replica, Elasticsearch makes no more wait: for
     the next it forces a refresh (`too_many_listeners`), which on a held replica only polls, and then clears the shard's
     pending refresh. That search and every later one see what the replica shows, possibly old, until the wake succeeds

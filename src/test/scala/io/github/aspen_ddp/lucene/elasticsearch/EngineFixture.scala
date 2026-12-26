@@ -212,10 +212,10 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     engine.asyncEnsureTranslogSynced(location, e => if e == null then done.complete(()) else done.completeExceptionally(e))
     done
 
-  /** Whether a realtime get of `id`, which reads the translog, finds it */
-  def found(engine: Engine, id: String): Boolean =
-    val result = engine.get(new Engine.Get(true, true, id), mapperService.mappingLookup(), mapperService.documentParser(),
-      SplitShardCountSummary.IRRELEVANT, s => s)
+  /** Whether a get of `id` finds it: a realtime one, which reads the translog, unless `realtime` is false */
+  def found(engine: Engine, id: String, realtime: Boolean = true): Boolean =
+    val result = engine.get(new Engine.Get(realtime, realtime, id), mapperService.mappingLookup(),
+      mapperService.documentParser(), SplitShardCountSummary.IRRELEVANT, s => s)
     try result.exists()
     finally result.close()
 

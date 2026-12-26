@@ -789,6 +789,45 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         finally search.close()
       finally primary.close()
 
+  atest("a get keeps a replica from idling for index.search.idle.after"):
+    onPairWith(Settings.builder().put("index.search.idle.after", "1s").build()): p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine()
+        try
+          search.allowSearchIdleOptimization() shouldBe true
+          for (id, exists) <- Seq("doc-0" -> true, "none" -> false) do
+            withClue(s"$id: "):
+              p.replica.found(search, id, realtime = false) shouldBe exists
+              search.allowSearchIdleOptimization() shouldBe false
+              waitUntil(10.seconds)(search.allowSearchIdleOptimization())
+          succeed
+        finally search.close()
+      finally primary.close()
+
+  atest("a realtime get, or one on a handed-off primary's engine, does not keep the shard from idling"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val search = p.replica.newSearchEngine().asInstanceOf[AspenSearchEngine]
+        try
+          p.replica.found(search, "doc-0") shouldBe true
+          search.timeSinceGet shouldBe None
+          search.allowSearchIdleOptimization() shouldBe true
+        finally search.close()
+        AspenHandoffs.mark(p.replica.shard.store)
+        val handedOff = p.replica.newSearchEngine().asInstanceOf[AspenSearchEngine]
+        try
+          p.replica.found(handedOff, "doc-0", realtime = false) shouldBe true
+          handedOff.timeSinceGet shouldBe None
+          handedOff.allowSearchIdleOptimization() shouldBe true
+        finally
+          handedOff.close()
+          AspenHandoffs.clear(p.replica.shard.store)
+      finally primary.close()
+
   atest("a term-and-generation listener completes only from a refresh begun after it was added"):
     onPair: p =>
       val primary = p.primary.openEngine()

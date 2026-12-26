@@ -91,11 +91,11 @@ A shard missing from the applied cluster state answers false, as today.
 
 A node-level request to the copy's node: shard id and allocation id. The replica's handler, on the refresh pool,
 refuses unless the allocation id is its shard's, the engine is an `AspenSearchEngine` (not a handed-off primary's),
-`isSearchIdle` holds and **no wake is under way** (from its start until its reply is applied, retries included). It
-then marks the engine held and runs `IndexShard.scheduledRefresh`. The engine being held, `refreshNeeded` is true, so
-Elasticsearch skips the refresh and records it pending. It consents only if `hasRefreshPending` then holds, the shard is
-still search-idle, and no wake has begun since it marked the engine; otherwise it refuses, and the engine may stay
-held. The held mark and the wake's state change under one lock.
+`isSearchIdle` holds, no non-realtime get came lately ("Non-realtime gets") and **no wake is under way** (from its start
+until its reply is applied, retries included). It then marks the engine held and runs `IndexShard.scheduledRefresh`. The
+engine being held, `refreshNeeded` is true, so Elasticsearch skips the refresh and records it pending. It consents only
+if `hasRefreshPending` then holds, the shard is still search-idle, and no wake has begun since it marked the engine;
+otherwise it refuses, and the engine may stay held. The held mark and the wake's state change under one lock.
 
 A pending refresh, not just the held mark, matters: Elasticsearch's `can_match` phase may skip a shard that seems to
 hold nothing matching unless a refresh is pending. (Among range queries it checks only those on dates.)
@@ -112,6 +112,22 @@ hold nothing matching unless a refresh is pending. (Among range queries it check
 - `refresh` and the term-and-generation listeners only poll, as today: explicit refreshes and realtime gets have
   refreshed the primary. (`too_many_listeners` has not: see "Behaviour to document".)
 - Announcements are recorded as today; a search-idle replica records its refresh pending and reads nothing.
+
+### Non-realtime gets
+
+Elasticsearch neither counts a non-realtime get or multi-get on a replica as a search nor makes it wait. Read only that
+way, a replica would consent, and record announcements as pending, with nothing ever to consume either: its gets would
+stay old without bound. So the engine records when it served the last one (`timeSinceGet`), and while that is within
+`index.search.idle.after`:
+
+- `allowSearchIdleOptimization` is false, so the scheduled refresh runs (waking the primary if the replica is held)
+  instead of only being recorded pending;
+- an ask is refused before the engine is marked held, with the longer of the search's and the get's remaining delay,
+  and the final check before consenting includes it.
+
+The first such get after a quiet spell may be old (decided by the user); the replica then catches up within about one
+refresh interval. Realtime gets do not count: they are current anyway. Those the primary's translog does not answer do
+end on the replica's engine, so the engine tells them apart.
 
 ### Waking (`internal:aspen/wake`)
 
@@ -175,8 +191,10 @@ nothing is lost.
   longer, and waits while the primary cannot answer. Setting `index.refresh_interval` explicitly opts out.
 - Some reads never wait on a search replica in Elasticsearch, and do not here; they show what the replica last showed.
   `_field_caps` with an index filter, `_terms_enum`, `_validate/query` and ES|QL lookup joins count as searches, so they
-  end the idleness and the replica catches up within about one refresh interval. Non-realtime get and multi-get do not
-  count as searches: repeated alone, they stay as old until a search or a refresh. (On a searchable primary they wait.)
+  end the idleness and the replica catches up within about one refresh interval. Elasticsearch does not count
+  non-realtime get and multi-get as searches, but the plugin does ("Non-realtime gets"): the first after a quiet spell
+  may be old, and the replica then catches up within about one refresh interval, provided `index.search.idle.after` is
+  no shorter than that. (On a searchable primary they wait.)
 - Once `index.max_refresh_listeners` (1000) searches wait on one held replica, Elasticsearch forces a refresh for the
   next (`too_many_listeners`) and runs it at once. On a held replica that polls only, and
   `IndexShard.ensureShardSearchActive` then clears the pending mark: so that search, and every later one until the wake

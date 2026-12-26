@@ -61,9 +61,10 @@ final class AspenPublishedRequest(val shardId: ShardId, val primaryTerm: Long, v
   * On a replica's node, on the refresh pool, the handler gives the announcement to the shard's `AspenSearchEngine`. If
   * it is not shown yet, a searched replica queues a refresh (`refreshForAnnouncement`), and a search-idle one runs
   * Elasticsearch's scheduled refresh, which skips the refresh and records it pending, so its next search polls. That
-  * skip happens only while the shard is active and its index has no explicit refresh interval; otherwise Elasticsearch
-  * runs the non-blocking `maybeRefresh`, skipped behind a poll in flight, so once the scheduled refresh completes,
-  * with no refresh pending and the announcement still unshown, the handler queues `refreshForAnnouncement`. A missing
+  * skip happens only while the shard is active, its index has no explicit refresh interval, and no non-realtime get
+  * came lately (`AspenSearchEngine.allowSearchIdleOptimization`); otherwise Elasticsearch runs the non-blocking
+  * `maybeRefresh`, skipped behind a poll in flight, so once the scheduled refresh completes, with no refresh pending
+  * and the announcement still unshown, the handler queues `refreshForAnnouncement`. A missing
   * shard, or an engine that is not an `AspenSearchEngine` (a copy still recovering, which opens the newest point as it
   * starts), ignores it. It answers OK in every case: the sender has nothing to do with a failure
   */
@@ -117,10 +118,11 @@ final class TransportAspenPublishedAction @Inject() (transportService: Transport
         .filter(_.announced(request.primaryTerm, request.version))
         .foreach: engine =>
           if s.isSearchIdle then
-            // Elasticsearch skips the refresh, recording it pending, only if the shard is also active and its index
-            // has no explicit refresh interval; otherwise it runs the non-blocking maybeRefresh, which skips behind a
-            // poll in flight that may have read Aspen before the publish. Then, with nothing pending, the
-            // announcement still unshown, a blocking refresh is queued: nothing else may poll (refresh_interval -1)
+            // Elasticsearch skips the refresh, recording it pending, only if the shard is also active, its index has no
+            // explicit refresh interval and no non-realtime get came lately; otherwise it runs the non-blocking
+            // maybeRefresh, which skips behind a poll in flight that may have read Aspen before the publish. Then, with
+            // nothing pending, the announcement still unshown, a blocking refresh is queued: nothing else may poll
+            // (refresh_interval -1)
             s.scheduledRefresh(ActionListener.running(() => afterScheduledRefresh(s, engine)))
           else engine.refreshForAnnouncement()
 
