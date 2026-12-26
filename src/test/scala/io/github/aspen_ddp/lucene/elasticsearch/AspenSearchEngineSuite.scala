@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.lucene.elasticsearch.AspenPrimaryEngine.PublishedPoint
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderManager, DirectoryOptions}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
@@ -11,7 +12,7 @@ import org.apache.lucene.index.CorruptIndexException
 import org.elasticsearch.common.metrics.MeanMetric
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.common.util.concurrent.ThreadContext
-import org.elasticsearch.index.shard.{IndexShardState, RefreshListeners, ShardNotInPrimaryModeException}
+import org.elasticsearch.index.shard.{IndexShardState, RefreshListeners, ShardId, ShardNotInPrimaryModeException}
 import org.elasticsearch.index.store.Store
 import org.elasticsearch.index.engine.{Engine, EngineException, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
@@ -23,7 +24,7 @@ import java.io.IOException
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Semaphore,
   TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.{Await, ExecutionContext, Future, blocking}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise, blocking}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
@@ -444,6 +445,258 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           AspenHandoffs.clear(p.replica.shard.store)
       finally primary.close()
 
+  /** The wakes a held replica made of `primary`, in order: each answered at once with the primary engine's own wake,
+    * until `answer` is replaced
+    */
+  private final class Wakes(primary: Engine):
+    val made = new ConcurrentLinkedQueue[(ShardId, String)]()
+    @volatile var answer: String => Future[PublishedPoint] = ofPrimary
+    def ofPrimary(copy: String): Future[PublishedPoint] =
+      Future.fromTry(Try(primary.asInstanceOf[AspenPrimaryEngine].wake(copy)))
+    val wake: AspenEngineFactory.WakePrimary = (shardId, copy) =>
+      made.add((shardId, copy))
+      answer(copy)
+    def count: Int = made.size
+
+  /** Runs `body` with the pair, a primary engine that has published `doc-0`, the wakes made of it, and a replica's
+    * engine showing it, its external refresh listeners `listeners`; then closes both engines
+    */
+  private def onHoldable[T](listeners: RefreshListeners*)
+                           (body: (Pair, Engine, Wakes, AspenSearchEngine) => T): Future[T] =
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        val wakes = Wakes(primary)
+        val search = p.replica.newSearchEngine(refreshListeners = listeners, wakePrimary = wakes.wake)
+          .asInstanceOf[AspenSearchEngine]
+        try
+          listeners.foreach(wire(_, search))
+          body(p, primary, wakes, search)
+        finally search.close()
+      finally primary.close()
+
+  /** Elasticsearch's own refresh listeners, to be wired to an engine by `wire` */
+  private def refreshListeners(): RefreshListeners =
+    new RefreshListeners(() => 1000, () => (), LogManager.getLogger(classOf[AspenSearchEngineSuite]),
+      new ThreadContext(Settings.EMPTY), new MeanMetric())
+
+  /** Wires `listeners` to `search`, as `IndexShard` wires them to its engine */
+  private def wire(listeners: RefreshListeners, search: Engine): Unit =
+    listeners.setCurrentRefreshLocationSupplier(() => search.getTranslogLastWriteLocation)
+    listeners.setCurrentProcessedCheckpointSupplier(() => search.getProcessedLocalCheckpoint)
+    listeners.setMaxIssuedSeqNoSupplier(() => search.getMaxSeqNo)
+
+  /** Waits for a refresh covering a location taken now, as the next search of a search-idle replica does */
+  private def awaitRefresh(listeners: RefreshListeners, search: Engine): CompletableFuture[java.lang.Boolean] =
+    val fired = new CompletableFuture[java.lang.Boolean]()
+    listeners.addOrNotify(search.getTranslogLastWriteLocation, b => fired.complete(b): Unit) shouldBe false
+    fired
+
+  /** Starts a `maybeRefresh`, its result as a future */
+  private def startMaybeRefresh(engine: Engine): CompletableFuture[Engine.RefreshResult] =
+    val f = new CompletableFuture[Engine.RefreshResult]()
+    engine.maybeRefresh("test", ActionListener.wrap(r => f.complete(r): Unit, e => f.completeExceptionally(e): Unit))
+    f
+
+  atest("a held replica needs a refresh"):
+    onHoldable(): (_, _, _, search) =>
+      search.refreshNeeded() shouldBe false
+      search.holdBack("copy") should not be empty
+      search.held shouldBe true
+      search.refreshNeeded() shouldBe true
+
+  atest("a handed-off primary's engine is never held"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        indexAndRefresh(p.primary, primary, docs(0, 1))
+        AspenHandoffs.mark(p.replica.shard.store)
+        val search = p.replica.newSearchEngine().asInstanceOf[AspenSearchEngine]
+        try
+          search.holdBack("copy") shouldBe None
+          search.held shouldBe false
+          search.refreshNeeded() shouldBe false
+        finally
+          search.close()
+          AspenHandoffs.clear(p.replica.shard.store)
+      finally primary.close()
+
+  atest("maybeRefresh on a held replica wakes the primary, then shows its unrefreshed writes"):
+    onHoldable(): (p, primary, wakes, search) =>
+      search.holdBack("copy")
+      p.primary.index(primary, "doc-1")
+      maybeRefresh(search).refreshed shouldBe true
+      count(search) shouldBe 2
+      wakes.made.asScala.toSeq shouldBe Seq((p.replica.shard.shardId, "copy"))
+      search.held shouldBe false
+      search.announcementUnshown shouldBe false
+      // No longer held, it polls without waking
+      maybeRefresh(search).refreshed shouldBe false
+      wakes.count shouldBe 1
+
+  atest("maybeRefresh on a held replica does not block"):
+    onHoldable(): (_, _, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      val refreshed = startMaybeRefresh(search)
+      wakes.count shouldBe 1
+      refreshed.isDone shouldBe false
+      woken.completeWith(wakes.ofPrimary("copy"))
+      refreshed.get(30, TimeUnit.SECONDS)
+      search.held shouldBe false
+
+  atest("maybeRefresh calls during a wake share it"):
+    onHoldable(): (p, primary, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      p.primary.index(primary, "doc-1")
+      val both = Seq.fill(2)(startMaybeRefresh(search))
+      wakes.count shouldBe 1
+      both.map(_.isDone) shouldBe Seq(false, false)
+      woken.completeWith(wakes.ofPrimary("copy"))
+      both.map(_.get(30, TimeUnit.SECONDS).refreshed) shouldBe Seq(true, true)
+      count(search) shouldBe 2
+      wakes.count shouldBe 1
+
+  atest("refresh on a held replica polls without waking, and completes no waiting search"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      // One that covers a location before it is held, so the one covered while held is not the first
+      search.refresh("before")
+      search.holdBack("copy")
+      val fired = awaitRefresh(listeners, search)
+      indexAndRefresh(p.primary, primary, docs(1, 2))
+      search.refresh("test")
+      count(search) shouldBe 2
+      fired.isDone shouldBe false
+      search.held shouldBe true
+      wakes.count shouldBe 0
+      maybeRefresh(search)
+      fired.get(30, TimeUnit.SECONDS) shouldBe false
+      wakes.count shouldBe 1
+
+  atest("a poll in flight as the replica is held completes no search that waits since"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      @volatile var fired = Option.empty[CompletableFuture[java.lang.Boolean]]
+      search.beforeAspenRefresh = () =>
+        search.beforeAspenRefresh = () => ()
+        search.holdBack("copy")
+        fired = Some(awaitRefresh(listeners, search))
+      indexAndRefresh(p.primary, primary, docs(1, 2))
+      search.refresh("test")
+      count(search) shouldBe 2
+      fired.get.isDone shouldBe false
+      maybeRefresh(search)
+      fired.get.get(30, TimeUnit.SECONDS) shouldBe false
+      wakes.count shouldBe 1
+
+  atest("a poll during a wake completes no waiting search"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      val fired = awaitRefresh(listeners, search)
+      val refreshed = startMaybeRefresh(search)
+      indexAndRefresh(p.primary, primary, docs(1, 2))
+      search.refresh("test")
+      count(search) shouldBe 2
+      fired.isDone shouldBe false
+      refreshed.isDone shouldBe false
+      woken.completeWith(wakes.ofPrimary("copy"))
+      refreshed.get(30, TimeUnit.SECONDS)
+      fired.get(30, TimeUnit.SECONDS) shouldBe false
+
+  atest("an ask during a wake is refused, and one overtaken by a wake is not confirmed"):
+    onHoldable(): (_, _, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      val ticket = search.holdBack("copy").get
+      search.holdConfirmed(ticket) shouldBe true
+      val refreshed = startMaybeRefresh(search)
+      search.holdBack("copy") shouldBe None
+      search.holdConfirmed(ticket) shouldBe false
+      woken.completeWith(wakes.ofPrimary("copy"))
+      refreshed.get(30, TimeUnit.SECONDS)
+      search.holdConfirmed(ticket) shouldBe false
+      val next = search.holdBack("copy").get
+      search.holdConfirmed(ticket) shouldBe false
+      search.holdConfirmed(next) shouldBe true
+
+  atest("a failed wake keeps the replica held and is retried until it succeeds"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      // The first fails its future, the second throws
+      wakes.answer = copy => wakes.count match
+        case 1 => Future.failed(new IOException("no primary"))
+        case 2 => throw new IOException("no primary")
+        case _ => wakes.ofPrimary(copy)
+      search.holdBack("copy")
+      p.primary.index(primary, "doc-1")
+      val fired = awaitRefresh(listeners, search)
+      // Completed by the failed attempt; the wake goes on
+      maybeRefresh(search).refreshed shouldBe false
+      fired.isDone shouldBe false
+      search.held shouldBe true
+      search.holdBack("copy") shouldBe None
+      fired.get(30, TimeUnit.SECONDS) shouldBe false
+      count(search) shouldBe 2
+      search.held shouldBe false
+      wakes.count shouldBe 3
+
+  atest("a poll that fails after a wake leaves the point unshown"):
+    onHoldable(): (p, primary, wakes, search) =>
+      val failed = new AtomicBoolean()
+      search.beforeAspenRefresh = () =>
+        if failed.compareAndSet(false, true) then throw new IOException("Aspen unreachable")
+      search.holdBack("copy")
+      p.primary.index(primary, "doc-1")
+      maybeRefresh(search).refreshed shouldBe false
+      failed.get shouldBe true
+      count(search) shouldBe 1
+      search.announcementUnshown shouldBe true
+      search.held shouldBe false
+      maybeRefresh(search).refreshed shouldBe true
+      count(search) shouldBe 2
+      wakes.count shouldBe 1
+
+  atest("closing during a wake ends its listeners and retries"):
+    onHoldable(): (_, _, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      val refreshed = startMaybeRefresh(search)
+      search.close()
+      intercept[ExecutionException](refreshed.get(30, TimeUnit.SECONDS)).getCause shouldBe an[AlreadyClosedException]
+      woken.failure(new IOException("no primary"))
+      Thread.sleep(3000)
+      wakes.count shouldBe 1
+      val late = intercept[ExecutionException](startMaybeRefresh(search).get(30, TimeUnit.SECONDS))
+      late.getCause shouldBe an[AlreadyClosedException]
+      wakes.count shouldBe 1
+
+  atest("closing while a wake waits to be retried ends its listeners and retries"):
+    onHoldable(): (_, _, wakes, search) =>
+      wakes.answer = _ => Future.failed(new IOException("no primary"))
+      search.holdBack("copy")
+      maybeRefresh(search).refreshed shouldBe false
+      // Joins the wake under way, whose next attempt never comes
+      val refreshed = startMaybeRefresh(search)
+      search.close()
+      refreshed.isDone shouldBe true
+      val made = wakes.count
+      Thread.sleep(3000)
+      wakes.count shouldBe made
+
+  atest("a replica never looks inactive"):
+    onHoldable(): (_, _, _, search) =>
+      Thread.sleep(1100)
+      System.nanoTime() - search.getLastWriteNanos should be < 1.second.toNanos
+
   atest("maybeRefresh polls Aspen"):
     onPair: p =>
       val primary = p.primary.openEngine()
@@ -683,15 +936,11 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
       val primary = p.primary.openEngine()
       try
         indexAndRefresh(p.primary, primary, docs(0, 1))
-        // Elasticsearch's own, as `IndexShard` wires them to its engine
-        val listeners = new RefreshListeners(() => 1000, () => (),
-          LogManager.getLogger(classOf[AspenSearchEngineSuite]), new ThreadContext(Settings.EMPTY), new MeanMetric())
+        val listeners = refreshListeners()
         val search = p.replica.newSearchEngine(refreshListeners = Seq(listeners))
         val engine = search.asInstanceOf[AspenSearchEngine]
         try
-          listeners.setCurrentRefreshLocationSupplier(() => search.getTranslogLastWriteLocation)
-          listeners.setCurrentProcessedCheckpointSupplier(() => search.getProcessedLocalCheckpoint)
-          listeners.setMaxIssuedSeqNoSupplier(() => search.getMaxSeqNo)
+          wire(listeners, search)
           indexAndRefresh(p.primary, primary, docs(1, 2))
           // A search-idle replica's next search waits so, for a refresh begun after it
           val fired = new CompletableFuture[java.lang.Boolean]()
@@ -718,14 +967,11 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
       val primary = p.primary.openEngine()
       try
         indexAndRefresh(p.primary, primary, docs(0, 1))
-        val listeners = new RefreshListeners(() => 1000, () => (),
-          LogManager.getLogger(classOf[AspenSearchEngineSuite]), new ThreadContext(Settings.EMPTY), new MeanMetric())
+        val listeners = refreshListeners()
         val search = p.replica.newSearchEngine(refreshListeners = Seq(listeners))
         val engine = search.asInstanceOf[AspenSearchEngine]
         try
-          listeners.setCurrentRefreshLocationSupplier(() => search.getTranslogLastWriteLocation)
-          listeners.setCurrentProcessedCheckpointSupplier(() => search.getProcessedLocalCheckpoint)
-          listeners.setMaxIssuedSeqNoSupplier(() => search.getMaxSeqNo)
+          wire(listeners, search)
           indexAndRefresh(p.primary, primary, docs(1, 2))
           val fired = new CompletableFuture[java.lang.Boolean]()
           listeners.addOrNotify(search.getTranslogLastWriteLocation, b => fired.complete(b): Unit) shouldBe false

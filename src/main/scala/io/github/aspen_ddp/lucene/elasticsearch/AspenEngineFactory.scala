@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.{AspenDirectory, Prewarm}
+import io.github.aspen_ddp.lucene.elasticsearch.AspenPrimaryEngine.PublishedPoint
 import org.apache.lucene.store.LockObtainFailedException
 import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
 import org.elasticsearch.index.shard.ShardId
@@ -35,6 +36,8 @@ import scala.concurrent.duration.Duration
   *   function it is given once the send ends; see `AspenAnnouncer`. By default nothing is sent
   * @param flushPrimary how a search engine has its shard's primary flush (`AspenSearchEngine.acquireLastIndexCommit`).
   *   By default it fails
+  * @param wakePrimary how a held search engine wakes its shard's primary before it polls
+  *   (`AspenSearchEngine.maybeRefresh`). By default it fails
   * @param ask starts asking a shard's search copy to be held back, and calls the function it is given with the answer;
   *   see `AspenHoldBack`, of which each primary engine has its own. By default every copy refuses, so a primary with a
   *   search copy never idles
@@ -43,7 +46,8 @@ final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
                                searchCopies: ShardId => Option[Set[String]] = _ => None,
                                send: AspenEngineFactory.Send = AspenEngineFactory.NoSend,
                                flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary,
-                               ask: AspenEngineFactory.Ask = AspenEngineFactory.NoAsk)
+                               ask: AspenEngineFactory.Ask = AspenEngineFactory.NoAsk,
+                               wakePrimary: AspenEngineFactory.WakePrimary = AspenEngineFactory.NoWakePrimary)
     extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
@@ -51,7 +55,7 @@ final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
     */
   override def newReadWriteEngine(config: EngineConfig): Engine =
     if AspenHandoffs.isMarked(config.getStore) || !config.isPromotableToPrimary then
-      new AspenSearchEngine(config, flushPrimary)
+      new AspenSearchEngine(config, flushPrimary, wakePrimary)
     else
       newPrimaryEngine(config)
 
@@ -83,6 +87,16 @@ object AspenEngineFactory:
   /** Fails: there is no way to reach the primary */
   val NoFlushPrimary: FlushPrimary = shardId =>
     Future.failed(new IllegalStateException(s"$shardId has no way to flush its primary"))
+
+  /** Wakes a shard's primary, wherever it is, for the held search copy with the allocation id given
+    * (`AspenPrimaryEngine.wake`); the primary's newest published point. Never waits, and always completes in the end (a
+    * timeout is a failure): the copy starts no other wake meanwhile
+    */
+  type WakePrimary = (ShardId, String) => Future[PublishedPoint]
+
+  /** Fails: there is no way to reach the primary */
+  val NoWakePrimary: WakePrimary = (shardId, _) =>
+    Future.failed(new IllegalStateException(s"$shardId has no way to wake its primary"))
 
   /** Starts asking a shard's search copy, by its allocation id, to be held back while its primary skips scheduled
     * refreshes, calling the function given with the copy's answer. Never waits; a failure or timeout is

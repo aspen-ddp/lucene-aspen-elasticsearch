@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenNrtReaderManager
+import io.github.aspen_ddp.lucene.elasticsearch.AspenPrimaryEngine.PublishedPoint
 import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, SegmentInfos, SoftDeletesDirectoryReaderWrapper}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.AlreadyClosedException
@@ -29,7 +30,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.function.{Consumer, Function}
 import scala.annotation.tailrec
 import scala.compiletime.uninitialized
-import scala.concurrent.{Await, Future, Promise, TimeoutException}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise, TimeoutException}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -49,7 +50,8 @@ import scala.util.control.NonFatal
   * Readers are wrapped as `ReadOnlyEngine` wraps them (soft deletes applied, then `ElasticsearchDirectoryReader`), by a
   * `ReferenceManager` over the Aspen manager that both searcher scopes use, warmed with the config's warmer before they
   * are shown, and on which the config's internal and external refresh listeners are wired. `refresh` refreshes it
-  * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight); both always poll Aspen.
+  * blocking, `maybeRefresh` without blocking (it skips if a refresh is in flight); both always poll Aspen, but for
+  * `maybeRefresh` on a held engine (below).
   *
   * The primary announces each point it publishes (its term and `SegmentInfos` version) to the nodes of its search
   * copies, which record it here (`announced`, keeping the newest). An announcement is shown once the shown point has a
@@ -66,6 +68,16 @@ import scala.util.control.NonFatal
   * refresh polls Aspen before it tells the reader manager's listeners anything, and tells them only if it reached the
   * newest point: one that fails, or keeps its reader behind a newer point it cannot show yet, completes no waiter
   * (Elasticsearch's location listeners included), and is retried while term-and-generation listeners wait.
+  *
+  * While nobody searches the shard, the primary may ask this copy to be held back (`holdBack`), and once every copy is
+  * held it skips scheduled refreshes, so what is published may be old. A held engine therefore completes no waiting
+  * search until it has woken its primary, whatever else it is told or shows: `refreshNeeded` is true, and
+  * `maybeRefresh` (Elasticsearch's scheduled refresh, and the one a search of a search-idle shard starts) wakes the
+  * primary, which refreshes and publishes, and polls after. Any other poll of a held engine (an explicit refresh's, an
+  * announcement's) shows what it finds, but tells the refresh listeners only of the location covered before (see
+  * `poll`). One wake is under way at a time, which later `maybeRefresh` calls join; a failed attempt is logged at debug
+  * and repeated after `RetryDelay`, until one succeeds, which ends the hold, or the engine closes. See `AspenHold`, and
+  * docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
   *
   * `addPrimaryTermAndGenerationListener` completes, with the shown point's commit generation, from the first refresh
   * that begins after the listener was added, reaches the newest point, and shows a point whose primary term is at least
@@ -88,7 +100,8 @@ import scala.util.control.NonFatal
   * directory's lease, which expires on its own
   */
 final class AspenSearchEngine(config: EngineConfig,
-                              flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary)
+                              flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary,
+                              wakePrimary: AspenEngineFactory.WakePrimary = AspenEngineFactory.NoWakePrimary)
     extends Engine(config):
   import AspenSearchEngine.*
 
@@ -130,7 +143,7 @@ final class AspenSearchEngine(config: EngineConfig,
   @volatile private var readerManager: SearchReaderManager = uninitialized
   @volatile private var completionStatsCache: CompletionStatsCache = uninitialized
 
-  /** Guards `begun`, `waiting` and `listenersClosed` */
+  /** Guards `begun`, `waiting`, `wakeWaiters` and `listenersClosed` */
   private val listenersLock = new Object
 
   /** How many refreshes have begun */
@@ -141,6 +154,19 @@ final class AspenSearchEngine(config: EngineConfig,
 
   /** Set as the engine closes: listeners added later fail at once */
   private var listenersClosed = false
+
+  /** Whether this copy is held, and its wake under way */
+  private val hold = new AspenHold
+
+  /** The allocation id last given to `holdBack`, which a wake is for. Set before the engine is held, so a wake sees
+    * it
+    */
+  @volatile private var heldCopy: String = null
+
+  /** The `maybeRefresh` calls waiting for the wake under way, newest first; empty while not held. One joins, and the
+    * wake's success ends the hold and takes them all, in one step under `listenersLock`: none is left behind
+    */
+  private var wakeWaiters: List[WakeWaiter] = Nil
 
   /** Whether a retry of a failed refresh is scheduled for waiting listeners */
   private val retryScheduled = new AtomicBoolean()
@@ -167,6 +193,11 @@ final class AspenSearchEngine(config: EngineConfig,
     */
   @volatile private var showingThread: Thread = null
   @volatile private var showingLocation = 0L
+
+  /** The last location a refresh covered: one that began while not held, and reached the newest point. Guarded by
+    * `refreshLock`
+    */
+  private var coveredLocation = 0L
 
   store.incRef()
   @volatile private var aspenManager: AspenNrtReaderManager = null
@@ -262,12 +293,18 @@ final class AspenSearchEngine(config: EngineConfig,
     * one that fails, or keeps its reader behind a newer point it cannot show yet (a second gone file; later, mirror
     * mode's point not yet local), tells them nothing, so it completes no waiter, and while listeners wait a retry is
     * scheduled. A refresh that reached the newest point covers every location handed out before it polled
-    * (`getTranslogLastWriteLocation`), and completes the term-and-generation listeners added before it began. A
-    * failure is logged and keeps the shown reader, unless the engine is closed
+    * (`getTranslogLastWriteLocation`), unless the engine was held as it began: it then covers no more than the refresh
+    * before did, as the primary may have writes it has not published, so it completes no waiting search and leaves
+    * Elasticsearch's pending refresh pending. Held or not, it completes the term-and-generation listeners added before
+    * it began: each follows a refresh of the primary. A failure is logged and keeps the shown reader, unless the engine
+    * is closed
     */
   private def poll(source: String): Unit =
     // Every location handed out before is below it, every later one above
     val location = lastWriteLocations.incrementAndGet()
+    // Read after `location` is taken and before Aspen is polled: a search made to wait by a later hold waits for a
+    // later location, and a wake that ended earlier has published what this poll reads
+    val held = hold.held
     val ticket = listenersLock.synchronized:
       listenersRefreshQueued.set(false)
       begun += 1
@@ -282,12 +319,13 @@ final class AspenSearchEngine(config: EngineConfig,
         retryForListenersBefore(ticket)
       else
         readerManager.prepare()
-        showingLocation = location
+        showingLocation = if held then coveredLocation else location
         showingThread = Thread.currentThread()
         try readerManager.maybeRefreshBlocking()
         finally
           showingThread = null
           readerManager.discardPrepared()
+        coveredLocation = showingLocation
         completeListeners(ticket)
     catch
       case e: AlreadyClosedException if isClosed.get => throw e
@@ -344,18 +382,114 @@ final class AspenSearchEngine(config: EngineConfig,
     refreshing(source, blocking = true)
     refreshResult(before)
 
+  /** Polls Aspen, unless a refresh is in flight. While held, wakes the primary first, joining the wake under way if
+    * there is one, and polls after; it returns at once, and `listener` completes once that poll is done, or, with an
+    * unchanged result, once the attempt to wake fails (the wake goes on)
+    */
   override def maybeRefresh(source: String, listener: ActionListener[Engine.RefreshResult]): Unit =
-    ActionListener.completeWith(listener, () =>
-      val before = changes.get
-      refreshing(source, blocking = false)
-      refreshResult(before))
+    val before = changes.get
+    val (joined, begins) = listenersLock.synchronized:
+      if hold.held && !listenersClosed then
+        wakeWaiters = WakeWaiter(before, listener) :: wakeWaiters
+        (true, hold.beginWake())
+      else
+        (false, false)
+    if begins then wake()
+    if !joined then
+      ActionListener.completeWith(listener, () =>
+        refreshing(source, blocking = false)
+        refreshResult(before))
 
-  /** Whether the scheduled refresh should poll Aspen: a recorded announcement is not shown yet, or the last poll began
-    * at least `index.aspen.replica_fallback_poll_interval` ago (read at each call: the setting is dynamic). Otherwise
+  /** One attempt of the wake under way, unless the engine is closed. Never waits: the primary's answer is applied on
+    * whichever thread brings it (`woken`, `wakeFailed`)
+    */
+  private def wake(): Unit =
+    if !isClosed.get then
+      val answer =
+        try wakePrimary(shardId, heldCopy)
+        catch case NonFatal(e) => Future.failed(e)
+      answer.onComplete {
+        case Success(point) => woken(point)
+        case Failure(e) => wakeFailed(e)
+      }(using ExecutionContext.parasitic)
+
+  /** The primary was woken and has published `point`: ends the hold, records the point as announced, then polls on the
+    * refresh pool, blocking (a poll in flight may have read Aspen before the primary published), and completes the
+    * `maybeRefresh` calls that waited. Not through `queueRefresh`: a refresh queued already would cover the point, but
+    * they would have none of their own to complete after. If the poll fails or cannot be queued, the point stays an
+    * unshown announcement, which the next scheduled refresh polls for
+    */
+  private def woken(point: PublishedPoint): Unit =
+    val waiters = listenersLock.synchronized:
+      hold.endWake()
+      takeWakeWaiters()
+    announced(point.primaryTerm, point.version)
+    def complete(polled: Try[Unit]): Unit = completeWakeWaiters(waiters): w =>
+      polled.get
+      refreshResult(w.before)
+    try
+      config.getThreadPool.executor(ThreadPool.Names.REFRESH).execute(() =>
+        complete(Try(refreshing("wake", blocking = true))))
+    catch
+      case NonFatal(e) =>
+        logger.debug(s"Queueing the refresh of $shardId after its primary was woken failed", e)
+        complete(Failure(e))
+
+  /** An attempt to wake the primary failed: completes the `maybeRefresh` calls waiting so far, nothing having changed,
+    * and schedules the next attempt after `RetryDelay`, unless the engine is closed. The wake stays under way
+    */
+  private def wakeFailed(cause: Throwable): Unit =
+    logger.debug(s"Waking the primary of $shardId failed", cause)
+    completeWakeWaiters(listenersLock.synchronized(takeWakeWaiters()))(_ => refreshResult(changes.get))
+    if !isClosed.get then
+      try config.getThreadPool.schedule(() => wake(), RetryDelay, config.getThreadPool.generic()): Unit
+      catch
+        // Only as the node stops
+        case NonFatal(e) => logger.debug(s"Scheduling another wake of the primary of $shardId failed", e)
+
+  /** Takes the calls waiting for the wake under way; with `listenersLock` held */
+  private def takeWakeWaiters(): List[WakeWaiter] =
+    val w = wakeWaiters
+    wakeWaiters = Nil
+    w
+
+  /** Completes each of `waiters`, oldest first, with its `result`, or fails it if that throws */
+  private def completeWakeWaiters(waiters: List[WakeWaiter])(result: WakeWaiter => Engine.RefreshResult): Unit =
+    waiters.reverse.foreach: w =>
+      try ActionListener.completeWith(w.listener, () => result(w))
+      catch case NonFatal(e) => logger.warn(s"A refresh listener of $shardId failed", e)
+
+  /** Marks the engine held, for its primary's ask to the copy `allocationId` (this shard's own): from now on it
+    * completes no waiting search before it has woken the primary. Answers a ticket: the ask consents only if
+    * `holdConfirmed` accepts it, once a refresh is recorded pending, and otherwise refuses, though the engine stays
+    * held. `None`, a refusal, while a wake is under way, or on a handed-off primary's engine, whose point is frozen
+    */
+  def holdBack(allocationId: String): Option[Long] =
+    if handedOff then
+      None
+    else
+      heldCopy = allocationId
+      hold.mark()
+
+  /** Whether the engine is still held by the `holdBack` that answered `ticket`: no wake has begun since */
+  def holdConfirmed(ticket: Long): Boolean = hold.confirms(ticket)
+
+  /** Whether the engine is held: marked by `holdBack`, and its primary not woken since */
+  def held: Boolean = hold.held
+
+  /** Now: a replica never looks inactive. `IndexShard.flushOnIdle`, its only reader, would otherwise mark it so minutes
+    * after the engine opened, as it sees no writes, and Elasticsearch skips no refresh of an inactive shard: it would
+    * poll at each announcement, or wake its primary, with nobody searching. There is nothing here to flush
+    */
+  override def getLastWriteNanos: Long = System.nanoTime()
+
+  /** Whether the scheduled refresh should poll Aspen: the engine is held (so its primary is to be woken first), a
+    * recorded announcement is not shown yet, or the last poll began at least
+    * `index.aspen.replica_fallback_poll_interval` ago (read at each call: the setting is dynamic). Otherwise
     * `IndexShard.scheduledRefresh` skips the engine, and nothing reads Aspen
     */
   override def refreshNeeded(): Boolean =
-    announcementUnshown || fallbackDue
+    hold.held || announcementUnshown || fallbackDue
 
   /** Whether the last poll began at least the fallback interval ago */
   private def fallbackDue: Boolean =
@@ -641,13 +775,14 @@ final class AspenSearchEngine(config: EngineConfig,
         try store.decRef()
         finally closedLatch.countDown()
 
-  /** Fails every waiting listener; later ones fail at once */
+  /** Fails every waiting listener, and every `maybeRefresh` call waiting for a wake; later ones fail at once */
   private def failWaiting(): Unit =
-    val failed = listenersLock.synchronized:
+    val (failed, unwoken) = listenersLock.synchronized:
       listenersClosed = true
       val w = waiting
       waiting = Nil
-      w
+      (w, takeWakeWaiters())
+    completeWakeWaiters(unwoken)(_ => throw new AlreadyClosedException(s"$shardId engine is closed", failedEngine.get))
     failed.reverse.foreach: w =>
       try w.listener.onFailure(new AlreadyClosedException(s"$shardId engine is closed", failedEngine.get))
       catch case NonFatal(e) => logger.warn(s"A primary term and generation listener of $shardId failed", e)
@@ -790,11 +925,14 @@ object AspenSearchEngine:
   /** How often `acquireLastIndexCommit` asks again for a flush, then looks for the commit its primary flushed */
   private val FlushedCommitPoll: FiniteDuration = 100.millis
 
-  /** How long after a failed refresh waiting listeners' refresh is tried again */
+  /** How long after a failed refresh waiting listeners' refresh is tried again, and after a failed wake the wake */
   val RetryDelay: TimeValue = TimeValue.timeValueSeconds(1)
 
   /** A term-and-generation listener, added when `after` refreshes had begun */
   private final case class Waiting(minPrimaryTerm: Long, after: Long, listener: ActionListener[java.lang.Long])
+
+  /** A `maybeRefresh` call waiting for a wake, made when the shown point had changed `before` times */
+  private final case class WakeWaiter(before: Long, listener: ActionListener[Engine.RefreshResult])
 
   /** The state of a shown point, from its user data and `SegmentInfos`: a published point's or a commit's */
   private final case class Shown(localCheckpoint: Long, maxSeqNo: Long, primaryTerm: Option[Long], generation: Long,
