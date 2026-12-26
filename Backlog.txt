@@ -35,6 +35,10 @@ an item moves there when it is decided.
      not arise; it needs proving).
    - Harder to propose upstream than the other fork changes: Elastic left the delay as a TODO in that code
      ("debatable"), so the change may need a design discussion there first.
+   - A held replica's wake (docs/Design.md, "Group-wide search idling") is not tied to the primary that holds its
+     consent: a reply from the old primary could end a hold the new one counts on, leaving the replica stale. That is
+     safe today because Elasticsearch unassigns the replicas with their primary. Kept, they would need asks to carry the
+     primary term, and a replica to ignore a wake's reply of a lower term than the last ask it accepted.
    Alternative: promotable Aspen replicas (the OpenSearch fork's model), which avoid the outage by promotion, were
    ruled out by the master spec as far larger (docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md).
 
@@ -146,3 +150,14 @@ an item moves there when it is decided.
    - From lucene-aspen: the mirror's held-by-floor flag made public, and a mirror backlog count (BlockCache.stats and
      diskStats already give cache hits and misses); perhaps publish timings.
    Drawbacks: the metrics go nowhere without an APM backend configured.
+
+14. Bound the wakes a primary runs at once
+   Today: each wake of a primary by a held replica (docs/Design.md, "Group-wide search idling") refreshes, blocking, on
+   a thread of its node's refresh pool. The replica gives up on one after 30 s and sends another 1 s later, while the
+   first may still run: with publishes that slow, one shard's repeated wakes can occupy several refresh threads, which
+   the node's other shards need too.
+   Possible behaviour: at most one wake running and one queued per primary engine, later ones joining the queued one,
+   whose refresh begins after they arrived and so covers them. Each still drops its own copy's consent on arrival.
+   Advantages: a slow shard holds at most one refresh thread for wakes, however many replicas and retries it has.
+   Drawbacks: the wake becomes asynchronous on the primary's node, and a queued wake waits for the running one, so a
+   slow publish delays the next wake's answer by as much again.

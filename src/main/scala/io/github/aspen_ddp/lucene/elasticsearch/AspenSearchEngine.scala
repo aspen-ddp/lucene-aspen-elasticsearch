@@ -597,7 +597,9 @@ final class AspenSearchEngine(config: EngineConfig,
   /** From the shown point, as `ReadOnlyEngine` answers: a get that follows the primary's refresh finds what it shows.
     * A handed-off primary refuses a realtime get with `AlreadyClosedException`, so Elasticsearch retries it on another
     * copy or at the next cluster state: its frozen point misses what the target has acknowledged since. A replica
-    * records a non-realtime get, whatever it finds, before reading: one that a hold did not see comes after the hold
+    * records a non-realtime get, whatever it finds, before reading. A get that the last check of an ask to be held back
+    * missed is served from what the replica shows before the hold is lifted, so it may be old; the next scheduled
+    * refresh, no longer skipped, then wakes the primary
     */
   override def get(get: Engine.Get, mappingLookup: MappingLookup, documentParser: DocumentParser,
                    splitShardCountSummary: SplitShardCountSummary,

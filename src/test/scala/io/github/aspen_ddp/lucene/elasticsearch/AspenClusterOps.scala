@@ -235,10 +235,13 @@ object AspenClusterOps:
         Thread.sleep(10)): Runnable, s"indexer-$index")
     thread.start()
 
-    /** Waits until at least `n` more documents are acknowledged */
+    /** Waits until at least `n` more documents are acknowledged; on timeout, fails with what became of the writes */
     def await(n: Int): Unit =
-      val target = acked.size + n
-      eventually(TestCluster.Timeout)(acked.size >= target || (stopOnFailure && !failures.isEmpty)) shouldBe true
+      val (sentBefore, ackedBefore) = (sent.get, acked.size)
+      if !eventually(TestCluster.Timeout)(acked.size >= ackedBefore + n || (stopOnFailure && !failures.isEmpty)) then
+        fail(s"$n more writes to $index were not acknowledged within ${TestCluster.Timeout}: " +
+          s"${sent.get - sentBefore} were sent and ${acked.size - ackedBefore} acknowledged meanwhile, " +
+          s"${sent.get} and ${acked.size} in all; ${failures.size} failed${failures.asScala.map(e => s"\n  $e").mkString}")
 
     /** The number of the write being sent and not yet answered, -1 between writes */
     private val current = AtomicLong(-1)

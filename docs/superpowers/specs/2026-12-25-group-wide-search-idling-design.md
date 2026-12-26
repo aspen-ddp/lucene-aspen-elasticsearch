@@ -1,6 +1,6 @@
 # Group-wide search idling (`Todo.txt` item 1)
 
-**Status:** implemented (commits 1c4ff6d to 6f46b6a). `docs/Design.md`, "Group-wide search idling", is current. Where
+**Status:** implemented (commits from 1c4ff6d). `docs/Design.md`, "Group-wide search idling", is current. Where
 this spec and the code or Elasticsearch differed, the spec was corrected: `too_many_listeners`, the reads that do not
 wait, and the cases of a recovery's wake.
 

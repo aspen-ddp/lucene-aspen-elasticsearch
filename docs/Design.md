@@ -175,15 +175,16 @@ explains each in full.
   `index.refresh_interval` it answers false and asks nobody. A shard missing from the state answers false too, its
   copies being unknown. While the primary idles, scheduled refreshes are skipped, so nothing is written or published for
   them, and its next search, a `wait_for` write, an explicit refresh or a replica's wake refreshes it; a publish waiting
-  to be retried waits too, until one of these or the first scheduled refresh after the next search (a search with
-  nothing new to show refreshes nothing, but ends the idleness). A replica being added has not consented, so the
-  primary's next scheduled refresh runs and publishes what it held back. The applied state may trail the shard's
-  replication group by one application, so the primary may idle one interval more. For a
-  primary relocation's hand-off, `prepareForHandoff` flushes and refreshes, and refuses (`IllegalStateException`) while
-  a publish waits to be retried or nothing is published yet, so the source never swaps its engine with a refresh its
-  replicas and the target cannot see; run before the swap, its refusal aborts the hand-off and the primary keeps its
-  writer. `prepareForEngineReset` repeats the check as a backstop when `IndexShard.resetEngine` swaps the engine, where
-  Elasticsearch fails the shard on any refusal. Each refresh of searches' readers also warms the segments it adds, after
+  to be retried waits too, until a `wait_for` write, an explicit refresh or a replica's wake, or the first scheduled
+  refresh after the primary's next search (a search with nothing new to show refreshes nothing, but ends the idleness).
+  A replica being added has not consented, so the primary's next scheduled refresh runs and publishes what it held back.
+  The applied state may trail the shard's replication group by one application, so the primary may idle one interval
+  more. For a primary relocation's hand-off, `prepareForHandoff` flushes and refreshes, and refuses
+  (`IllegalStateException`) while a publish waits to be retried or nothing is published yet, so the source never swaps
+  its engine with a refresh its replicas and the target cannot see; run before the swap, its refusal aborts the hand-off
+  and the primary keeps its writer. `prepareForEngineReset` repeats the check as a backstop when
+  `IndexShard.resetEngine` swaps the engine, where Elasticsearch fails the shard on any refusal. Each refresh of
+  searches' readers also warms the segments it adds, after
   publishing (stage 4: see "Caches and warming"). Each publish that succeeds and publishes a point is announced to the
   shard's search replicas while it has a search copy (`AspenSearchCopies`, as for search-idle; a shard missing from the
   state counts as having one), so a primary without one sends nothing (see "Pushed refreshes").
@@ -335,8 +336,10 @@ explains each in full.
     retry. So once `scheduledRefresh` completes (its listener, on response or failure), if the shard recorded no pending
     refresh (`IndexShard.hasRefreshPending`) and the announcement is still unshown (`announcementUnshown`), the handler
     queues `refreshForAnnouncement`. An announcement already shown does nothing. One that reaches a held replica is
-    recorded and handled likewise, but a poll it starts ends no wait and leaves the replica held (see "Group-wide search
-    idling"). The handler answers OK in every case.
+    recorded and handled likewise, but a poll it starts ends no wait and leaves the replica held; a scheduled refresh
+    that is not skipped (the replica is read by non-realtime gets, or its index was given an explicit interval while it
+    was held) wakes the primary, which ends the hold (see "Group-wide search idling"). The handler answers OK in every
+    case.
   - Explicit and `wait_for` refreshes typically cost a replica two polls, not one: the primary's refresh publishes and
     announces before Elasticsearch sends its own unpromotable refresh, so the announcement usually arrives first and
     the replica polls on it, then polls again for the unpromotable refresh, which always polls.
@@ -365,10 +368,10 @@ explains each in full.
     allocation id, and runs without waiting; a later one, with every consent in, is skipped if the primary itself is
     search-idle. One ask per copy is in flight, for at most 10 s. While the primary's own copy is searched the action
     refuses on its node, sending nothing: the primary refreshes anyway, and a held replica's next search would only be
-    slower. A refusal by a copy that is being searched says how long until it could be search-idle, and it is not asked
-    again before: a searched replica costs about one small message per `index.search.idle.after` (30 s by default), and
-    only while there are writes. After any other refusal, a failure or a timeout, it is asked again at the next
-    scheduled refresh.
+    slower. A refusal by a copy that is being searched, or read by gets (below), says how long until it could be
+    neither, and it is not asked again before: a searched replica costs about one small message per
+    `index.search.idle.after` (30 s by default), and only while there are writes. After any other refusal, a failure or
+    a timeout, it is asked again at the next scheduled refresh.
   - *Consenting.* The copy's node, on the refresh pool, refuses unless it has that allocation of the shard, with an
     `AspenSearchEngine` that is not a handed-off primary's, search-idle, not read by gets (below), and with no wake
     under way, and unless the ask comes from the active primary's node in the cluster state it has applied (see
@@ -386,19 +389,20 @@ explains each in full.
     the replica catches up within about one refresh interval. Realtime gets do not count, though one that the
     primary's translog does not answer ends on the replica's engine: they are current anyway, and would keep a shard
     that is written and read by id, but never searched, refreshing for nobody.
-  - *Held.* A held replica stays so through publishes, announcements and explicit refreshes. A poll that begins while it
-    is held shows what it finds, but tells Elasticsearch's refresh listeners only of the location covered before: it
-    completes no waiting search and leaves the pending refresh pending, since the primary may have writes it has not
-    published. Term-and-generation listeners do complete, as each follows a refresh of the primary.
+  - *Held.* A held replica stays so through publishes, announcements and explicit refreshes (but an announcement to one
+    read by gets runs a scheduled refresh that is not skipped, and wakes the primary: see "Gets"). A poll that begins
+    while it is held shows what it finds, but tells Elasticsearch's refresh listeners only of the location covered
+    before: it completes no waiting search and leaves the pending refresh pending, since the primary may have writes it
+    has not published. Term-and-generation listeners do complete, as each follows a refresh of the primary.
   - *Waking* (`TransportAspenWakeAction`, `internal:aspen/wake`). `maybeRefresh` on a held engine, which a search of the
-    idle shard or a searched shard's scheduled refresh calls, sends a wake to the active primary's node and returns at
-    once. There, on the refresh pool, a started primary drops the copy's consent, voids an ask to it still in flight,
-    refreshes, blocking, and answers the term and version of its newest published point; it fails if the refresh's
-    publish did. The replica then is no longer held, records the point as an announcement, and polls, blocking (a poll
-    in flight may have read Aspen too early), which completes the waiting searches. One wake is under way per engine,
-    and searches that come meanwhile share it. An attempt that fails, or takes over 30 s, is repeated a second later,
-    until one succeeds or the engine closes: the replica stays held, and its searches wait. If only the poll fails, the
-    point stays an unshown announcement, polled for at the next scheduled refresh.
+    idle shard calls, or the scheduled refresh of a shard being searched or read by gets, sends a wake to the active
+    primary's node and returns at once. There, on the refresh pool, a started primary drops the copy's consent, voids an
+    ask to it still in flight, refreshes, blocking, and answers the term and version of its newest published point; it
+    fails if the refresh's publish did. The replica then is no longer held, records the point as an announcement, and
+    polls, blocking (a poll in flight may have read Aspen too early), which completes the waiting searches. One wake is
+    under way per engine, and searches that come meanwhile share it. An attempt that fails, or takes over 30 s, is
+    repeated a second later, until one succeeds or the engine closes: the replica stays held, and its searches wait. If
+    only the poll fails, the point stays an unshown announcement, polled for at the next scheduled refresh.
   - *Races.* The consent is dropped before the wake's refresh, so a write that refresh misses is published by the next
     scheduled one. A consent given before a wake but arriving after it is ignored, as its ask was voided. An ask that
     arrives during a wake, from its start until its success is applied, is refused: that success would end the new hold
