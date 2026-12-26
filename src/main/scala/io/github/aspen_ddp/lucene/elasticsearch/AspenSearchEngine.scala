@@ -18,12 +18,14 @@ import org.elasticsearch.index.translog.{Translog, TranslogStats}
 import org.elasticsearch.search.suggest.completion.CompletionStats
 import org.elasticsearch.threadpool.ThreadPool
 
-import java.io.Closeable
+import java.io.{Closeable, IOException}
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.function.{Consumer, Function}
 import scala.compiletime.uninitialized
+import scala.concurrent.{Await, Future, Promise, TimeoutException}
+import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** The engine of a search replica of an Aspen index (a config not promotable to primary): it reads the primary's index
@@ -79,7 +81,9 @@ import scala.util.control.NonFatal
   * Closing closes the reader manager. Nothing depends on it: the readers' open files are registered under the
   * directory's lease, which expires on its own
   */
-final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
+final class AspenSearchEngine(config: EngineConfig,
+                              flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary)
+    extends Engine(config):
   import AspenSearchEngine.*
 
   /** Whether the engine is a handed-off primary's (its store marked in `AspenHandoffs` as it was opened) */
@@ -100,6 +104,9 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
     * it to make a refresh do so
     */
   @volatile private[elasticsearch] var keptBehind: () => Boolean = () => aspenManager.lastRefreshKeptBehind
+
+  /** The longest `acquireLastIndexCommit` waits for its primary's flush and then to see its commit; tests shorten it */
+  @volatile private[elasticsearch] var flushFirstTimeout: FiniteDuration = FlushFirstTimeout
 
   /** What the shown point holds */
   @volatile private var shown: Shown = uninitialized
@@ -547,16 +554,53 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
   override def forceMerge(flush: Boolean, maxNumSegments: Int, onlyExpungeDeletes: Boolean,
                           forceMergeUUID: String): Unit = ()
 
-  /** The newest commit, read now; nothing keeps its files but the primary's deletion policy */
+  /** The newest commit, read now; nothing keeps its files but the primary's deletion policy. With `flushFirst`, the
+    * primary flushes first and the commit is that flush's or a newer one (`flushedCommit`): a shrink copies the commit
+    * from whichever copy is on its node, and must not miss operations only the primary's translog holds. It fails with
+    * `EngineException` rather than return an older commit
+    */
   override def acquireLastIndexCommit(flushFirst: Boolean): Engine.IndexCommitRef =
     store.incRef()
+    var acquired = false
     try
-      val commit = Lucene.getIndexCommit(store.readLastCommittedSegmentsInfo(), store.directory())
-      new Engine.IndexCommitRef(commit, () => store.decRef())
+      val infos = if flushFirst then flushedCommit() else store.readLastCommittedSegmentsInfo()
+      val ref = new Engine.IndexCommitRef(Lucene.getIndexCommit(infos, store.directory()), () => store.decRef())
+      acquired = true
+      ref
     catch
-      case NonFatal(e) =>
-        store.decRef()
-        throw new EngineException(shardId, "Unable to read the newest commit", e)
+      case e: InterruptedException =>
+        Thread.currentThread.interrupt()
+        throw new EngineException(shardId, "Interrupted while the primary flushed", e)
+      case NonFatal(e) => throw new EngineException(shardId, "Unable to read the newest commit", e)
+    finally
+      if !acquired then store.decRef()
+
+  /** Has the primary flush, then waits, `flushFirstTimeout` in all, until this copy sees that commit or a newer one (a
+    * hot copy's mirror may show an older one for a while) and its shown point covers it: Elasticsearch takes the
+    * maximum sequence number that goes with the commit from the shown point (`getMaxSeqNo`)
+    */
+  private def flushedCommit(): SegmentInfos =
+    val deadline = flushFirstTimeout.fromNow
+    def await[T](f: Future[T], what: String): T =
+      try Await.result(f, deadline.timeLeft.max(Duration.Zero))
+      catch case _: TimeoutException => throw new IOException(s"$what took over $flushFirstTimeout")
+    val generation = await(flushPrimary(shardId), "flushing the primary")
+    def awaitRefresh(): Unit =
+      val refreshed = Promise[Unit]()
+      addPrimaryTermAndGenerationListener(Engine.UNKNOWN_PRIMARY_TERM, generation,
+        ActionListener.wrap(_ => refreshed.trySuccess(()): Unit, e => refreshed.tryFailure(e): Unit))
+      await(refreshed.future, s"showing the primary's commit of generation $generation")
+    awaitRefresh()
+    var infos = store.readLastCommittedSegmentsInfo()
+    def covered: Boolean = shown.maxSeqNo >= CheckpointUserData.decode(infos.getUserData).maxSeqNo
+    while infos.getGeneration < generation || !covered do
+      if deadline.isOverdue() then
+        throw new IOException(s"the primary's commit of generation $generation did not show within " +
+          s"$flushFirstTimeout: the newest is ${infos.getGeneration}")
+      Thread.sleep(FlushedCommitPoll.toMillis)
+      if !covered then awaitRefresh()
+      infos = store.readLastCommittedSegmentsInfo()
+    infos
 
   override def acquireSafeIndexCommit(): Engine.IndexCommitRef = acquireLastIndexCommit(false)
 
@@ -697,6 +741,12 @@ final class AspenSearchEngine(config: EngineConfig) extends Engine(config):
 
 object AspenSearchEngine:
   val NoOperations: String = "a search replica of an Aspen index receives no operations"
+
+  /** The default of `flushFirstTimeout` */
+  val FlushFirstTimeout: FiniteDuration = 2.minutes
+
+  /** How often `acquireLastIndexCommit` looks for the commit its primary flushed */
+  private val FlushedCommitPoll: FiniteDuration = 100.millis
 
   /** How long after a failed refresh waiting listeners' refresh is tried again */
   val RetryDelay: TimeValue = TimeValue.timeValueSeconds(1)

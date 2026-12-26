@@ -5,6 +5,8 @@ import org.apache.lucene.store.LockObtainFailedException
 import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
 import org.elasticsearch.index.shard.ShardId
 
+import scala.concurrent.Future
+
 /** The engine factory of a shard whose store is in Aspen: an `AspenPrimaryEngine` (Elasticsearch's `InternalEngine`,
   * publishing each refresh to Aspen), once other writers are fenced. The directory's lock token is set to the config's
   * primary term, and `write.lock` is taken and released: a writer at a lower term loses the lock at once and its next
@@ -29,17 +31,23 @@ import org.elasticsearch.index.shard.ShardId
   *   one is announced. By default every shard has one
   * @param send starts sending a shard's announcement (primary term, version) to its search replicas, and calls the
   *   function it is given once the send ends; see `AspenAnnouncer`. By default nothing is sent
+  * @param flushPrimary how a search engine has its shard's primary flush (`AspenSearchEngine.acquireLastIndexCommit`).
+  *   By default it fails
   */
 final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
                                hasSearchCopy: ShardId => Boolean = _ => true,
-                               send: AspenEngineFactory.Send = AspenEngineFactory.NoSend) extends EngineFactory:
+                               send: AspenEngineFactory.Send = AspenEngineFactory.NoSend,
+                               flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary)
+    extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
     * replica's engine, or a handed-off primary's, is opened as is
     */
   override def newReadWriteEngine(config: EngineConfig): Engine =
-    if AspenHandoffs.isMarked(config.getStore) || !config.isPromotableToPrimary then new AspenSearchEngine(config)
-    else newPrimaryEngine(config)
+    if AspenHandoffs.isMarked(config.getStore) || !config.isPromotableToPrimary then
+      new AspenSearchEngine(config, flushPrimary)
+    else
+      newPrimaryEngine(config)
 
   private def newPrimaryEngine(config: EngineConfig): Engine =
     val dir = AspenTranslogProvider.aspenDirectoryOf(config.getStore)
@@ -59,3 +67,12 @@ object AspenEngineFactory:
 
   /** Sends nothing: the send ends at once */
   val NoSend: Send = (_, _, _, done) => done()
+
+  /** Flushes a shard's primary, wherever it is; the generation of the primary's last commit after the flush, which holds
+    * every operation the primary had completed when it was asked
+    */
+  type FlushPrimary = ShardId => Future[Long]
+
+  /** Fails: there is no way to reach the primary */
+  val NoFlushPrimary: FlushPrimary = shardId =>
+    Future.failed(new IllegalStateException(s"$shardId has no way to flush its primary"))

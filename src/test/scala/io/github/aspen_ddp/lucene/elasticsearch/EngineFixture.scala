@@ -124,10 +124,11 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
       .translogProvider(provider)
       .build()
 
-  /** Opens a search replica's engine on the shard through `AspenEngineFactory` */
+  /** Opens a search replica's engine on the shard through `AspenEngineFactory`, flushing its primary by `flushPrimary` */
   def newSearchEngine(warmer: Engine.Warmer = null,
-                      refreshListeners: Seq[ReferenceManager.RefreshListener] = Nil): Engine =
-    AspenEngineFactory().newReadWriteEngine(searchConfig(warmer, refreshListeners))
+                      refreshListeners: Seq[ReferenceManager.RefreshListener] = Nil,
+                      flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary): Engine =
+    AspenEngineFactory(flushPrimary = flushPrimary).newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending; a primary engine
     * warms through `warm`, answers whether its shard has a search copy through `hasSearchCopy`, and announces each

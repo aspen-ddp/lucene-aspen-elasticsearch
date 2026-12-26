@@ -33,7 +33,7 @@ import org.elasticsearch.indices.recovery.{RecoverySettings, StatelessPrimaryRel
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.{Collections, Optional}
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
@@ -54,7 +54,8 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
   /** Primary engines go search-idle only while their shard has no assigned search copy, read from the node's applied
     * cluster state (`createComponents` runs before any engine is made; without it, every shard counts as having one).
     * They announce each point they publish through the node client (`TransportAspenPublishedAction`); a failed
-    * announcement is logged at debug and lost (the replicas' fallback poll covers it)
+    * announcement is logged at debug and lost (the replicas' fallback poll covers it). A search replica's engine has
+    * its primary flush through the node client too (`TransportAspenFlushAction`)
     */
   private lazy val engineFactory = AspenEngineFactory(
     hasSearchCopy = shardId => clusterService.forall(c => AspenSearchCopies.exist(c.state(), shardId)),
@@ -68,7 +69,19 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
             c.execute(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
               ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
                 (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
-                () => done())))
+                () => done())),
+    flushPrimary = shardId =>
+      nodeClient match
+        case None => AspenEngineFactory.NoFlushPrimary(shardId)
+        case Some((c, threadContext)) =>
+          val generation = Promise[Long]()
+          // As the node's own, as an announcement is
+          Using.resource(threadContext.stashContext()): _ =>
+            threadContext.markAsSystemContext()
+            c.execute(TransportAspenFlushAction.TYPE, new AspenFlushRequest(shardId),
+              ActionListener.wrap((r: AspenFlushResponse) => generation.trySuccess(r.generation): Unit,
+                (e: Exception) => generation.tryFailure(e): Unit))
+          generation.future)
 
   /** The node's cluster service, set by `createComponents` */
   @volatile private var clusterService: Option[ClusterService] = None
@@ -311,14 +324,16 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     * hand-off (`TransportAspenPrimaryRelocationAction`), and making documents searchable on replicas for realtime term
     * vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch sends these actions but registers handlers for
     * them only in stateless mode. And the plugin's own: a primary's announcement of each point it publishes to its
-    * search replicas (`TransportAspenPublishedAction`)
+    * search replicas (`TransportAspenPublishedAction`), and a search replica's request that its primary flush
+    * (`TransportAspenFlushAction`)
     */
   override def getActions: java.util.List[ActionHandler] =
     java.util.List.of(
       new ActionHandler(StatelessUnpromotableRelocationAction.TYPE, classOf[TransportAspenReplicaRecoveryAction]),
       new ActionHandler(StatelessPrimaryRelocationAction.TYPE, classOf[TransportAspenPrimaryRelocationAction]),
       new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]),
-      new ActionHandler(TransportAspenPublishedAction.TYPE, classOf[TransportAspenPublishedAction]))
+      new ActionHandler(TransportAspenPublishedAction.TYPE, classOf[TransportAspenPublishedAction]),
+      new ActionHandler(TransportAspenFlushAction.TYPE, classOf[TransportAspenFlushAction]))
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =

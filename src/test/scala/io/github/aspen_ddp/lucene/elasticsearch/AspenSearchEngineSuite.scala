@@ -13,7 +13,8 @@ import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.common.util.concurrent.ThreadContext
 import org.elasticsearch.index.shard.RefreshListeners
 import org.elasticsearch.index.store.Store
-import org.elasticsearch.index.engine.{Engine, TranslogHandler}
+import org.elasticsearch.index.engine.{Engine, EngineException, TranslogHandler}
+import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 
@@ -159,6 +160,70 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
         search.addFlushListener(null, closed)
         intercept[AlreadyClosedException](closed.actionGet(TestCluster.timeValue(10.seconds)))
         succeed
+      finally primary.close()
+
+  /** The maximum sequence number `ref`'s commit holds */
+  private def maxSeqNoOf(ref: Engine.IndexCommitRef): Long =
+    ref.getIndexCommit.getUserData.get(SequenceNumbers.MAX_SEQ_NO).toLong
+
+  /** Flushes `primary` as the plugin's flush action does; its last commit's generation */
+  private def flush(primary: Engine): Long =
+    primary.flush(false, true)
+    primary.getLastCommittedSegmentInfos.getGeneration
+
+  atest("acquireLastIndexCommit(true) returns a commit holding the primary's unflushed operations"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val search = p.replica.newSearchEngine(flushPrimary = _ => Future.successful(flush(primary)))
+        try
+          // Never refreshed: neither the replica's shown point nor any commit holds them
+          docs(0, 5).foreach(id => p.primary.index(primary, id))
+          search.getMaxSeqNo should be < 4L
+          Using.resource(search.acquireLastIndexCommit(true)): ref =>
+            maxSeqNoOf(ref) shouldBe 4
+          search.getMaxSeqNo shouldBe 4
+        finally search.close()
+      finally primary.close()
+
+  atest("acquireLastIndexCommit(false) asks for no flush"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val asked = new AtomicInteger()
+        val search = p.replica.newSearchEngine(flushPrimary = _ =>
+          asked.incrementAndGet()
+          Future.successful(flush(primary)))
+        try
+          search.acquireLastIndexCommit(false).close()
+          asked.get shouldBe 0
+        finally search.close()
+      finally primary.close()
+
+  atest("a failed flush of the primary fails acquireLastIndexCommit(true), releasing the store"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val search = p.replica.newSearchEngine(flushPrimary = _ => Future.failed(new IOException("no primary")))
+        try
+          val refs = p.replica.shard.store.refCount
+          val e = intercept[EngineException](search.acquireLastIndexCommit(true))
+          e.getCause.getMessage shouldBe "no primary"
+          p.replica.shard.store.refCount shouldBe refs
+        finally search.close()
+      finally primary.close()
+
+  atest("acquireLastIndexCommit(true) fails at its time limit rather than return an older commit"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val next = flush(primary) + 1
+        val search = p.replica.newSearchEngine(flushPrimary = _ => Future.successful(next))
+        search.asInstanceOf[AspenSearchEngine].flushFirstTimeout = 1.second
+        try
+          val e = intercept[EngineException](search.acquireLastIndexCommit(true))
+          e.getCause.getMessage should include(s"generation $next")
+        finally search.close()
       finally primary.close()
 
   atest("an announcement of the shown point is already shown: the replica's version equals the primary's"):
