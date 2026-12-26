@@ -11,17 +11,7 @@ lucene-aspen stays agnostic of its users: changes it needs for an item are made 
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
 
-1. Health indicators and metrics
-   Gap: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
-   only in logs.
-   Fix: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending aspen_deletions, shards
-   waiting on their directory open, mirrors held back by the floor), and APM metrics through
-   PluginServices.telemetryProvider() (block cache hit ratio, publish and translog sync latency, mirror download
-   backlog).
-   Needs from lucene-aspen: counters it may not expose yet (cache hits, publish timings, mirror backlog).
-   Needs from the fork: nothing expected.
-
-2. Group-wide search idling
+1. Group-wide search idling
    Gap: a primary with search copies refreshes on schedule even when no copy is searched, writing small segments and
    publishing (and announcing) for nobody; and inactive replicas refresh on each announcement even when search-idle
    (Elasticsearch skips a search-idle shard's refresh only while it is active, and a replica, receiving no writes,

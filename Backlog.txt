@@ -127,3 +127,22 @@ an item moves there when it is decided.
    clones, the target's files borrowing whole source files, so nothing is copied.
    Drawbacks: with borrowed files, deleting an index waits on its borrowers. Sharing chunks by reference counts
    instead needs every free in lucene-aspen to count references, and the fork's StoreDirectory to forward copyFrom.
+
+13. Health indicators and metrics
+   Today: Aspen's state on a node (connection, pending deletions, opens waiting, mirrors held by the disk floor) shows
+   only in logs; pending deletions are also in cluster state (metadata.aspen_deletions), without why one is stuck.
+   Why not yet: no use case is settled. Who would look, and after what, decides which states are yellow or red, and
+   whether health or metrics matters more.
+   Possible behaviour: HealthPlugin indicators for _health_report (Aspen connectivity per node, pending
+   aspen_deletions, shards waiting on their directory open, mirrors held back by the floor), and APM metrics through
+   PluginServices.telemetryProvider() (block cache hit ratio, publish and translog sync latency, mirror download
+   backlog).
+   What it needs:
+   - A live connectivity signal (a periodic probe, or recent failures): AspenNodeConnection keeps its first successful
+     connection for good, so it does not notice Aspen becoming unreachable later.
+   - Each node's state at the node computing the report: the per-node HealthInfo comes from a fixed list of
+     HealthTrackers in the server (NodeConstruction), so either the fork opens that list to plugins or the plugin
+     gathers it with an action of its own.
+   - From lucene-aspen: the mirror's held-by-floor flag made public, and a mirror backlog count (BlockCache.stats and
+     diskStats already give cache hits and misses); perhaps publish timings.
+   Drawbacks: the metrics go nowhere without an APM backend configured.
