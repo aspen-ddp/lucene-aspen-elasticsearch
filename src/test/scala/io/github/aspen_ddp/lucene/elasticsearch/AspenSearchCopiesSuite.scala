@@ -44,42 +44,39 @@ class AspenSearchCopiesSuite extends AnyFunSuite with Matchers:
 
   private def searchCopy: ShardRouting = unassigned(false, ShardRouting.Role.SEARCH_ONLY)
 
+  /** The allocation ids of the assigned search copies of shard 0 in a state with `replicas` */
+  private def assignedIds(replicas: ShardRouting*): Option[Seq[String]] =
+    AspenSearchCopies.assigned(state(replicas*), shardId).map(_.map(_.allocationId.getId))
+
   test("a shard with only its primary has no search copy"):
-    AspenSearchCopies.exist(state(), shardId) shouldBe false
+    assignedIds() shouldBe Some(Seq.empty)
 
-  test("an unassigned search copy does not count: it reads nothing"):
-    AspenSearchCopies.exist(state(searchCopy), shardId) shouldBe false
+  test("an unassigned search copy is not among the assigned ones: it reads nothing"):
+    assignedIds(searchCopy) shouldBe Some(Seq.empty)
 
-  test("an initializing search copy counts, so a replica being recovered wakes the primary"):
-    AspenSearchCopies.exist(state(searchCopy.initialize("n1", null, expectedSize)), shardId) shouldBe true
+  test("an initializing search copy is assigned, so a replica being recovered makes the primary refresh"):
+    val copy = searchCopy.initialize("n1", null, expectedSize)
+    assignedIds(copy) shouldBe Some(Seq(copy.allocationId.getId))
 
-  test("a started search copy counts"):
-    AspenSearchCopies.exist(state(started(searchCopy, "n1")), shardId) shouldBe true
-
-  test("a relocating search copy counts"):
-    val relocating = started(searchCopy, "n1").relocate("n2", expectedSize, RecoveryPriority.RELOCATE_REBALANCING)
-    AspenSearchCopies.exist(state(relocating), shardId) shouldBe true
-
-  test("a promotable (DEFAULT) replica is no search copy"):
-    val replica = started(unassigned(false, ShardRouting.Role.DEFAULT), "n1")
-    AspenSearchCopies.exist(state(replica), shardId) shouldBe false
-
-  test("a shard id past the index's shard count counts as having a search copy"):
-    AspenSearchCopies.exist(state(), new ShardId(meta.getIndex, 1)) shouldBe true
-
-  test("an index recreated under the same name (another uuid) counts as having a search copy"):
-    AspenSearchCopies.exist(state(), new ShardId("aspen", "other-uuid", 0)) shouldBe true
-
-  test("a shard missing from the state has no known assigned copies"):
-    AspenSearchCopies.assigned(ClusterState.EMPTY_STATE, shardId) shouldBe None
-    AspenSearchCopies.assigned(state(), new ShardId(meta.getIndex, 1)) shouldBe None
-
-  test("an unassigned search copy is not among the assigned ones"):
-    AspenSearchCopies.assigned(state(searchCopy), shardId) shouldBe Some(Seq.empty)
+  test("a started search copy is assigned"):
+    val copy = started(searchCopy, "n1")
+    assignedIds(copy) shouldBe Some(Seq(copy.allocationId.getId))
 
   test("a relocating search copy is assigned twice: its source and its target"):
     val relocating = started(searchCopy, "n1").relocate("n2", expectedSize, RecoveryPriority.RELOCATE_REBALANCING)
-    val ids = AspenSearchCopies.assigned(state(relocating), shardId).get.map(_.allocationId.getId)
+    val ids = assignedIds(relocating).get
     ids should contain theSameElementsAs
       Seq(relocating.allocationId.getId, relocating.getTargetRelocatingShard.allocationId.getId)
     ids.distinct should have size 2
+
+  test("a promotable (DEFAULT) replica is no search copy"):
+    assignedIds(started(unassigned(false, ShardRouting.Role.DEFAULT), "n1")) shouldBe Some(Seq.empty)
+
+  test("the copies of a shard missing from the state are unknown"):
+    AspenSearchCopies.assigned(ClusterState.EMPTY_STATE, shardId) shouldBe None
+
+  test("the copies of a shard id past the index's shard count are unknown"):
+    AspenSearchCopies.assigned(state(), new ShardId(meta.getIndex, 1)) shouldBe None
+
+  test("the copies of an index recreated under the same name (another uuid) are unknown"):
+    AspenSearchCopies.assigned(state(), new ShardId("aspen", "other-uuid", 0)) shouldBe None

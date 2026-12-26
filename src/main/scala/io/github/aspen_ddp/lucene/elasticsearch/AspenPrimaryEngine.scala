@@ -393,7 +393,9 @@ final class AspenPrimaryEngine(config: EngineConfig, holdBack: AspenHoldBack,
   def wake(copy: String): PublishedPoint =
     holdBack.woken(copy)
     refresh("search-replica-wake")
-    publishing.lastPublished.filter(_ => publishing.published).getOrElse:
+    // `published` first: a concurrent refresh may publish in between, and the point read must then be its newer one
+    val point = if publishing.published then publishing.lastPublished else None
+    point.getOrElse:
       throw new IllegalStateException(
         s"cannot wake $shardId for search copy $copy: its last refresh did not publish its point to Aspen")
 

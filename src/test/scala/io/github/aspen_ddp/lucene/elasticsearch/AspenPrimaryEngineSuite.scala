@@ -5,12 +5,10 @@ import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderMan
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentReader}
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.elasticsearch.action.support.PlainActionFuture
-import org.elasticsearch.cluster.ClusterState
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.index.IndexSettings
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
-import org.elasticsearch.index.shard.ShardId
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
 import org.scalatest.Assertion
@@ -176,14 +174,25 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         asks.copies shouldBe empty
       finally engine.close()
 
-  atest("a shard missing from the cluster state never idles and asks nobody"):
-    onShard(): (_, _, fixture) =>
+  atest("a shard missing from the cluster state never idles, asks nobody and announces what it publishes"):
+    onShard(): (index, _, fixture) =>
       val asks = Asks()
-      val factory = AspenEngineFactory(searchCopies = _ => None, ask = (_, copy, answer) => asks.ask(copy, answer))
+      val announcements = Announcements()
+      val send: AspenEngineFactory.Send = (_, term, version, done) =>
+        announcements.announce(term, version)
+        done()
+      val factory = AspenEngineFactory(searchCopies = _ => None, send = send,
+        ask = (_, copy, answer) => asks.ask(copy, answer))
       val engine = factory.newReadWriteEngine(fixture.config)
       try
+        engine.recoverFromTranslog(new TranslogHandler(fixture.mapperService), Long.MaxValue)
         engine.allowSearchIdleOptimization() shouldBe false
         asks.copies shouldBe empty
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        val (docs, _, version) = published(index)
+        docs shouldBe 1
+        announcements.all.last shouldBe (1L, version)
       finally engine.close()
 
   atest("a wake drops the copy's consent, publishes, and answers the published point"):
@@ -247,9 +256,6 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         docs shouldBe 2
         point.version shouldBe version
       finally engine.close()
-
-  atest("a shard missing from the cluster state counts as having a search copy"):
-    AspenSearchCopies.exist(ClusterState.EMPTY_STATE, new ShardId("missing", "_na_", 0)) shouldBe true
 
   atest("nothing is published before translog recovery completes"):
     onShard(): (index, _, fixture) =>
