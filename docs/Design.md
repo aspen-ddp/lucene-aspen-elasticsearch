@@ -685,6 +685,10 @@ listed by prefix):
   Setting providers do not run on a resize, so a target inherits its source's Aspen settings: one with some of
   `index.aspen.enabled`, the `aspen` store type and the `aspen` allocator but not all three was asked to cross between
   Aspen and local storage. A request overriding all three by hand is not detected. A separated target needs a replica.
+  A shrink that itself separates the index (`index.aspen.primary_searchable: false` in the request) should also set
+  `index.write.wait_for_active_shards: 0`, as a restore that does so should: no provider adds it, and Elasticsearch's
+  default of 1 stops writes whenever no replica is active. It is not refused, as the target of an index separated by a
+  restore without it looks the same, and ILM must be able to shrink that.
 - **A source copy that is a search replica.** Elasticsearch shrinks on any node holding a started copy of every source
   shard, and copies from those copies' last commits, flushing them first. A replica cannot flush, and the newest commit
   misses what only the primary's translog holds, so the shrink would silently lose it. So
@@ -704,6 +708,9 @@ listed by prefix):
   passes the source's). A write in flight when the write block is applied is treated as Elasticsearch treats it.
 - **A file merged away during the copy** fails the recovery, which is retried: only the primary's deletion policy keeps
   the files a replica reads.
+- **During a rolling upgrade** from a plugin without shrink, a node still running it refuses the target's shards, and a
+  primary on one cannot be asked to flush. Shrink once every node is upgraded; a target that spent its retries starts
+  after `_cluster/reroute?retry_failed`.
 
 ## Caches and warming (implemented, stage 4)
 
@@ -1119,8 +1126,8 @@ The limits are listed under "Key trade-offs".
   nothing created; a one-shard index with one search replica, searched with `preference=_only_nodes` on each node
   after a refresh (both find every document, no local folder); a separated index, with `aspen.node.copies` `index` on
   the master and `search` on the data node: its primary on the first, its replica on the second, a `wait_for` bulk
-  whose documents a search then finds; an index of two shards with a replica, shrunk to one shard with its documents
-  unflushed, which the target still holds once the source is deleted; the
+  whose documents a search then finds; an index of two shards, shrunk to one on the node holding only its replicas with
+  its documents unflushed, which the target still holds once the source is deleted; the
   data node, started with a block cache disk tier
   (`aspen.cache.memory_size` and `aspen.cache.disk_size` at 64 MB), has block files in `data/aspen-cache` and the
   master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of
@@ -1293,7 +1300,8 @@ listener have unit tests in `AspenStoreSettingsSuite`, `AspenNodeSettingsSuite`,
   - Creating or opening an index waits for its primaries, not for a replica (`wait_for_active_shards` on the request
     still can), so a search sent right after it may fail until a replica has started.
   - `index.write.wait_for_active_shards` set to 1 or more, or reset to null (Elasticsearch's 1), refuses writes while
-    that many replicas are not active. A restore that separates an index must set it to 0 itself.
+    that many replicas are not active. A restore or a shrink that separates an index must
+    set it to 0 itself.
   - An ILM `allocate` action with `number_of_replicas: 0` fails.
   - `DesiredBalanceComputer`, simulating disk usage, looks for a moved copy's source by stateless mode's node roles and
     does not find it; so already for every Aspen index's search replicas. It affects the simulation only.

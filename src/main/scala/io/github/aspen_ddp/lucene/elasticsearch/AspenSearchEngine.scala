@@ -615,11 +615,14 @@ final class AspenSearchEngine(config: EngineConfig,
     def covered: Boolean = shown.maxSeqNo >= CheckpointUserData.decode(infos.getUserData).maxSeqNo
     while infos.getGeneration < generation || !covered do
       if deadline.isOverdue() then
-        throw new IOException(s"the primary's commit of generation $generation did not show within " +
-          s"$flushFirstTimeout: the newest is ${infos.getGeneration}")
+        throw new IOException(AspenSearchEngine.notShown(generation, infos.getGeneration,
+          CheckpointUserData.decode(infos.getUserData).maxSeqNo, shown.maxSeqNo, flushFirstTimeout))
       pause()
       if !covered then awaitRefresh()
       infos = store.readLastCommittedSegmentsInfo()
+    // Elasticsearch reads more of the commit from its stats, which must be this commit's: they are read at a refresh,
+    // which keeps the previous ones if that fails
+    if infos.getGeneration > lastCommitted.getGeneration then lastCommitted = infos
     infos
 
   override def acquireSafeIndexCommit(): Engine.IndexCommitRef = acquireLastIndexCommit(false)
@@ -772,6 +775,17 @@ object AspenSearchEngine:
     TransportActions.isShardNotAvailableException(e) || (ExceptionsHelper.unwrapCause(e) match
       case _: ConnectTransportException | _: NodeClosedException => true
       case _ => false)
+
+  /** Why `acquireLastIndexCommit` gave up waiting for the primary's commit of `generation`: `newest`, the newest this
+    * copy sees, is older, or the point it shows does not reach that commit's operations
+    */
+  private[elasticsearch] def notShown(generation: Long, newest: Long, commitMaxSeqNo: Long, shownMaxSeqNo: Long,
+                                      limit: FiniteDuration): String =
+    if newest < generation then
+      s"the primary's commit of generation $generation did not show within $limit: the newest is $newest"
+    else
+      s"the operations of the primary's commit of generation $generation did not show within $limit: it holds those " +
+        s"up to $commitMaxSeqNo, and this copy shows those up to $shownMaxSeqNo"
 
   /** How often `acquireLastIndexCommit` asks again for a flush, then looks for the commit its primary flushed */
   private val FlushedCommitPoll: FiniteDuration = 100.millis

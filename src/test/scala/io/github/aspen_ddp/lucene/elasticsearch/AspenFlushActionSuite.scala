@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import org.apache.lucene.store.AlreadyClosedException
 import org.elasticsearch.ExceptionsHelper
 import org.elasticsearch.action.{ActionListenerResponseHandler, NoShardAvailableActionException}
 import org.elasticsearch.action.support.PlainActionFuture
@@ -9,7 +10,7 @@ import org.elasticsearch.index.shard.{IndexShard, ShardId, ShardNotInPrimaryMode
 import org.elasticsearch.transport.{TransportRequestOptions, TransportResponseHandler, TransportService}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
-import scala.util.Using
+import scala.util.{Try, Using}
 
 /** A search replica having its primary flush (`TransportAspenFlushAction`), on two nodes: the primary on one, the
   * replica on the other
@@ -95,6 +96,32 @@ class AspenFlushActionSuite extends AspenElasticsearchSuite:
         cluster.nodeOf(Index, 0) shouldBe target
       finally
         gate.release()
+        hooks.reset()
+
+  atest("a primary swapped out by a hand-off between the check of its engine and the flush refuses"):
+    val hooks = RelocationHooks.Registrations()
+    val swapped = RelocationHooks.Gate()
+    val checked = RelocationHooks.Gate()
+    withAspenCluster(2): cluster =>
+      try
+        create(cluster, Index, aspenIndex(1))
+        val primary = cluster.nodeOf(Index, 0)
+        hooks.on(RelocationHooks.Point.BeforeHandoff, cluster, Index)(swapped.hold())
+        TransportAspenFlushAction.beforeFlush = id => if id.getIndexName == Index then checked.hold()
+        val answer = CompletableFuture.supplyAsync(() => Try(flush(cluster, primary, shardId(cluster))))
+        checked.awaitReached()
+        move(cluster, Index, 0, primary, 1 - primary)
+        swapped.awaitReached()
+        checked.release()
+        val refused = answer.get(30, TimeUnit.SECONDS)
+        ExceptionsHelper.unwrapCause(refused.failed.get) shouldBe an[AlreadyClosedException]
+        swapped.release()
+        waitForSettled(cluster, Index)
+        succeed
+      finally
+        TransportAspenFlushAction.beforeFlush = _ => ()
+        checked.release()
+        swapped.release()
         hooks.reset()
 
   atest("the replica's last commit, flushed first, holds every acknowledged write"):

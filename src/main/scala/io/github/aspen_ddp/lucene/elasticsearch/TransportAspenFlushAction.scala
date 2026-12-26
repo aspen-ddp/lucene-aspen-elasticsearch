@@ -2,7 +2,6 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.action.{ActionListener, ActionListenerResponseHandler, ActionRequest,
   ActionRequestValidationException, ActionResponse, ActionType, NoShardAvailableActionException}
-import org.elasticsearch.action.admin.indices.flush.FlushRequest
 import org.elasticsearch.action.support.{ActionFilters, ChannelActionListener, TransportAction}
 import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
@@ -97,7 +96,9 @@ final class TransportAspenFlushAction @Inject() (transportService: TransportServ
       case None =>
         throw new ShardNotInPrimaryModeException(shardId, shard.state)
       case Some(primary) =>
-        shard.flush(new FlushRequest().force(false).waitIfOngoing(true),
+        TransportAspenFlushAction.beforeFlush(shardId)
+        // This engine, not the shard's: a hand-off may have swapped it since, and then it is closed and refuses
+        primary.flush(false, true,
           listener.map((_: Engine.FlushResult) =>
             new AspenFlushResponse(primary.getLastCommittedSegmentInfos.getGeneration)))
 
@@ -108,6 +109,9 @@ object TransportAspenFlushAction:
 
   /** The node-level request, sent to the primary's node */
   val NodeName: String = Name + "[n]"
+
+  /** Tests: runs on the primary's node between the check of its engine and the flush */
+  @volatile private[elasticsearch] var beforeFlush: ShardId => Unit = _ => ()
 
   private val failures = new ConcurrentHashMap[String, AtomicInteger]()
 

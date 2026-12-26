@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import io.github.aspen_ddp.lucene.{AspenIndex, NoSuchIndex}
 import org.elasticsearch.action.admin.indices.shrink.{ResizeRequest, ResizeType, TransportResizeAction}
 import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.common.settings.Settings
@@ -7,7 +8,9 @@ import org.elasticsearch.index.seqno.SequenceNumbers
 import org.scalatest.Assertion
 
 import java.nio.file.Files
-import scala.util.Using
+import scala.concurrent.Await
+import scala.concurrent.duration.*
+import scala.util.{Failure, Try, Using}
 
 /** Shrinks of Aspen indices: the target's shards copy the source's from the last commit of whichever copies are on the
   * node, a search replica's among them, and lose no acknowledged write. No write flushes a source here
@@ -55,6 +58,12 @@ class AspenShrinkSuite extends AspenElasticsearchSuite:
     withClue(s"$index: "):
       countIds(cluster, index, ids(expected)) shouldBe expected.size
       count(cluster, index) shouldBe expected.size
+
+  private def aspenIndexExists(name: String): Boolean =
+    Try(Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds)) match
+      case Failure(_: NoSuchIndex) => false
+      case Failure(e) => throw e
+      case _ => true
 
   private val NoReplicas = "index.number_of_replicas" -> "0"
 
@@ -186,6 +195,12 @@ class AspenShrinkSuite extends AspenElasticsearchSuite:
       shrink(cluster, Source, Target, 1, NoReplicas)
       cluster.client().admin().indices().prepareForceMerge(Target).setMaxNumSegments(1).setFlush(true).get(timeout)
         .getFailedShards shouldBe 0
+      val sources = (0 until 3).map(AspenDirectoryFactory.indexName(cluster.indexUUID(Source), _))
       delete(cluster, Source)
+      // Until its data is gone from Aspen too; then the target is opened anew, with no reader or cache from before
+      eventually(TestCluster.Timeout)(sources.forall(!aspenIndexExists(_))) shouldBe true
+      cluster.stopNode(0, await = false)
+      cluster.startNode(0)
+      cluster.waitForGreen(Target)
       shardOn(cluster, 0, Target).segmentStats(false, false).getCount shouldBe 1
       holds(cluster, Target, 0 until 30)

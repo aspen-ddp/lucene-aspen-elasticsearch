@@ -22,7 +22,7 @@ import org.elasticsearch.transport.{NodeDisconnectedException, RemoteTransportEx
 import java.io.IOException
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Semaphore,
   TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -37,9 +37,16 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
 
   private def open(index: AspenIndex): AspenDirectory = AspenDirectory.open(index, opts)(using executionContext)
 
-  /** A replica's directory over `aspen`, recording the name of every lock obtained through it */
+  /** A replica's directory over `aspen`, recording the name of every lock obtained through it, and failing its next
+    * listing once `failNextListing` is set
+    */
   private final class Recording(aspen: AspenDirectory) extends FilterDirectory(aspen):
     val locks = new ConcurrentLinkedQueue[String]()
+    val failNextListing = new AtomicBoolean()
+
+    override def listAll(): Array[String] =
+      if failNextListing.getAndSet(false) then throw new IOException("simulated listing failure")
+      in.listAll()
 
     override def obtainLock(name: String): Lock =
       locks.add(name)
@@ -186,6 +193,27 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           search.getMaxSeqNo shouldBe 4
         finally search.close()
       finally primary.close()
+
+  atest("the engine's commit stats are those of the commit acquireLastIndexCommit(true) returned"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val search = p.replica.newSearchEngine(flushPrimary = _ => Future.successful(flush(primary)))
+        try
+          docs(0, 5).foreach(id => p.primary.index(primary, id))
+          // The refresh that shows the flushed point fails to read its commit, and keeps the previous one
+          search.asInstanceOf[AspenSearchEngine].beforeShownRead = () => p.replicaDir.failNextListing.set(true)
+          Using.resource(search.acquireLastIndexCommit(true)): ref =>
+            search.commitStats().getGeneration shouldBe ref.getIndexCommit.getGeneration
+          p.replicaDir.failNextListing.get shouldBe false
+        finally search.close()
+      finally primary.close()
+
+  test("the time limit's message says whether the commit or the operations it holds did not show"):
+    AspenSearchEngine.notShown(7, newest = 6, commitMaxSeqNo = 9, shownMaxSeqNo = 9, 2.minutes) should
+      (include("generation 7") and include("the newest is 6"))
+    AspenSearchEngine.notShown(7, newest = 7, commitMaxSeqNo = 9, shownMaxSeqNo = 4, 2.minutes) should
+      (include("generation 7") and include("up to 9") and include("up to 4") and not include "newest")
 
   atest("acquireLastIndexCommit(false) asks for no flush"):
     onPair: p =>

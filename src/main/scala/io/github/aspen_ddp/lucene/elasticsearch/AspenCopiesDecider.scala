@@ -20,8 +20,8 @@ import org.elasticsearch.cluster.routing.allocation.decider.{AllocationDecider, 
   * has moved off and the replica has taken its place; and a desired balance is only a set of nodes for each shard,
   * whichever copy each is for. The primary would then be on a desired node, so never moved, and the replica never
   * allocated. Judged by the cluster as it is, the desired balance leaves the node out until the primary has gone.
-  * The master decides, so it reads each node's value from the attribute the node
-  * publishes (`AspenNodeSettings.copiesAttribute`)
+  * The master decides, so it reads each node's value from the attribute the node publishes
+  * (`AspenNodeSettings.copiesAttribute`)
   */
 final class AspenCopiesDecider extends AllocationDecider:
   override def canAllocate(shard: ShardRouting, node: RoutingNode, allocation: RoutingAllocation): Decision =
@@ -60,12 +60,12 @@ object AspenCopiesDecider:
     * (`allocation`'s own routing may be a simulation's)
     */
   private def awaitsPrimary(shard: ShardRouting, node: RoutingNode, allocation: RoutingAllocation): Boolean =
-    !shard.primary && node.node.getAttributes.get(AspenNodeSettings.CopiesAttribute) == "search" && {
+    !shard.primary && node.node.getAttributes.get(AspenNodeSettings.CopiesAttribute) == "search" &&
+      AspenStoreSettings.isSeparated(allocation.metadata.indexMetadata(shard.index).getSettings) && {
       val state = allocation.getClusterState
       val index = state.globalRoutingTable.indexRouting(state.metadata, shard.index)
       val table = if index.isPresent then Option(index.get.shard(shard.id)) else None
-      table.flatMap(t => Option(t.primaryShard)).exists(_.currentNodeId == node.nodeId) &&
-        AspenStoreSettings.isSeparated(allocation.metadata.indexMetadata(shard.index).getSettings)
+      table.flatMap(t => Option(t.primaryShard)).exists(_.currentNodeId == node.nodeId)
     }
 
   private val AwaitsPrimary = "this node takes only search replicas of indices with " +
