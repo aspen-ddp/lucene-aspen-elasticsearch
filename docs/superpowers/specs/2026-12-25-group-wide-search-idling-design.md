@@ -89,13 +89,14 @@ A shard missing from the applied cluster state answers false, as today.
 
 ### Asking (`internal:aspen/hold_back`)
 
-A node-level request to the copy's node: shard id and allocation id. The replica's handler, on the refresh pool,
-refuses unless the allocation id is its shard's, the engine is an `AspenSearchEngine` (not a handed-off primary's),
-`isSearchIdle` holds, no non-realtime get came lately ("Non-realtime gets") and **no wake is under way** (from its start
-until its reply is applied, retries included). It then marks the engine held and runs `IndexShard.scheduledRefresh`. The
-engine being held, `refreshNeeded` is true, so Elasticsearch skips the refresh and records it pending. It consents only
-if `hasRefreshPending` then holds, the shard is still search-idle, and no wake has begun since it marked the engine;
-otherwise it refuses, and the engine may stay held. The held mark and the wake's state change under one lock.
+A node-level request to the copy's node: shard id, allocation id and the asking primary's node id. The replica's
+handler, on the refresh pool, refuses unless the allocation id is its shard's, the engine is an `AspenSearchEngine` (not
+a handed-off primary's), `isSearchIdle` holds, no non-realtime get came lately ("Non-realtime gets") and **no wake is
+under way** (from its start until its reply is applied, retries included). It then marks the engine held and runs
+`IndexShard.scheduledRefresh`. The engine being held, `refreshNeeded` is true, so Elasticsearch skips the refresh and
+records it pending. It consents only if `hasRefreshPending` then holds, the shard is still search-idle, and no wake has
+begun since it marked the engine; otherwise it refuses, and the engine may stay held. The held mark and the wake's state
+change under one lock.
 
 A pending refresh, not just the held mark, matters: Elasticsearch's `can_match` phase may skip a shard that seems to
 hold nothing matching unless a refresh is pending. (Among range queries it checks only those on dates.)
@@ -177,6 +178,10 @@ before that tick does not wait, and sees the point the engine opened on.
   cluster state may trail by one application, as for `hasSearchCopy` today.
 - *A new primary* has no consents and refreshes on schedule; a replica still held makes one unneeded wake.
 - *An older plugin on the replica's node* does not know the ask, which fails: no idling.
+- *An older plugin on the primary's node* does not know the wake, and its primary never idles while it has search
+  copies: `ActionNotFoundTransportException` ends the hold as a success does, and a recovery's engine then starts not
+  held. For this an ask is refused unless it comes from the active primary's node in the state applied on the replica's
+  node: a relocation's target could otherwise count a consent whose wake still goes to an older source, ending the hold.
 
 ### Replicas stay active
 

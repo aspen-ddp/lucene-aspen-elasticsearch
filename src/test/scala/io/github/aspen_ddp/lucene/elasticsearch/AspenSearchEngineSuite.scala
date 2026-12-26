@@ -18,7 +18,8 @@ import org.elasticsearch.index.engine.{Engine, EngineException, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
-import org.elasticsearch.transport.{NodeDisconnectedException, RemoteTransportException}
+import org.elasticsearch.transport.{ActionNotFoundTransportException, NodeDisconnectedException,
+  RemoteTransportException}
 
 import java.io.IOException
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Semaphore,
@@ -647,6 +648,47 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
       count(search) shouldBe 2
       search.held shouldBe false
       wakes.count shouldBe 3
+
+  /** How the node of a primary on an older plugin, which does not know the wake, fails it */
+  private def unknownWake: Exception =
+    new RemoteTransportException("primary's node",
+      new ActionNotFoundTransportException(TransportAspenWakeAction.NodeName))
+
+  atest("a wake the primary's node does not know, its plugin being older, ends the hold and is not retried"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      val ticket = search.holdBack("copy").get
+      // Published on schedule, as an older primary with search copies never idles
+      indexAndRefresh(p.primary, primary, docs(1, 2))
+      val fired = awaitRefresh(listeners, search)
+      val refreshed = Seq.fill(2)(startMaybeRefresh(search))
+      // As during any wake: the hold's end would end this one too
+      search.holdBack("copy") shouldBe None
+      woken.failure(unknownWake)
+      fired.get(30, TimeUnit.SECONDS) shouldBe false
+      refreshed.foreach(_.get(30, TimeUnit.SECONDS).refreshed shouldBe true)
+      count(search) shouldBe 2
+      search.held shouldBe false
+      search.holdConfirmed(ticket) shouldBe false
+      search.announcementUnshown shouldBe false
+      search.refreshNeeded() shouldBe false
+      Thread.sleep(AspenSearchEngine.RetryDelay.millis * 2)
+      wakes.count shouldBe 1
+      // It may be held again, by a newer primary
+      search.holdBack("copy") should not be empty
+
+  atest("a wake the primary's node refuses in any other way keeps the replica held, and is retried"):
+    onHoldable(): (p, _, wakes, search) =>
+      wakes.answer = _ => Future.failed(new RemoteTransportException("primary's node",
+        new ShardNotInPrimaryModeException(p.replica.shard.shardId, IndexShardState.STARTED)))
+      search.holdBack("copy")
+      maybeRefresh(search).refreshed shouldBe false
+      search.held shouldBe true
+      Thread.sleep(AspenSearchEngine.RetryDelay.millis * 2)
+      wakes.count should be > 1
+      search.held shouldBe true
 
   atest("a poll that fails after a wake leaves the point unshown"):
     onHoldable(): (p, primary, wakes, search) =>

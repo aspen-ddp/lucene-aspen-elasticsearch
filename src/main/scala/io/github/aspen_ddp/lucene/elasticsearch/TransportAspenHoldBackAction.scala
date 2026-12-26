@@ -19,25 +19,27 @@ import org.elasticsearch.transport.{TransportChannel, TransportRequestOptions, T
 import scala.concurrent.duration.*
 
 /** A primary's ask to its shard's search copy `allocationId` to be held back while the primary skips scheduled
-  * refreshes. The same request is executed on the primary's node and sent on to the copy's
+  * refreshes. The same request is executed on the primary's node, whose id is `primaryNode`, and sent on to the copy's
   */
-final class AspenHoldBackRequest(val shardId: ShardId, val allocationId: String) extends ActionRequest:
+final class AspenHoldBackRequest(val shardId: ShardId, val allocationId: String, val primaryNode: String)
+    extends ActionRequest:
 
-  private def this(parent: TaskId, shardId: ShardId, allocationId: String) =
-    this(shardId, allocationId)
+  private def this(parent: TaskId, shardId: ShardId, allocationId: String, primaryNode: String) =
+    this(shardId, allocationId, primaryNode)
     setParentTask(parent)
 
   /** As sent: `ActionRequest`'s own fields (the parent task), then this request's */
-  def this(in: StreamInput) = this(TaskId.readFromStream(in), new ShardId(in), in.readString())
+  def this(in: StreamInput) = this(TaskId.readFromStream(in), new ShardId(in), in.readString(), in.readString())
 
   override def writeTo(out: StreamOutput): Unit =
     super.writeTo(out)
     shardId.writeTo(out)
     out.writeString(allocationId)
+    out.writeString(primaryNode)
 
   override def validate(): ActionRequestValidationException = null
 
-  override def toString: String = s"AspenHoldBackRequest[$shardId, copy $allocationId]"
+  override def toString: String = s"AspenHoldBackRequest[$shardId, copy $allocationId, primary on $primaryNode]"
 
 /** The copy's answer: whether it consents, then, if not, in how many nanoseconds it may be asked again */
 final class AspenHoldBackResponse(val answer: HoldBackAnswer) extends ActionResponse:
@@ -61,14 +63,19 @@ final class AspenHoldBackResponse(val answer: HoldBackAnswer) extends ActionResp
   * the copy to, waiting up to `Timeout`. It never waits on the calling thread, a scheduled refresh's. A copy no longer
   * assigned, a failed send and a timeout fail the action, which its caller takes as a refusal.
   *
-  * On the copy's node, on the refresh pool, a copy that is being searched, or read by non-realtime gets
-  * (`AspenSearchEngine.untilUnread`), refuses until it could be neither, and is not marked held. Any other marks its
-  * engine held (`AspenSearchEngine.holdBack`), so that Elasticsearch's scheduled refresh, run next, finds a refresh
-  * needed, skips it, and records it pending: what makes the copy's next search wait, and `can_match` not skip the
-  * shard. It consents only if the refresh is then pending, the shard is still neither searched nor read, and no wake
-  * has begun since the mark. Anything else refuses, a failure included (logged at debug): the primary must never count
-  * the consent of a copy that is not held, while a held copy it does not count costs one unneeded wake. Named in
-  * `internal:`, for the reason `TransportAspenPublishedAction` gives
+  * On the copy's node, on the refresh pool, an ask from a node other than the active primary's in the cluster state
+  * applied there is refused: a relocation's target may ask before that node has applied its start, and the copy's wake
+  * would still go to the source, whose node, if it runs an older plugin, answers in a way that ends the hold
+  * (`TransportAspenWakeAction.isUnknown`) while the target counts the consent.
+  *
+  * Then a copy that is being searched, or read by non-realtime gets (`AspenSearchEngine.untilUnread`), refuses until it
+  * could be neither, and is not marked held. Any other marks its engine held (`AspenSearchEngine.holdBack`), so that
+  * Elasticsearch's scheduled refresh, run next, finds a refresh needed, skips it, and records it pending: what makes
+  * the copy's next search wait, and `can_match` not skip the shard. It consents only if the refresh is then pending,
+  * the shard is still neither searched nor read, and no wake has begun since the mark. Anything else refuses, a failure
+  * included (logged at debug): the primary must never count the consent of a copy that is not held, while a held copy
+  * it does not count costs one unneeded wake. Named in `internal:`, for the reason `TransportAspenPublishedAction`
+  * gives
   */
 final class TransportAspenHoldBackAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                     clusterService: ClusterService, indicesService: IndicesService)
@@ -112,13 +119,16 @@ final class TransportAspenHoldBackAction @Inject() (transportService: TransportS
   private def shardOf(shardId: ShardId): IndexShard =
     indicesService.indexServiceSafe(shardId.getIndex).getShard(shardId.id)
 
-  /** Holds back this node's copy of the shard, which must be the one asked, and answers whether it consents. A failure,
-    * thrown or given to `listener`, is a refusal
+  /** Holds back this node's copy of the shard, which must be the one asked, by the node its wake would go to, and
+    * answers whether it consents. A failure, thrown or given to `listener`, is a refusal
     */
   private def holdBack(request: AspenHoldBackRequest, listener: ActionListener[AspenHoldBackResponse]): Unit =
     val shard = shardOf(request.shardId)
+    // Read before the engine is marked held, so a later wake goes to this primary's node or a later one's
+    val fromPrimary = AspenPrimaries.activeNode(clusterService.state(), request.shardId)
+      .exists(_.getId == request.primaryNode)
     val engine =
-      if shard.routingEntry.allocationId.getId != request.allocationId then None
+      if !fromPrimary || shard.routingEntry.allocationId.getId != request.allocationId then None
       else
         // Not waiting on the refresh pool for an engine reset
         shard.tryWithEngineOrNull[Option[AspenSearchEngine]]:

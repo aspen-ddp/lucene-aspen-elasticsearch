@@ -76,7 +76,9 @@ import scala.util.control.NonFatal
   * primary, which refreshes and publishes, and polls after. Any other poll of a held engine (an explicit refresh's, an
   * announcement's) shows what it finds, but tells the refresh listeners only of the location covered before (see
   * `poll`). One wake is under way at a time, which later `maybeRefresh` calls join; a failed attempt is logged at debug
-  * and repeated after `RetryDelay`, until one succeeds, which ends the hold, or the engine closes. See `AspenHold`, and
+  * and repeated after `RetryDelay`, until one succeeds, which ends the hold, or the engine closes. A primary whose node
+  * runs an older plugin, which does not know the wake, never idles while it has search copies: that answer ends the
+  * hold as a success does. See `AspenHold`, and
   * docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
   *
   * Elasticsearch neither counts a non-realtime get on a replica as a search nor makes it wait for a refresh, so the
@@ -417,21 +419,27 @@ final class AspenSearchEngine(config: EngineConfig,
         try wakePrimary(shardId, heldCopy)
         catch case NonFatal(e) => Future.failed(e)
       answer.onComplete {
-        case Success(point) => woken(point)
+        case Success(point) => woken(Some(point))
+        case Failure(e) if TransportAspenWakeAction.isUnknown(e) =>
+          logger.debug(s"The node of the primary of $shardId runs an older plugin, whose primaries never idle", e)
+          woken(None)
         case Failure(e) => wakeFailed(e)
       }(using ExecutionContext.parasitic)
 
-  /** The primary was woken and has published `point`: ends the hold, records the point as announced, then polls on the
-    * refresh pool, blocking (a poll in flight may have read Aspen before the primary published), and completes the
-    * `maybeRefresh` calls that waited. Not through `queueRefresh`: a refresh queued already would cover the point, but
-    * they would have none of their own to complete after. If the poll fails or cannot be queued, the point stays an
-    * unshown announcement, which the next scheduled refresh polls for
+  /** The primary was woken and has published `point`, or (`None`) its node runs an older plugin, which does not know
+    * the wake: its primary holds nothing back while it has search copies, so there is nothing to wake, and no point to
+    * record. Either way ends the hold, records the point, if any, as announced, then polls on the refresh pool,
+    * blocking (a poll in flight may have read Aspen before the primary published), and completes the `maybeRefresh`
+    * calls that waited. Not through `queueRefresh`: a refresh queued already would cover the point, but they would have
+    * none of their own to complete after. If the poll fails or cannot be queued, the point stays an unshown
+    * announcement, which the next scheduled refresh polls for; without a point, that refresh polls for the searches
+    * still waiting, as Elasticsearch's scheduled refresh does whatever the engine needs
     */
-  private def woken(point: PublishedPoint): Unit =
+  private def woken(point: Option[PublishedPoint]): Unit =
     val waiters = listenersLock.synchronized:
       hold.endWake()
       takeWakeWaiters()
-    announced(point.primaryTerm, point.version)
+    point.foreach(p => announced(p.primaryTerm, p.version))
     def complete(polled: Try[Unit]): Unit = completeWakeWaiters(waiters): w =>
       polled.get
       refreshResult(w.before)
@@ -443,8 +451,9 @@ final class AspenSearchEngine(config: EngineConfig,
         logger.debug(s"Queueing the refresh of $shardId after its primary was woken failed", e)
         complete(Failure(e))
 
-  /** An attempt to wake the primary failed: completes the `maybeRefresh` calls waiting so far, nothing having changed,
-    * and schedules the next attempt after `RetryDelay`, unless the engine is closed. The wake stays under way
+  /** An attempt to wake a primary that may be holding writes back failed: completes the `maybeRefresh` calls waiting so
+    * far, nothing having changed, and schedules the next attempt after `RetryDelay`, unless the engine is closed. The
+    * wake stays under way
     */
   private def wakeFailed(cause: Throwable): Unit =
     logger.debug(s"Waking the primary of $shardId failed", cause)

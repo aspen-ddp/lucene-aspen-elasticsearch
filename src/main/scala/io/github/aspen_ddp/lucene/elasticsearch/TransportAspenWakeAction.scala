@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenPrimaryEngine.PublishedPoint
+import org.elasticsearch.ExceptionsHelper
 import org.elasticsearch.action.{ActionListener, ActionListenerResponseHandler, ActionRequest,
   ActionRequestValidationException, ActionResponse, ActionType, NoShardAvailableActionException}
 import org.elasticsearch.action.support.{ActionFilters, ChannelActionListener, TransportAction}
@@ -13,8 +14,8 @@ import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.injection.guice.Inject
 import org.elasticsearch.tasks.{Task, TaskId}
 import org.elasticsearch.threadpool.ThreadPool
-import org.elasticsearch.transport.{TransportChannel, TransportRequestOptions, TransportResponseHandler,
-  TransportService}
+import org.elasticsearch.transport.{ActionNotFoundTransportException, TransportChannel, TransportRequestOptions,
+  TransportResponseHandler, TransportService}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
@@ -57,7 +58,9 @@ final class AspenWakeResponse(val point: PublishedPoint) extends ActionResponse:
   * refresh pool, `AspenPrimaryEngine.wake` drops the copy's consent, refreshes and publishes, and the reply is the
   * newest published point. A node whose copy is not the started primary, or has handed the shard off, refuses: its
   * point may be old. Every failure, a timeout included, reaches the caller, whose copy stays held and tries again
-  * (one being recovered starts held). Named in `internal:`, as the plugin's other actions are
+  * (one being recovered starts held), but for one: a node with an older plugin does not know the action (`isUnknown`),
+  * and its primary never idles while it has search copies, so the copy is not held. Named in `internal:`, as the
+  * plugin's other actions are
   */
 final class TransportAspenWakeAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                 clusterService: ClusterService, indicesService: IndicesService)
@@ -68,7 +71,10 @@ final class TransportAspenWakeAction @Inject() (transportService: TransportServi
     transportService.getThreadPool.executor(ThreadPool.Names.REFRESH), (in: StreamInput) => new AspenWakeRequest(in),
     (request: AspenWakeRequest, channel: TransportChannel, _: Task) =>
       val answering = new ChannelActionListener[AspenWakeResponse](channel)
-      val woken = Try(wake(request))
+      val woken = Try:
+        if TransportAspenWakeAction.unknown.contains(request.shardId.getIndexName) then
+          throw new ActionNotFoundTransportException(TransportAspenWakeAction.NodeName)
+        wake(request)
       def answer(): Unit = ActionListener.completeWith(answering, () => woken.get)
       Option(TransportAspenWakeAction.withheld.get(request.shardId.getIndexName)) match
         case None => answer()
@@ -108,8 +114,20 @@ object TransportAspenWakeAction:
   /** The longest a search copy's wake waits for the primary; the copy refuses its primary's asks meanwhile */
   val Timeout: TimeValue = TimeValue.timeValueSeconds(30)
 
+  /** Whether a wake failed with `e` because the primary's node does not know the action, its plugin being older than
+    * group-wide idling: its primary then refreshes on schedule while it has search copies, and holds nothing back. `e`
+    * may be wrapped, as a remote node's failure is
+    */
+  def isUnknown(e: Throwable): Boolean =
+    ExceptionsHelper.unwrapCause(e).isInstanceOf[ActionNotFoundTransportException]
+
   /** Tests: names of indices whose wakes fail on the search copy's node */
   val failing: java.util.Set[String] = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+
+  /** Tests: names of indices whose wakes the primary's node refuses as one running an older plugin does, not
+    * knowing the action
+    */
+  val unknown: java.util.Set[String] = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
 
   /** Tests: by index name, what the answers of wakes already done on the primary's node wait for, holding no thread */
   val withheld: java.util.Map[String, Future[Unit]] =

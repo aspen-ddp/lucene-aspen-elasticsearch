@@ -349,6 +349,22 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
         eventually(15.seconds)(foundOn(cluster, added, index, "a") == 1) shouldBe true
       finally TransportAspenWakeAction.failing.remove(index)
 
+  atest("a replica of a primary on an older plugin, which does not know the wake, recovers not held"):
+    withAspenCluster(2): cluster =>
+      val index = "aspen-recovery-wake-unknown"
+      create(cluster, index, idling(0))
+      TransportAspenWakeAction.unknown.add(index)
+      // Nor does an older primary ask
+      TransportAspenHoldBackAction.failing.add(index)
+      try
+        val before = wakesReceived(cluster, primaryNode(cluster, index))
+        setReplicas(cluster, index, 1)
+        wakesReceived(cluster, primaryNode(cluster, index)) shouldBe before + 1
+        searchEngineOn(cluster, replicaNodes(cluster, index).head, index).held shouldBe false
+      finally
+        TransportAspenWakeAction.unknown.remove(index)
+        TransportAspenHoldBackAction.failing.remove(index)
+
   atest("a replica of an index with an explicit refresh interval recovers without a wake"):
     withAspenCluster(2): cluster =>
       val index = "aspen-recovery-explicit-interval"
@@ -374,7 +390,8 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
       Thread.sleep(2000)
       polls.get shouldBe 0
 
-  atest("a node refuses an ask for a copy it does not hold, and a wake of a primary it does not hold"):
+  atest("a node refuses an ask for a copy it does not hold or from a node not the primary's, and a wake of a primary " +
+    "it does not hold"):
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", idling(1))
       val replica = replicaNodes(cluster, "aspen").head
@@ -382,13 +399,22 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
       val shard = shardOn(cluster, replica, "aspen")
       eventually(30.seconds)(shard.isSearchIdle) shouldBe true
       val transport = cluster.node(replica).injector().getInstance(classOf[TransportService])
-      val asked = new PlainActionFuture[AspenHoldBackResponse]()
-      transport.sendRequest(transport.getLocalNode, TransportAspenHoldBackAction.NodeName,
-        new AspenHoldBackRequest(shard.shardId, "another-copy"), TransportRequestOptions.EMPTY,
-        new ActionListenerResponseHandler[AspenHoldBackResponse](asked, in => new AspenHoldBackResponse(in),
-          TransportResponseHandler.TRANSPORT_WORKER))
-      asked.actionGet(timeout).answer shouldBe HoldBackAnswer.Refuse(Duration.Zero)
+      def ask(copy: String, primaryNode: String): HoldBackAnswer =
+        val asked = new PlainActionFuture[AspenHoldBackResponse]()
+        transport.sendRequest(transport.getLocalNode, TransportAspenHoldBackAction.NodeName,
+          new AspenHoldBackRequest(shard.shardId, copy, primaryNode), TransportRequestOptions.EMPTY,
+          new ActionListenerResponseHandler[AspenHoldBackResponse](asked, in => new AspenHoldBackResponse(in),
+            TransportResponseHandler.TRANSPORT_WORKER))
+        asked.actionGet(timeout).answer
+      val copy = shard.routingEntry.allocationId.getId
+      val primary = cluster.nodeId(primaryNode(cluster, "aspen"))
+      ask("another-copy", primary) shouldBe HoldBackAnswer.Refuse(Duration.Zero)
+      // Asked from a node that is not the primary's in the state this one has applied, as by a relocation's target
+      // before its start is applied here: the copy's wake would go to another node
+      ask(copy, cluster.nodeId(replica)) shouldBe HoldBackAnswer.Refuse(Duration.Zero)
       searchEngineOn(cluster, replica, "aspen").held shouldBe false
+      ask(copy, primary) shouldBe HoldBackAnswer.Consent
+      searchEngineOn(cluster, replica, "aspen").held shouldBe true
       val woken = new PlainActionFuture[AspenWakeResponse]()
       transport.sendRequest(transport.getLocalNode, TransportAspenWakeAction.NodeName,
         new AspenWakeRequest(shard.shardId, shard.routingEntry.allocationId.getId, timeout),

@@ -75,7 +75,9 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
           (e: Exception) => generation.tryFailure(e): Unit))
       generation.future,
     ask = (shardId, copy, answer) =>
-      executeAsNode(TransportAspenHoldBackAction.TYPE, new AspenHoldBackRequest(shardId, copy),
+      // Without a cluster service there is no node client either, and the ask fails
+      val node = clusterService.fold("")(_.localNode.getId)
+      executeAsNode(TransportAspenHoldBackAction.TYPE, new AspenHoldBackRequest(shardId, copy, node),
         ActionListener.wrap((r: AspenHoldBackResponse) => answer(r.answer),
           (e: Exception) =>
             AspenPlugin.log.debug(s"$shardId: asking search copy $copy to be held back failed", e)

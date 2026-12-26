@@ -51,7 +51,9 @@ final class AspenHold:
     begins
   }
 
-  /** The wake under way succeeded: the copy is no longer held. A failed attempt does not end the wake */
+  /** The wake under way succeeded, or found a primary that never idles: the copy is no longer held. Any other failed
+    * attempt does not end the wake
+    */
   def endWake(): Unit = lock.synchronized {
     waking = false
     isHeld = false

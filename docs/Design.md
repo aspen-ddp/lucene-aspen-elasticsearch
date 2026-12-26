@@ -274,14 +274,15 @@ explains each in full.
   recovery, and Elasticsearch retries the allocation. The wake (see "Group-wide search idling") is there because an idle
   primary's newest published point may be hours old, and nothing would make a new replica's first searches wait. It has
   the primary publish what it held back, so the engine opens on that, and it comes before the wait for the local copy,
-  which is then a copy of the fresh point. It holds no thread. If it fails, or takes over 10 s (an unresponsive primary
-  must not hold a recovery slot), the recovery goes on, logged at debug, and the engine starts held: the shard's first
+  which is then a copy of the fresh point. It holds no thread. If it fails (but for a primary on an older plugin, which
+  never idles: see "Group-wide search idling", "Rolling upgrades"), or takes over 10 s (an unresponsive primary must
+  not hold a recovery slot), the recovery goes on, logged at debug, and the engine starts held: the shard's first
   scheduled refresh then wakes the primary, or records a refresh pending that its next search wakes it for. A search
   before that refresh does not wait, and sees the point the engine opened on. The wake of a replica of an index just
   created may fail so, its primary not started, or not yet in the cluster state applied on the replica's node: that
-  costs one unneeded wake later, and no harm. A closed index's replica sends a wake too, which is
-  refused at once and leaves nothing to hold. In an index with an explicit refresh interval, whose primary never idles
-  while it has replicas, no wake is sent.
+  costs one unneeded wake later, and no harm. A closed index's replica sends a wake too, which is refused at once and
+  leaves nothing to hold. In an index with an explicit refresh interval, whose primary never idles while it has
+  replicas, no wake is sent.
 - **Realtime term vectors on replicas (implemented, stage 3).** A realtime term-vectors or multi-term-vectors request
   that lands on a search replica runs `EnsureDocsSearchableAction` on the replica's node first (fork change), which
   Elasticsearch handles only in stateless mode. The plugin registers `TransportAspenEnsureDocsSearchableAction`: it runs
@@ -370,7 +371,8 @@ explains each in full.
     scheduled refresh.
   - *Consenting.* The copy's node, on the refresh pool, refuses unless it has that allocation of the shard, with an
     `AspenSearchEngine` that is not a handed-off primary's, search-idle, not read by gets (below), and with no wake
-    under way. Otherwise it marks the engine held and runs `IndexShard.scheduledRefresh`, which finds a refresh needed,
+    under way, and unless the ask comes from the active primary's node in the cluster state it has applied (see
+    "Races"). Otherwise it marks the engine held and runs `IndexShard.scheduledRefresh`, which finds a refresh needed,
     skips it and records it pending. It consents only if the refresh is then pending, the shard is still search-idle and
     unread by gets, and no wake has begun since the mark. The pending refresh is what makes the next search wait. It
     also keeps the `can_match` phase from skipping the shard, which it otherwise may when a query's date range (the only
@@ -400,7 +402,17 @@ explains each in full.
   - *Races.* The consent is dropped before the wake's refresh, so a write that refresh misses is published by the next
     scheduled one. A consent given before a wake but arriving after it is ignored, as its ask was voided. An ask that
     arrives during a wake, from its start until its success is applied, is refused: that success would end the new hold
-    too, while the primary counted the consent, and the replica would stay stale.
+    too, while the primary counted the consent, and the replica would stay stale. An ask from a relocation's target is
+    refused until the replica's node has applied the target's start: until then the replica's wake would go to the
+    source, and a source on an older plugin would end the hold (below) while the target counted the consent.
+  - *Rolling upgrades.* A node whose plugin is older than this feature knows neither action. An older replica fails its
+    primary's ask, so a newer primary does not idle while it has one. An older primary asks nobody and never idles while
+    it has search copies, so it holds nothing back. A replica held when its primary comes to be on such a node, or
+    whose recovery failed to wake it, has its wake answered by `ActionNotFoundTransportException`
+    (`TransportAspenWakeAction.isUnknown`). That ends the hold as a success does, with no point to record: the replica
+    polls, which completes the waiting searches, and does not try again. A recovery's wake answered so counts as done,
+    and the engine does not start held. So shards idle as a group once their primary and every replica are on upgraded
+    nodes.
 - **Replica moves (implemented, stage 3).** A search replica moves like any shard (a reroute `move`, an exclusion
   filter, the balancer, a node replacement): its relocation target recovers through
   `TransportAspenReplicaRecoveryAction` as a first replica does, opening the index in place and copying nothing
@@ -1266,10 +1278,10 @@ a poll that already read Aspen is held in flight still leading to a poll that sh
 reader behind or fails leaving the announcement unshown; and being held, with a stubbed wake: a held replica needing a
 refresh, `maybeRefresh` waking the primary without blocking and then showing its writes, calls during a wake sharing it,
 polls while held or during a wake completing no waiting search, asks refused during a wake and not confirmed after one,
-a failed wake retried, a poll failing after a wake, and the engine closing during a wake or between its attempts.
-`AspenPrimaryEngineSuite` has each publishing refresh
-announcing the point's term and version once, the first publish after translog recovery announced, nothing announced
-for a refresh with nothing new or without a search copy, and a failed publish announcing only once its retry succeeds;
+a failed wake retried, one that the primary's node does not know ending the hold, a poll failing after a wake, and the
+engine closing during a wake or between its attempts. `AspenPrimaryEngineSuite` has each publishing refresh announcing
+the point's term and version once, the first publish after translog recovery announced, nothing announced for a refresh
+with nothing new or without a search copy, and a failed publish announcing only once its retry succeeds;
 `AspenAnnouncerSuite` the announcer's coalescing (one in flight, the newest waiting) and a throwing send counting as
 ended. `AspenPrimaryEngineSuite` also has an old primary that only refreshes after a new writer took the index over,
 which fails its engine for the fence, and the primary's warming (through a recording warm, and the real one filling a
@@ -1312,9 +1324,9 @@ replica's next search finds them, on a separated index too; one searched replica
 nobody), failing asks or an explicit interval keep refreshes going; a date range query that `can_match` would skip on
 what a held replica shows; an explicit refresh while held, then more writes; wakes failing for a while, or until the
 index is deleted; ten searches sharing a wake; a replica added to an idle group, its wake answered, failing or never
-answered; the primary moved, and its node lost; a replica never inactive; `index.search.idle.after` 0; and
-non-realtime gets and multi-gets alone catching a held replica up and keeping it from being held, where realtime ones
-leave the group idle.
+answered, or unknown to the primary's node; an ask not from the primary's node; the primary moved, and its node lost; a
+replica never inactive; `index.search.idle.after` 0; and non-realtime gets and multi-gets alone catching a held replica
+up and keeping it from being held, where realtime ones leave the group idle.
 `AspenStoreSettingsSuite` checks the fallback setting's key,
 default, minimum, and that it is a dynamic index setting.
 

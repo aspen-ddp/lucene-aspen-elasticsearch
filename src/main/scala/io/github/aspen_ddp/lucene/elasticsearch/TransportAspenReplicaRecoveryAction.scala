@@ -35,7 +35,8 @@ import scala.util.control.NonFatal
   * from the wake on, the primary refreshes on schedule, as this copy has not consented to being held back. A wake that
   * fails, or takes over `WakeTimeout`, does not fail the recovery: the engine then starts held
   * (`AspenSearchEngine.holdBack`), so the shard's first scheduled refresh wakes the primary, or records a refresh
-  * pending that the next search wakes it for. See
+  * pending that the next search wakes it for. A primary on an older plugin, which does not know the wake, never idles
+  * while it has search copies: the engine then does not start held. See
   * docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
   */
 final class TransportAspenReplicaRecoveryAction @Inject() (transportService: TransportService,
@@ -85,9 +86,11 @@ final class TransportAspenReplicaRecoveryAction @Inject() (transportService: Tra
   /** Wakes `shard`'s primary for this copy, `allocationId` (`TransportAspenWakeAction`), so that it publishes what it
     * held back while nobody searched, waiting up to `WakeTimeout` but holding no thread. Completes `listener` on the
     * generic pool, in the caller's context, with whether what is published is fresh: false if the wake failed (logged
-    * at debug), however it failed, which is never a failure of `listener`. True at once for an index with an explicit
-    * refresh interval, whose primary refreshes on schedule even when idle. A closed index's copy sends a wake too, which
-    * its primary's node refuses at once, having no `AspenPrimaryEngine`: false, and there is nothing to hold back
+    * at debug), which is never a failure of `listener`; but true if it failed because the primary's node runs an older
+    * plugin (`TransportAspenWakeAction.isUnknown`), whose primary holds nothing back. True at once for an index with an
+    * explicit refresh interval, whose primary refreshes on schedule even when idle. A closed index's copy sends a wake
+    * too, which its primary's node refuses at once, having no `AspenPrimaryEngine`: false, and there is nothing to hold
+    * back
     */
   private def wakePrimary(shard: IndexShard, allocationId: String, listener: ActionListener[Boolean]): Unit =
     if shard.indexSettings.isExplicitRefresh then
@@ -99,7 +102,7 @@ final class TransportAspenReplicaRecoveryAction @Inject() (transportService: Tra
       val woken = ActionListener.notifyOnce(
         resumed.map((_: AspenWakeResponse) => true).delegateResponse: (_, e) =>
           log.debug(s"${shard.shardId}: waking the primary before recovering copy $allocationId failed", e)
-          resumed.onResponse(false))
+          resumed.onResponse(TransportAspenWakeAction.isUnknown(e)))
       try
         AspenPlugin.executeAsNode(client, threadPool.getThreadContext, TransportAspenWakeAction.TYPE,
           new AspenWakeRequest(shard.shardId, allocationId, WakeTimeout), woken)
