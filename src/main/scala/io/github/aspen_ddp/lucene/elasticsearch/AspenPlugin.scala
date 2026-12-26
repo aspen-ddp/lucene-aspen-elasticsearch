@@ -127,19 +127,15 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
       : java.util.Collection[IndexSettingProvider] =
     Collections.singletonList(AspenStoreSettings.provider)
 
-  /** Checks an index's settings (`AspenStoreSettings.check`), and refuses shrink, split and clone involving an Aspen
-    * index: `MetadataCreateIndexService` builds a temporary `IndexService` from a new index's final settings, through
-    * `IndicesService`, which calls this, before it publishes the index. A resize target carries
-    * `index.resize.source.uuid` and the source's settings, so an Aspen source shows there as `index.aspen.enabled` or,
-    * if that is overridden, as the `aspen` store type
+  /** Checks an index's settings (`AspenStoreSettings.check`), and refuses split and clone involving an Aspen index, and
+    * a shrink between stores (`AspenStoreSettings.checkResize`): `MetadataCreateIndexService`
+    * builds a temporary `IndexService` from a new index's final settings, through `IndicesService`, which calls this,
+    * before it publishes the index
     */
   override def onIndexModule(indexModule: IndexModule): Unit =
     val settings = indexModule.getSettings
     // A resize target inherits its source's settings: refused as a resize first, so the message says what was refused
-    val aspen = AspenStoreSettings.Enabled.get(settings) ||
-      IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType
-    if aspen && IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
-      throw new IllegalArgumentException(AspenPlugin.ResizeMessage)
+    AspenStoreSettings.checkResize(settings)
     AspenStoreSettings.check(settings)
     if AspenStoreSettings.Enabled.get(settings) then
       // A shard closed while its directory's open is pending (its recovery holding the store open): the open must not
@@ -362,8 +358,6 @@ object AspenPlugin:
 
   /** The `index.store.type` of indices whose shards are in Aspen */
   val StoreType = "aspen"
-
-  val ResizeMessage: String = "index.aspen.enabled indices cannot be shrunk, split or cloned, nor be the target of one"
 
   private val log = LogManager.getLogger(classOf[AspenPlugin])
 

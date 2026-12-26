@@ -68,8 +68,8 @@ object AspenEngineFactory:
   /** Sends nothing: the send ends at once */
   val NoSend: Send = (_, _, _, done) => done()
 
-  /** Flushes a shard's primary, wherever it is; the generation of the primary's last commit after the flush, which holds
-    * every operation the primary had completed when it was asked
+  /** Flushes a shard's primary, wherever it is; the generation of the primary's last commit after the flush, which
+    * holds every operation the primary had completed when it was asked
     */
   type FlushPrimary = ShardId => Future[Long]
 

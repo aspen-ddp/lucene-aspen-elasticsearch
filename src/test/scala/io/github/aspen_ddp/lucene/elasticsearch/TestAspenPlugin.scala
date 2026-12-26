@@ -93,6 +93,7 @@ object TestAspenSystems:
     applierCalls.remove(id)
     openGates.remove(id)
     openFailures.remove(id)
+    outputFailures.remove(id)
     nodeOpenFailures.keySet.removeIf(_._1 == id)
 
   /** What reached Aspen on a cluster applier thread, by system id: each a description and the thread's name */
@@ -135,6 +136,28 @@ object TestAspenSystems:
     */
   def failOpensOn(systemId: String, nodeName: String, times: Int): Unit =
     nodeOpenFailures.put((systemId, nodeName), new java.util.concurrent.atomic.AtomicInteger(times))
+
+  /** A failure of one file's creation: the first segment file created after `left` others, in a shard index not among
+    * `except`
+    */
+  private final case class OutputFailure(except: Set[String], left: java.util.concurrent.atomic.AtomicInteger)
+
+  private val outputFailures = new ConcurrentHashMap[String, OutputFailure]()
+
+  /** Fails, once, the creation of a segment file (`_...`) through any node of system `systemId`, after `after` were
+    * created, counting only the Aspen indexes not named in `except`: a copy of shards failing midway
+    */
+  def failOutput(systemId: String, except: Set[String], after: Int): Unit =
+    outputFailures.put(systemId, OutputFailure(except, new java.util.concurrent.atomic.AtomicInteger(after))): Unit
+
+  /** Whether the failure `failOutput` asked for has happened */
+  def outputFailed(systemId: String): Boolean =
+    Option(outputFailures.get(systemId)).exists(_.left.get < 0)
+
+  private def beforeOutput(systemId: String, index: String, name: String): Unit =
+    val failure = outputFailures.get(systemId)
+    if failure != null && name.startsWith("_") && !failure.except(index) && failure.left.getAndDecrement() == 0 then
+      throw new IOException(s"simulated failure creating $name in $index")
 
   /** Completes when a shard open on node `nodeName` of `systemId` may go on: at once, after its gate, or failed (see
     * `failOpens`, `failOpensOn`)
@@ -337,6 +360,7 @@ object TestAspenSystems:
     override def createOutput(name: String, context: IOContext): IndexOutput =
       note("createOutput")
       ensureAlive()
+      beforeOutput(key._1, aspen.index.name, name)
       in.createOutput(name, context)
 
     override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =

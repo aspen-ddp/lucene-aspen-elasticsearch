@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.AspenDirectory
 import org.apache.lucene.store.{Directory, FilterDirectory, IOContext, IndexOutput, Lock, NoLockFactory}
-import org.elasticsearch.index.store.{ByteSizeDirectory, ImmutableDirectoryException, Store}
+import org.elasticsearch.index.store.{ByteSizeDirectory, ImmutableDirectoryException, NoHardLinksDirectory, Store}
 
 import java.io.IOException
 import java.nio.file.NoSuchFileException
@@ -27,11 +27,15 @@ import scala.util.Try
   * marker is refused with Elasticsearch's `ImmutableDirectoryException`, so the corruption a replica found is what
   * gets reported (see `createOutput`)
   *
+  * It is a `NoHardLinksDirectory`: a shrink copies the source shards' files into it, where Elasticsearch would
+  * otherwise try to hard-link them in the file system.
+  *
   * @param aspen   the shard's `AspenDirectory`, possibly wrapped (tests wrap it), or the `AspenPendingDirectory`
   *                opening it
   * @param replica whether the shard is a search replica
   */
-final class AspenShardDirectory(aspen: Directory, replica: Boolean = false) extends ByteSizeDirectory(aspen):
+final class AspenShardDirectory(aspen: Directory, replica: Boolean = false) extends ByteSizeDirectory(aspen)
+    with NoHardLinksDirectory:
   /** The bytes of a hot shard's mirror on the node's disk (`AspenDirectory.localBytes`, a running total that counts
     * downloads in flight), under the test plugin's wrappers: 0 for a remote shard, while the open is pending (stats run
     * on management threads, which must not wait on Aspen) or after it failed, and for any other directory. Cheap, and

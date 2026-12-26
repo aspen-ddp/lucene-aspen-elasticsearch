@@ -35,6 +35,10 @@ object AspenStoreSettings:
   val AutoExpandMessage: String = s"index.aspen.enabled indices cannot have $AutoExpandKey (%s): " +
     s"set $ReplicasKey instead"
 
+  val SplitOrCloneMessage: String = "index.aspen.enabled indices cannot be split or cloned, nor be the target of one"
+  val ShrinkAcrossStoresMessage: String = "a shrink cannot move an index into or out of Aspen: its target must keep " +
+    s"the source's index.aspen.enabled, $StoreTypeKey and $AllocatorKey"
+
   val SeparatedWithoutAspenMessage: String =
     "index.aspen.primary_searchable = false requires index.aspen.enabled = true"
   val SeparatedWithoutReplicasMessage: String = s"index.aspen.primary_searchable = false requires $ReplicasKey of at " +
@@ -66,6 +70,25 @@ object AspenStoreSettings:
   def checkReplicas(replicas: Int): Unit =
     if replicas == 0 then
       throw new IllegalArgumentException(SeparatedWithoutReplicasMessage)
+
+  /** Checks the target of a shrink, split or clone (any other index passes): its settings are the source's, then the
+    * request's, and no setting provider ran on them. A split or clone involving Aspen is refused. A shrink copies the
+    * source's files, so the target must be an Aspen index just as its source is: with any of the three settings that
+    * make one, it has all three. A separated target needs a replica
+    */
+  def checkResize(settings: Settings): Unit =
+    if IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
+      val aspen = Seq(Enabled.get(settings).booleanValue,
+        IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType,
+        ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.get(settings) == AllocatorName)
+      // Elasticsearch gives only a shrink's target nodes to start on; it sets the key to null for the others
+      val shrink = settings.hasValue(IndexMetadata.INDEX_SHRINK_INITIAL_RECOVERY_KEY)
+      if aspen.contains(true) && !shrink then
+        throw new IllegalArgumentException(SplitOrCloneMessage)
+      if aspen.contains(true) && aspen.contains(false) then
+        throw new IllegalArgumentException(ShrinkAcrossStoresMessage)
+      if isSeparated(settings) then
+        checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(settings))
 
   /** Refuses `index.aspen.primary_searchable: false` on an index that is not an Aspen index */
   private def checkSeparatedIsAspen(settings: Settings): Unit =

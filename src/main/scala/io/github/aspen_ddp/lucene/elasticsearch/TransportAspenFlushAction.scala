@@ -49,11 +49,11 @@ final class AspenFlushResponse(val generation: Long) extends ActionResponse:
   * misses the operations only the primary's translog holds.
   *
   * On the node that calls it, it finds the primary in the applied cluster state and sends one node-level request
-  * (`NodeName`) to its node, waiting up to `AspenSearchEngine.FlushFirstTimeout`. There, on the flush pool, a flush runs
-  * (after any in progress, which may have begun too early), and the reply is the generation of the primary's last commit,
-  * by which the replica knows that commit when it sees it: Elasticsearch's own shard flush does not tell it. A node
-  * whose copy is not the started primary, or has handed the shard off, refuses: its commit may be old. Every failure
-  * reaches the caller, who may ask again. Named in `internal:`, as the plugin's other action is
+  * (`NodeName`) to its node, waiting up to `AspenSearchEngine.FlushFirstTimeout`. There, on the flush pool, a flush
+  * runs (after any in progress, which may have begun too early), and the reply is the generation of the primary's
+  * last commit, by which the replica knows that commit when it sees it: Elasticsearch's own shard flush does not tell
+  * it. A node whose copy is not the started primary, or has handed the shard off, refuses: its commit may be old.
+  * Every failure reaches the caller, who may ask again. Named in `internal:`, as the plugin's other action is
   */
 final class TransportAspenFlushAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                  clusterService: ClusterService, indicesService: IndicesService)

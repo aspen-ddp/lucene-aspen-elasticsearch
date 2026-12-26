@@ -15,7 +15,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /** Aspen indices in a cluster of in-process nodes over an in-memory Aspen system: creation, indexing and search end to
-  * end, replica updates (auto-expanded replicas refused), resizes refused, and a node without an Aspen client
+  * end, replica updates (auto-expanded replicas refused), the resizes refused, and a node without an Aspen client
   */
 class AspenClusterSuite extends AspenElasticsearchSuite:
   private def aspenIndex(shards: Int = 3): Settings = Settings.builder()
@@ -135,7 +135,7 @@ class AspenClusterSuite extends AspenElasticsearchSuite:
         include("index.auto_expand_replicas")
       settingsOf(cluster, "aspen").get("index.auto_expand_replicas") shouldBe null
 
-  atest("shrink, split and clone involving an Aspen index are refused"):
+  atest("split and clone of an Aspen index are refused, and a shrink that crosses stores or loses its search copy"):
     // One node: a shrink's source must have all its shards on one node, which Elasticsearch checks first
     withAspenCluster(1): cluster =>
       create(cluster, "aspen", aspenIndex(2))
@@ -144,19 +144,24 @@ class AspenClusterSuite extends AspenElasticsearchSuite:
       for name <- Seq("aspen", "plain") do
         cluster.client().admin().indices().prepareUpdateSettings(name)
           .setSettings(Settings.builder().put("index.blocks.write", true)).get()
-      def resize(t: ResizeType, source: String, target: String, settings: Settings.Builder = Settings.builder()) =
+      def resize(t: ResizeType, source: String, target: String, shards: Int, settings: (String, String)*) =
         val r = new ResizeRequest(timeout, timeout, t, source, target)
-        r.setTargetIndexSettings(settings)
+        val b = Settings.builder().put("index.number_of_shards", shards)
+        settings.foreach((k, v) => b.put(k, v))
+        r.setTargetIndexSettings(b)
         refusal(cluster.client().execute(TransportResizeAction.TYPE, r).get())
-      val shards = Settings.builder().put("index.number_of_shards", 1)
-      resize(ResizeType.SHRINK, "aspen", "a1", shards) should include("shrunk, split or cloned")
-      resize(ResizeType.SPLIT, "aspen", "a2", Settings.builder().put("index.number_of_shards", 4)) should
-        include("shrunk, split or cloned")
-      resize(ResizeType.CLONE, "aspen", "a3") should include("shrunk, split or cloned")
-      resize(ResizeType.CLONE, "aspen", "a4", Settings.builder().put("index.aspen.enabled", false)) should
-        include("index.aspen.enabled")
-      resize(ResizeType.CLONE, "plain", "p1", Settings.builder().put("index.aspen.enabled", true)) should
-        (include("shrunk, split or cloned") or include("index.aspen.enabled"))
+      resize(ResizeType.SPLIT, "aspen", "a1", 4) should include("cannot be split or cloned")
+      resize(ResizeType.CLONE, "aspen", "a2", 2) should include("cannot be split or cloned")
+      resize(ResizeType.CLONE, "aspen", "a3", 2, "index.aspen.enabled" -> "false") should
+        include("cannot be split or cloned")
+      resize(ResizeType.CLONE, "plain", "a4", 2, "index.aspen.enabled" -> "true") should
+        include("cannot be split or cloned")
+      resize(ResizeType.SHRINK, "aspen", "a5", 1, "index.aspen.enabled" -> "false") should
+        be(AspenStoreSettings.ShrinkAcrossStoresMessage)
+      resize(ResizeType.SHRINK, "plain", "a6", 1, "index.aspen.enabled" -> "true") should
+        be(AspenStoreSettings.ShrinkAcrossStoresMessage)
+      resize(ResizeType.SHRINK, "aspen", "a7", 1, "index.aspen.primary_searchable" -> "false",
+        "index.number_of_replicas" -> "0") should be(AspenStoreSettings.SeparatedWithoutReplicasMessage)
       val indices = cluster.state().metadata.getProject(ProjectId.DEFAULT).indices.keySet.asScala
       indices shouldBe Set("aspen", "plain")
 

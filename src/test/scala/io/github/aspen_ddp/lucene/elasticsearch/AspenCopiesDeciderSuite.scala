@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import org.elasticsearch.cluster.{ClusterInfo, ClusterName, ClusterState}
 import org.elasticsearch.cluster.metadata.{IndexMetadata, Metadata}
 import org.elasticsearch.cluster.node.{DiscoveryNode, DiscoveryNodeRole, DiscoveryNodes, VersionInformation}
-import org.elasticsearch.cluster.routing.{RecoveryPriority, RecoverySource, RoutingNode, ShardRouting, UnassignedInfo}
+import org.elasticsearch.cluster.routing.{IndexRoutingTable, RecoveryPriority, RecoverySource, RoutingNode,
+  RoutingTable, ShardRouting, UnassignedInfo}
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation
 import org.elasticsearch.cluster.routing.allocation.decider.{AllocationDeciders, Decision}
 import org.elasticsearch.common.settings.Settings
@@ -36,7 +37,10 @@ class AspenCopiesDeciderSuite extends AnyFunSuite:
   private def nodeId(copies: Option[String]): String = s"node-${copies.getOrElse("unset")}"
 
   /** A cluster of `table`'s nodes and the three indices, explaining its decisions */
-  private val allocation: RoutingAllocation =
+  private val allocation: RoutingAllocation = allocationWith(None)
+
+  /** `allocation`, with `separated`'s primary started on node `primaryOn` if given */
+  private def allocationWith(primaryOn: Option[String]): RoutingAllocation =
     val nodes = DiscoveryNodes.builder()
     for ((copies, _, _), i) <- table.zipWithIndex do
       nodes.add(new DiscoveryNode(nodeId(copies), nodeId(copies),
@@ -45,8 +49,11 @@ class AspenCopiesDeciderSuite extends AnyFunSuite:
         VersionInformation.CURRENT))
     val metadata = Metadata.builder()
     (separated +: others).foreach(metadata.put(_, false))
-    val state = ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).nodes(nodes).build()
-    val a = RoutingAllocation.immutable(new AllocationDeciders(java.util.List.of()), state,
+    val state = ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).nodes(nodes)
+    primaryOn.foreach: id =>
+      val started = copy(separated, primary = true).initialize(id, null, 0L).moveToStarted(0L)
+      state.routingTable(RoutingTable.builder().add(IndexRoutingTable.builder(separated.getIndex).addShard(started)))
+    val a = RoutingAllocation.immutable(new AllocationDeciders(java.util.List.of()), state.build(),
       ClusterInfo.EMPTY, SnapshotShardSizeInfo.EMPTY, 0L)
     a.debugDecision(true)
     a
@@ -102,3 +109,16 @@ class AspenCopiesDeciderSuite extends AnyFunSuite:
     for source <- Seq(RecoverySource.EmptyStoreRecoverySource.INSTANCE,
         RecoverySource.ExistingStoreRecoverySource.INSTANCE) do
       assert(decider.canAllocate(primary(source), node, allocation).`type` == Decision.Type.NO, source)
+
+  test("a separated index's replica waits for its primary to leave a search node"):
+    val decider = AspenCopiesDecider()
+    val replica = copy(separated, primary = false)
+    def onto(copies: Option[String], primaryOn: Option[String]): Decision =
+      val a = allocationWith(primaryOn.map(c => nodeId(Some(c))))
+      decider.canAllocate(replica, a.routingNodes.node(nodeId(copies)), a)
+    assert(onto(Some("search"), Some("search")).`type` == Decision.Type.NO)
+    assert(onto(Some("search"), Some("index")).`type` != Decision.Type.NO)
+    assert(onto(Some("search"), None).`type` != Decision.Type.NO)
+    assert(onto(Some("all"), Some("search")).`type` != Decision.Type.NO)
+    // A primary may stay on a node that takes every copy: Elasticsearch's same-shard rule is enough there
+    assert(onto(Some("all"), Some("all")).`type` != Decision.Type.NO)
