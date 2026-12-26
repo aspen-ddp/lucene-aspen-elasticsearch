@@ -80,9 +80,128 @@ and recovering, relocating or adding a copy of a shard is a matter of opening it
 - **Failover in seconds, and moves without copying.** A lost primary is allocated on any node at once; relocations
   hand the writer role over without copying data.
 
-How this differs from Elasticsearch's own replication model, and its drawbacks (reads that may go over the network,
-an Aspen transaction per durable write, another system to run, a fork), will be documented here stage by stage, as
-lucene-aspen-opensearch's README documents them for OpenSearch.
+The costs are reads that may go over the network, an Aspen transaction per durable write, another system to run, and a
+fork of Elasticsearch. [The design document](docs/Design.md), "Key trade-offs", has the details.
+
+## How this compares with Elasticsearch's stateless mode
+
+Elasticsearch has its own answer to the same problem: stateless mode, the architecture behind Elastic Cloud Serverless,
+which keeps shards in an object store. Its code is in Elasticsearch's repository, whose comments speak of self-managed
+deployments as well as Elastic's service. This plugin reuses many of the hooks Elasticsearch maintains for it. The two
+agree on what an Elasticsearch node should be. They differ mainly in what sits underneath: stateless mode hands storage
+to an object store, while this plugin uses Aspen, a storage system you run, shape and move yourself. Most of the
+advantages below, and several of the drawbacks, follow from that.
+
+This describes stateless mode as its source stands in the fork's tree (9.7.0-SNAPSHOT). No side-by-side benchmarks
+have been run, so nothing here claims that one is faster.
+
+### What is the same
+
+- **The data exists once, in shared storage.** Durability comes from the storage layer, not from replicas, and local
+  disks hold only what can be fetched or replayed again.
+- **Acknowledged writes are in shared storage first.** With the default request durability, losing a node loses none.
+- **Replicas only search.** They receive no writes, copy no shard, and are told by the primary when there is something
+  new to show.
+- **Shards move and recover without being copied.** A relocation hands over the writer role, and a lost primary starts
+  on another node from shared storage.
+- **Indexing and search can be separated**, on different nodes. Stateless mode always does this; here it is a choice per
+  index (`index.aspen.primary_searchable: false`).
+- **Refreshes default to every 5 seconds**, because each one costs work in shared storage.
+
+### What is different
+
+| | Stateless mode | This plugin |
+|---|---|---|
+| Storage | A bucket in S3, Google Cloud Storage or Azure (or a shared file system) | Aspen pools on drives and machines you choose, which can be the Elasticsearch machines |
+| Redundancy | Set by the object store and its storage class | Set per pool: replication or erasure coding, its width and its thresholds |
+| Scope | The whole cluster; data nodes are either `index` or `search` nodes | Per index (`index.aspen.enabled`), beside ordinary indices in the same cluster |
+| Smallest searchable index | A primary and a search replica, on two nodes | A primary alone, which also searches |
+| Making a write durable | Each node batches its shards' operations into one upload, every 200 ms or 16 MB by default | Each shard appends to its own log in Aspen, one transaction per batch; no local translog |
+| Showing a refresh to replicas | The primary announces a commit; replicas read what is not uploaded yet from the indexing node | The primary publishes the refresh to Aspen; replicas read it there |
+| Refresh interval | At least 5 s for ordinary indices | 5 s by default; 1 s is allowed |
+| Local copies | A shared block cache | A block cache on warm nodes; a full local mirror of each searchable shard on hot nodes |
+| Cluster state | In the object store too | On the master-eligible nodes, as in stock Elasticsearch |
+| Licence | Elastic License 2.0 code that needs an Enterprise licence | LGPL-2.1 plugin; the fork's changes are under Elasticsearch's own licences |
+
+### What Aspen's operational model adds
+
+**The nodes can be their own storage system.** Stateless mode needs an object store: a cloud provider's, or a compatible
+one you deploy as a separate system. Aspen's storage hosts are ordinary processes serving ordinary drives, so they can
+run on the same machines as Elasticsearch. A handful of servers can then form a complete deployment with shared,
+erasure-coded storage, on premises, at an edge site or with no internet connection, with no external storage service or
+RAID. The two remain separate processes with separate lifecycles: restarting Elasticsearch takes no storage offline.
+Give Aspen whole drives of its own on each machine, as it treats a drive as one unit.
+
+```
+ machine 1               machine 2               machine 3  ...
+┌─────────────────────┐ ┌─────────────────────┐ ┌─────────────────────┐
+│ Elasticsearch node  │ │ Elasticsearch node  │ │ Elasticsearch node  │  shards open on any node
+├─────────────────────┤ ├─────────────────────┤ ├─────────────────────┤
+│ Aspen host + drives │ │ Aspen host + drives │ │ Aspen host + drives │  pools span the machines
+└─────────────────────┘ └─────────────────────┘ └─────────────────────┘
+```
+
+**That choice is not permanent.** Aspen keeps a pool's data in logical stores that move between drives, machines and
+sites while the system runs. The pool keeps its identity, so Elasticsearch's settings do not change, no shard relocates
+and nothing is reindexed:
+
+- **Start together, separate later.** Run Aspen on the Elasticsearch nodes, then add dedicated storage machines and move
+  the pools to them with `aspen migrate-pool <pool> <device-set>`. The same works in the other direction.
+- **Replace hardware, or change its kind.** Move a pool from hard drives to NVMe, or from old servers to new ones, with
+  the same command.
+- **Grow a drive at a time.** Add a drive or a host to a device set, and Aspen rebalances its stores onto it. Sizes need
+  not match.
+- **Carry a drive to another machine.** A drive holds everything it needs, including its transactions in flight.
+  Mounted in another Aspen host, it is adopted within about ten seconds, which also rescues the drives of a dead server.
+- **Place data by geography.** Device sets can describe racks or sites, so a pool can stay at one site or span several.
+
+A store is offline while it is copied, so Aspen starts only as many transfers at once as the pools' redundancy allows.
+The copying uses network and disk bandwidth.
+
+**Compute and storage scale independently, even on shared machines.** Elasticsearch decides where a shard is served and
+Aspen decides where its bytes live. Draining an Elasticsearch node moves no stored data, and moving stored data
+relocates no shards. Stateless mode also separates the two, but storage placement there belongs to the object store.
+
+### Advantages over stateless mode
+
+- **No dependency on a cloud object store**, its request charges or its availability, and full control over where data
+  is kept and how it is protected.
+- **Storage that can be reshaped while it runs**, as above.
+- **Adoption one index at a time**, in an existing kind of cluster with its usual node roles, data tiers and local
+  indices.
+- **Small deployments.** One searchable copy per shard is enough, and no separate storage or search tier is required.
+- **No batching delay built into writes.** A write need not wait for a periodic upload, only for its Aspen transaction,
+  whose latency depends on your own network and drives.
+- **Local-disk reads where they matter.** A hot node's mirror serves searches locally once it is filled, for the cost of
+  the disk it takes.
+- **Writers fenced by the storage itself.** A stale primary is refused by Aspen at its next write.
+
+### Drawbacks compared with stateless mode
+
+- **You operate the storage.** An object store is usually someone else's job. Aspen needs capacity planning, monitoring,
+  clocks kept in sync, and an operator to declare a dead drive failed before its data is rebuilt elsewhere. Today that
+  is done by hand, through a command line.
+- **Maturity.** Elastic runs stateless mode in production as a service. Aspen describes itself as late alpha to early
+  beta, and this plugin is new and runs only on a fork of Elasticsearch.
+- **Capacity is finite.** You buy, fill and extend drives; an object store grows on demand.
+- **Sharing machines shares failures and resources.** Losing a machine takes away an Elasticsearch node and some of the
+  storage together, and both compete for its CPU, memory, disk and network. Pools must be wide enough, across enough
+  machines, to tolerate that: a small cluster limits how efficient its erasure coding can be. Reads also normally
+  cross the network, as a pool's data is spread over its machines.
+- **Many small writes to many shards cost more transactions.** Stateless mode batches the translog per node; here
+  each shard writes its own.
+- **Cluster state is not in shared storage.** Shard data survives the loss of every Elasticsearch node, but the
+  cluster's metadata still depends on a quorum of master-eligible nodes, their disks, and snapshots.
+- **A lost primary interrupts searches on its shard**, even with replicas, until a new one starts, normally in seconds.
+- **Fewer features around it.** Stateless mode can split an index's shards in place and gathers metrics for autoscaling;
+  here splitting is refused, and there is no autoscaling support.
+
+### Which to choose
+
+Stateless mode suits deployments that live in a cloud, want storage to be the provider's concern, and accept Elastic's
+service or licence. This plugin suits those that want the same copy-free shards on their own hardware, need control over
+where data lives and how it is protected, or expect their hardware to change under a running system, and are willing to
+run young software to get it.
 
 ## Building
 
