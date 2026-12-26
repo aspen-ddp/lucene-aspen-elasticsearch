@@ -690,8 +690,10 @@ listed by prefix):
   misses what only the primary's translog holds, so the shrink would silently lose it. So
   `AspenSearchEngine.acquireLastIndexCommit(flushFirst = true)` has the primary flush (`TransportAspenFlushAction`,
   which answers the generation of the primary's last commit), then waits until this copy sees that commit and its shown
-  point covers it, for at most 2 minutes. If anything fails it throws, never returning an older commit: the target's
-  recovery fails and Elasticsearch retries it. The disk usage API asks the same of replicas.
+  point covers it, for at most 2 minutes. While the shard has no started primary (a failover, a move) it asks again
+  within that time. If anything else fails, or the time runs out, it throws, never returning an older commit: the
+  target's recovery fails and Elasticsearch retries it at once, `index.allocation.max_retries` (5) times, after which
+  the target stays red until `_cluster/reroute?retry_failed`. The disk usage API asks the same of replicas.
 - **Separated indices.** ILM gathers a source's copies on a node without asking `AspenCopiesDecider`, so perhaps its
   replicas on a `search` node. The target's primary may start there, as a shrink's must start where the source copies
   are, and then moves, copy-free, to a node that takes primaries. Its replica is refused that node until it has gone:

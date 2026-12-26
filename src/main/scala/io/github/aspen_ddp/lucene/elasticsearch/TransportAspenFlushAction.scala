@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.action.{ActionListener, ActionListenerResponseHandler, ActionRequest,
-  ActionRequestValidationException, ActionResponse, ActionType}
+  ActionRequestValidationException, ActionResponse, ActionType, NoShardAvailableActionException}
 import org.elasticsearch.action.admin.indices.flush.FlushRequest
 import org.elasticsearch.action.support.{ActionFilters, ChannelActionListener, TransportAction}
 import org.elasticsearch.cluster.service.ClusterService
@@ -9,7 +9,7 @@ import org.elasticsearch.common.io.stream.{StreamInput, StreamOutput}
 import org.elasticsearch.common.util.concurrent.EsExecutors
 import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.engine.Engine
-import org.elasticsearch.index.shard.{IndexShardState, ShardId}
+import org.elasticsearch.index.shard.{IndexShardState, ShardId, ShardNotInPrimaryModeException}
 import org.elasticsearch.indices.IndicesService
 import org.elasticsearch.injection.guice.Inject
 import org.elasticsearch.tasks.{Task, TaskId}
@@ -81,7 +81,7 @@ final class TransportAspenFlushAction @Inject() (transportService: TransportServ
           node <- Option(state.nodes().get(primary.currentNodeId))
         yield node
       transportService.sendRequest(
-        node.getOrElse(throw new IllegalStateException(s"$shardId has no active primary to flush")),
+        node.getOrElse(throw new NoShardAvailableActionException(shardId, "no active primary to flush")),
         TransportAspenFlushAction.NodeName, request,
         TransportRequestOptions.timeout(TimeValue.timeValueMillis(AspenSearchEngine.FlushFirstTimeout.toMillis)),
         new ActionListenerResponseHandler[AspenFlushResponse](l, in => new AspenFlushResponse(in),
@@ -95,7 +95,7 @@ final class TransportAspenFlushAction @Inject() (transportService: TransportServ
       case _ => None
     engine match
       case None =>
-        throw new IllegalStateException(s"cannot flush $shardId: this node's copy is not its started primary")
+        throw new ShardNotInPrimaryModeException(shardId, shard.state)
       case Some(primary) =>
         shard.flush(new FlushRequest().force(false).waitIfOngoing(true),
           listener.map((_: Engine.FlushResult) =>

@@ -1,11 +1,14 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import org.elasticsearch.action.ActionListenerResponseHandler
+import org.elasticsearch.ExceptionsHelper
+import org.elasticsearch.action.{ActionListenerResponseHandler, NoShardAvailableActionException}
 import org.elasticsearch.action.support.PlainActionFuture
+import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.index.seqno.SequenceNumbers
-import org.elasticsearch.index.shard.{IndexShard, ShardId}
+import org.elasticsearch.index.shard.{IndexShard, ShardId, ShardNotInPrimaryModeException}
 import org.elasticsearch.transport.{TransportRequestOptions, TransportResponseHandler, TransportService}
 
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.util.Using
 
 /** A search replica having its primary flush (`TransportAspenFlushAction`), on two nodes: the primary on one, the
@@ -48,8 +51,51 @@ class AspenFlushActionSuite extends AspenElasticsearchSuite:
         new AspenFlushRequest(shardId(cluster)), TransportRequestOptions.EMPTY,
         new ActionListenerResponseHandler[AspenFlushResponse](answer,
           in => new AspenFlushResponse(in), TransportResponseHandler.TRANSPORT_WORKER))
-      val e = intercept[Exception](answer.actionGet(timeout))
-      e.getMessage should include("not its started primary")
+      refusal(answer.actionGet(timeout)) shouldBe a[ShardNotInPrimaryModeException]
+
+  private def refusal(request: => Any): Throwable = ExceptionsHelper.unwrapCause(intercept[Exception](request))
+
+  private def flush(cluster: TestCluster, node: Int, shardId: ShardId): AspenFlushResponse =
+    cluster.client(node).execute(TransportAspenFlushAction.TYPE, new AspenFlushRequest(shardId)).actionGet(timeout)
+
+  atest("a shard with no active primary cannot be flushed"):
+    withAspenCluster(1): cluster =>
+      cluster.client().admin().indices().prepareCreate(Index).setWaitForActiveShards(0)
+        .setSettings(aspenIndex(1, "index.routing.allocation.require._name" -> "nowhere")).get(timeout)
+      val index = cluster.state().metadata.getProject(ProjectId.DEFAULT).index(Index).getIndex
+      refusal(flush(cluster, 0, new ShardId(index, 0))) shouldBe a[NoShardAvailableActionException]
+
+  atest("a primary that has handed its shard off refuses, and a replica waits for the new one, losing nothing"):
+    val hooks = RelocationHooks.Registrations()
+    val gate = RelocationHooks.Gate()
+    withAspenCluster(3): cluster =>
+      try
+        create(cluster, Index, aspenIndex(1, "index.number_of_replicas" -> "1", "index.refresh_interval" -> "-1",
+          "index.translog.flush_threshold_size" -> "1gb"))
+        waitForSettled(cluster, Index)
+        val primary = cluster.nodeOf(Index, 0)
+        val replicaId = shardsOf(cluster, Index).find(!_.primary).get.currentNodeId
+        val replica = cluster.running.find(cluster.nodeId(_) == replicaId).get
+        val target = cluster.running.find(n => n != primary && n != replica).get
+        for i <- 0 until 5 do
+          cluster.client(primary).prepareIndex(Index).setId(i.toString).setSource("n", i).get(timeout)
+        hooks.on(RelocationHooks.Point.BeforeHandoff, cluster, Index)(gate.hold())
+        move(cluster, Index, 0, primary, target)
+        gate.awaitReached()
+        shardOn(cluster, primary, Index).getEngineOrNull shouldBe an[AspenSearchEngine]
+        refusal(flush(cluster, replica, shardId(cluster))) shouldBe a[ShardNotInPrimaryModeException]
+        val acquired = CompletableFuture.supplyAsync: () =>
+          Using.resource(shardOn(cluster, replica, Index).acquireLastIndexCommit(true)): ref =>
+            ref.getIndexCommit.getUserData.get(SequenceNumbers.MAX_SEQ_NO)
+        Thread.sleep(500)
+        acquired.isDone shouldBe false
+        gate.release()
+        acquired.get(60, TimeUnit.SECONDS) shouldBe "4"
+        waitForSettled(cluster, Index)
+        cluster.nodeOf(Index, 0) shouldBe target
+      finally
+        gate.release()
+        hooks.reset()
 
   atest("the replica's last commit, flushed first, holds every acknowledged write"):
     withUnflushed: (cluster, _, replica) =>

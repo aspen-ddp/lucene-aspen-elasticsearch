@@ -4,7 +4,9 @@ import io.github.aspen_ddp.lucene.AspenNrtReaderManager
 import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, SegmentInfos, SoftDeletesDirectoryReaderWrapper}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.AlreadyClosedException
+import org.elasticsearch.ExceptionsHelper
 import org.elasticsearch.action.ActionListener
+import org.elasticsearch.action.support.TransportActions
 import org.elasticsearch.cluster.routing.SplitShardCountSummary
 import org.elasticsearch.common.lucene.Lucene
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader
@@ -16,16 +18,20 @@ import org.elasticsearch.index.seqno.SeqNoStats
 import org.elasticsearch.index.shard.ShardLongFieldRange
 import org.elasticsearch.index.translog.{Translog, TranslogStats}
 import org.elasticsearch.search.suggest.completion.CompletionStats
+import org.elasticsearch.node.NodeClosedException
 import org.elasticsearch.threadpool.ThreadPool
+import org.elasticsearch.transport.ConnectTransportException
 
 import java.io.{Closeable, IOException}
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.function.{Consumer, Function}
+import scala.annotation.tailrec
 import scala.compiletime.uninitialized
 import scala.concurrent.{Await, Future, Promise, TimeoutException}
 import scala.concurrent.duration.*
+import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 /** The engine of a search replica of an Aspen index (a config not promotable to primary): it reads the primary's index
@@ -577,14 +583,28 @@ final class AspenSearchEngine(config: EngineConfig,
 
   /** Has the primary flush, then waits, `flushFirstTimeout` in all, until this copy sees that commit or a newer one (a
     * hot copy's mirror may show an older one for a while) and its shown point covers it: Elasticsearch takes the
-    * maximum sequence number that goes with the commit from the shown point (`getMaxSeqNo`)
+    * maximum sequence number that goes with the commit from the shown point (`getMaxSeqNo`). While the shard has no
+    * started primary (it is lost, or moving) it asks again: failing at once would have Elasticsearch retry a shrink's
+    * recovery with no pause, spending `index.allocation.max_retries` within the seconds a failover takes
     */
   private def flushedCommit(): SegmentInfos =
     val deadline = flushFirstTimeout.fromNow
     def await[T](f: Future[T], what: String): T =
       try Await.result(f, deadline.timeLeft.max(Duration.Zero))
       catch case _: TimeoutException => throw new IOException(s"$what took over $flushFirstTimeout")
-    val generation = await(flushPrimary(shardId), "flushing the primary")
+    /** Waits before looking again; closing the engine ends the wait, as its store is held meanwhile */
+    def pause(): Unit =
+      Thread.sleep(FlushedCommitPoll.toMillis)
+      if isClosed.get then
+        throw new AlreadyClosedException(s"$shardId closed while its primary flushed")
+    @tailrec def flushed(): Long =
+      Try(await(flushPrimary(shardId), "flushing the primary")) match
+        case Success(generation) => generation
+        case Failure(e) if AspenSearchEngine.isPrimaryUnavailable(e) && deadline.hasTimeLeft() =>
+          pause()
+          flushed()
+        case Failure(e) => throw e
+    val generation = flushed()
     def awaitRefresh(): Unit =
       val refreshed = Promise[Unit]()
       addPrimaryTermAndGenerationListener(Engine.UNKNOWN_PRIMARY_TERM, generation,
@@ -597,7 +617,7 @@ final class AspenSearchEngine(config: EngineConfig,
       if deadline.isOverdue() then
         throw new IOException(s"the primary's commit of generation $generation did not show within " +
           s"$flushFirstTimeout: the newest is ${infos.getGeneration}")
-      Thread.sleep(FlushedCommitPoll.toMillis)
+      pause()
       if !covered then awaitRefresh()
       infos = store.readLastCommittedSegmentsInfo()
     infos
@@ -745,7 +765,15 @@ object AspenSearchEngine:
   /** The default of `flushFirstTimeout` */
   val FlushFirstTimeout: FiniteDuration = 2.minutes
 
-  /** How often `acquireLastIndexCommit` looks for the commit its primary flushed */
+  /** Whether asking a shard's primary failed because it has none started where it was asked, or its node went away:
+    * there may be one shortly
+    */
+  private def isPrimaryUnavailable(e: Throwable): Boolean =
+    TransportActions.isShardNotAvailableException(e) || (ExceptionsHelper.unwrapCause(e) match
+      case _: ConnectTransportException | _: NodeClosedException => true
+      case _ => false)
+
+  /** How often `acquireLastIndexCommit` asks again for a flush, then looks for the commit its primary flushed */
   private val FlushedCommitPoll: FiniteDuration = 100.millis
 
   /** How long after a failed refresh waiting listeners' refresh is tried again */

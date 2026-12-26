@@ -4,19 +4,20 @@ import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, AspenNrtReaderMan
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory, Lock}
 import org.elasticsearch.action.support.PlainActionFuture
-import org.elasticsearch.action.ActionListener
+import org.elasticsearch.action.{ActionListener, NoShardAvailableActionException}
 import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest
 import org.apache.logging.log4j.LogManager
 import org.apache.lucene.index.CorruptIndexException
 import org.elasticsearch.common.metrics.MeanMetric
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.common.util.concurrent.ThreadContext
-import org.elasticsearch.index.shard.RefreshListeners
+import org.elasticsearch.index.shard.{IndexShardState, RefreshListeners, ShardNotInPrimaryModeException}
 import org.elasticsearch.index.store.Store
 import org.elasticsearch.index.engine.{Engine, EngineException, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.translog.Translog
 import org.elasticsearch.threadpool.{TestThreadPool, ThreadPool}
+import org.elasticsearch.transport.{NodeDisconnectedException, RemoteTransportException}
 
 import java.io.IOException
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Semaphore,
@@ -210,6 +211,49 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           val e = intercept[EngineException](search.acquireLastIndexCommit(true))
           e.getCause.getMessage shouldBe "no primary"
           p.replica.shard.store.refCount shouldBe refs
+        finally search.close()
+      finally primary.close()
+
+  atest("acquireLastIndexCommit(true) asks again while the shard has no started primary"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val shardId = p.replica.shard.shardId
+        val refusals = Iterator[Exception](new NoShardAvailableActionException(shardId),
+          new RemoteTransportException("primary's node",
+            new ShardNotInPrimaryModeException(shardId, IndexShardState.STARTED)),
+          new NodeDisconnectedException(null, "gone", "action", null))
+        val search = p.replica.newSearchEngine(flushPrimary = _ =>
+          refusals.nextOption() match
+            case Some(e) => Future.failed(e)
+            case None => Future.successful(flush(primary)))
+        try
+          docs(0, 5).foreach(id => p.primary.index(primary, id))
+          Using.resource(search.acquireLastIndexCommit(true))(maxSeqNoOf(_) shouldBe 4)
+          refusals.hasNext shouldBe false
+        finally search.close()
+      finally primary.close()
+
+  atest("acquireLastIndexCommit(true) with no started primary fails at its time limit, and as its engine closes"):
+    onPair: p =>
+      val primary = p.primary.openEngine()
+      try
+        val asked = new AtomicInteger()
+        val search = p.replica.newSearchEngine(flushPrimary = id =>
+          asked.incrementAndGet()
+          Future.failed(new NoShardAvailableActionException(id, "no primary")))
+        val engine = search.asInstanceOf[AspenSearchEngine]
+        try
+          engine.flushFirstTimeout = 1.second
+          val e = intercept[EngineException](search.acquireLastIndexCommit(true))
+          e.getCause.getMessage should include("no primary")
+          asked.get should be > 1
+          engine.flushFirstTimeout = 2.minutes
+          val waiting = CompletableFuture.supplyAsync(() => Try(search.acquireLastIndexCommit(true)))
+          val before = asked.get
+          waitUntil(10.seconds)(asked.get > before + 1)
+          search.close()
+          waiting.get(10, TimeUnit.SECONDS).isFailure shouldBe true
         finally search.close()
       finally primary.close()
 
