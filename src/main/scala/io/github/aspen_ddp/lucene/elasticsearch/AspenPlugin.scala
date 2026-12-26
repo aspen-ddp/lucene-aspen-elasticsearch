@@ -51,14 +51,17 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     with ClusterPlugin with ActionPlugin:
   LinkageCheck.run()
 
-  /** Primary engines go search-idle only while their shard has no assigned search copy, read from the node's applied
-    * cluster state (`createComponents` runs before any engine is made; without it, every shard counts as having one).
+  /** Primary engines read their shard's assigned search copies from the node's applied cluster state
+    * (`createComponents` runs before any engine is made; without it, every shard counts as missing from the state).
+    * With one they never go search-idle, as the factory's default `ask` has every copy refuse to be held back.
     * They announce each point they publish through the node client (`TransportAspenPublishedAction`); a failed
     * announcement is logged at debug and lost (the replicas' fallback poll covers it). A search replica's engine has
     * its primary flush through the node client too (`TransportAspenFlushAction`)
     */
   private lazy val engineFactory = AspenEngineFactory(
-    hasSearchCopy = shardId => clusterService.forall(c => AspenSearchCopies.exist(c.state(), shardId)),
+    searchCopies = shardId =>
+      clusterService.flatMap(c => AspenSearchCopies.assigned(c.state(), shardId))
+        .map(_.map(_.allocationId.getId).toSet),
     send = (shardId, term, version, done) =>
       nodeClient match
         case None => done()

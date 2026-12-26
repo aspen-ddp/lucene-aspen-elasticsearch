@@ -6,6 +6,7 @@ import org.elasticsearch.index.engine.{Engine, EngineConfig, EngineFactory}
 import org.elasticsearch.index.shard.ShardId
 
 import scala.concurrent.Future
+import scala.concurrent.duration.Duration
 
 /** The engine factory of a shard whose store is in Aspen: an `AspenPrimaryEngine` (Elasticsearch's `InternalEngine`,
   * publishing each refresh to Aspen), once other writers are fenced. The directory's lock token is set to the config's
@@ -26,18 +27,23 @@ import scala.concurrent.Future
   * `AspenAnnouncer` over `send` for its shard: one announcement in flight per engine, the newest waiting.
   *
   * @param warm how primary engines warm new segments (`Prewarm.warm`; tests record the calls)
-  * @param hasSearchCopy whether a shard has an assigned search copy (`AspenSearchCopies`), asked by its primary engine
-  *   at each scheduled refresh, where only without one may it go search-idle, and at each publish, which only with
-  *   one is announced. By default every shard has one
+  * @param searchCopies the allocation ids of a shard's assigned search copies (`AspenSearchCopies.assigned`), `None` if
+  *   the shard is missing from the cluster state. Its primary engine reads them at each scheduled refresh, where it may
+  *   go search-idle only once each has consented to being held back, and at each publish, which is announced unless
+  *   there are none. By default every shard is missing, so never idles and announces
   * @param send starts sending a shard's announcement (primary term, version) to its search replicas, and calls the
   *   function it is given once the send ends; see `AspenAnnouncer`. By default nothing is sent
   * @param flushPrimary how a search engine has its shard's primary flush (`AspenSearchEngine.acquireLastIndexCommit`).
   *   By default it fails
+  * @param ask starts asking a shard's search copy to be held back, and calls the function it is given with the answer;
+  *   see `AspenHoldBack`, of which each primary engine has its own. By default every copy refuses, so a primary with a
+  *   search copy never idles
   */
 final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
-                               hasSearchCopy: ShardId => Boolean = _ => true,
+                               searchCopies: ShardId => Option[Set[String]] = _ => None,
                                send: AspenEngineFactory.Send = AspenEngineFactory.NoSend,
-                               flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary)
+                               flushPrimary: AspenEngineFactory.FlushPrimary = AspenEngineFactory.NoFlushPrimary,
+                               ask: AspenEngineFactory.Ask = AspenEngineFactory.NoAsk)
     extends EngineFactory:
   /** For a primary, fences other writers, then opens the engine. A lock last taken at a higher term fails
     * `LockSuperseded`; a token the directory refuses (one below its own) fails `LockObtainFailedException`. A search
@@ -59,7 +65,8 @@ final class AspenEngineFactory(warm: AspenPrimaryEngine.Warm = Prewarm.warm,
     config.getStore.directory().obtainLock(AspenDirectory.WriteLock).close()
     val shardId = config.getShardId
     val announcer = AspenAnnouncer(send(shardId, _, _, _))
-    new AspenPrimaryEngine(config, warm, () => hasSearchCopy(shardId), announcer.announce)
+    val holdBack = AspenHoldBack(ask(shardId, _, _))
+    new AspenPrimaryEngine(config, holdBack, warm, () => searchCopies(shardId), announcer.announce)
 
 object AspenEngineFactory:
   /** Starts sending a shard's announcement (primary term, version), calling the function given once the send ends */
@@ -76,3 +83,12 @@ object AspenEngineFactory:
   /** Fails: there is no way to reach the primary */
   val NoFlushPrimary: FlushPrimary = shardId =>
     Future.failed(new IllegalStateException(s"$shardId has no way to flush its primary"))
+
+  /** Starts asking a shard's search copy, by its allocation id, to be held back while its primary skips scheduled
+    * refreshes, calling the function given with the copy's answer. Never waits; a failure or timeout is
+    * `Refuse(Duration.Zero)`
+    */
+  type Ask = (ShardId, String, HoldBackAnswer => Unit) => Unit
+
+  /** Asks nobody: every copy refuses at once */
+  val NoAsk: Ask = (_, _, answer) => answer(HoldBackAnswer.Refuse(Duration.Zero))

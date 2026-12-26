@@ -69,3 +69,17 @@ class AspenSearchCopiesSuite extends AnyFunSuite with Matchers:
 
   test("an index recreated under the same name (another uuid) counts as having a search copy"):
     AspenSearchCopies.exist(state(), new ShardId("aspen", "other-uuid", 0)) shouldBe true
+
+  test("a shard missing from the state has no known assigned copies"):
+    AspenSearchCopies.assigned(ClusterState.EMPTY_STATE, shardId) shouldBe None
+    AspenSearchCopies.assigned(state(), new ShardId(meta.getIndex, 1)) shouldBe None
+
+  test("an unassigned search copy is not among the assigned ones"):
+    AspenSearchCopies.assigned(state(searchCopy), shardId) shouldBe Some(Seq.empty)
+
+  test("a relocating search copy is assigned twice: its source and its target"):
+    val relocating = started(searchCopy, "n1").relocate("n2", expectedSize, RecoveryPriority.RELOCATE_REBALANCING)
+    val ids = AspenSearchCopies.assigned(state(relocating), shardId).get.map(_.allocationId.getId)
+    ids should contain theSameElementsAs
+      Seq(relocating.allocationId.getId, relocating.getTargetRelocatingShard.allocationId.getId)
+    ids.distinct should have size 2

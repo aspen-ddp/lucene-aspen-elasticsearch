@@ -47,7 +47,7 @@ import scala.util.control.NonFatal
   * Ported from lucene-aspen-opensearch's `AspenPrimaryEngine`; see docs/Design.md, "Caches and warming"
   *
   * Each publish that succeeds and publishes a point announces it, while the shard has a search copy
-  * (`hasSearchCopy`), through `announce(term, version)`: the term written in the point's user data and its
+  * (`searchCopies`), through `announce(term, version)`: the term written in the point's user data and its
   * `SegmentInfos.getVersion`, which search replicas compare with the point they show. `AspenNrtPublisher` publishes
   * only when the writer's reader changed and says nothing of it, so the user-data callback, run once per point inside
   * the publish, records the point, and the engine announces it after the publish returns (its record committed). A
@@ -57,17 +57,25 @@ import scala.util.control.NonFatal
   * `AspenEngineFactory`) never blocks: the refresh never waits on the replicas. See
   * docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md
   *
+  * While nobody searches the shard, the primary skips scheduled refreshes once every search copy has consented to being
+  * held back (`allowSearchIdleOptimization`, `AspenHoldBack`); a held copy that is searched wakes the primary first
+  * (`wake`). See docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
+  *
+  * @param holdBack which search copies have consented to being held back; this engine's own
   * @param warm warms a new reader's segments that the previous reader did not have (`Prewarm.warm`; tests record
   *             the calls)
-  * @param hasSearchCopy whether the shard has an assigned search copy: only without one may the primary go
-  *                      search-idle, and only with one are its publishes announced
+  * @param searchCopies the allocation ids of the shard's assigned search copies, `None` if the shard is missing from
+  *                     the cluster state: the primary may go search-idle only once each has consented, and its
+  *                     publishes are announced unless there are none
   * @param announce announces a published point's (primary term, version) to the shard's search replicas; must never
   *                 block or throw
   */
-final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Warm = Prewarm.warm,
-                               hasSearchCopy: () => Boolean = () => true,
+final class AspenPrimaryEngine(config: EngineConfig, holdBack: AspenHoldBack,
+                               warm: AspenPrimaryEngine.Warm = Prewarm.warm,
+                               searchCopies: () => Option[Set[String]] = () => None,
                                announce: (Long, Long) => Unit = (_, _) => ())
     extends InternalEngine(config):
+  import AspenPrimaryEngine.PublishedPoint
 
   /** The engine's `IndexWriter`, kept by `createWriter` */
   private var writer: IndexWriter = uninitialized
@@ -208,11 +216,16 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     /** Built at the first refresh once translog recovery is done; null until then. Guarded by `this` */
     private var publisher: AspenNrtPublisher = null
 
-    /** The (primary term, version) of the point the current publishing call published, set by `userData` as it
-      * writes the point; cleared before each call, so it is set after one only if that call published a point.
-      * Guarded by `this`
+    /** The newest point published, set only once its publish has succeeded; `None` before the first */
+    @volatile private var newest: Option[PublishedPoint] = None
+
+    /** The newest point published; one whose publish failed is not */
+    def lastPublished: Option[PublishedPoint] = newest
+
+    /** The point the current publishing call published, set by `userData` as it writes the point; cleared before each
+      * call, so it is set after one only if that call published a point. Guarded by `this`
       */
-    private var publishedPoint: Option[(Long, Long)] = None
+    private var publishedPoint: Option[PublishedPoint] = None
 
     override def beforeRefresh(): Unit = localCheckpoint = getProcessedLocalCheckpoint
 
@@ -225,13 +238,13 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
     private def userData(infos: SegmentInfos): java.util.Map[String, String] =
       beforePublish()
       val term = engineConfig.getPrimaryTermSupplier.getAsLong
-      publishedPoint = Some((term, infos.getVersion))
+      publishedPoint = Some(PublishedPoint(term, infos.getVersion))
       CheckpointUserData.encode(localCheckpoint, term)
 
     /** Publishes the writer's newest point, building the publisher (which publishes it) on the first call once
       * translog recovery is done, then announces the point, if one was published and the shard has a search copy.
       * Runs inside the internal reader manager's refresh, after `beforeRefresh`. A failed publish announces nothing;
-      * its retry publishes, and so announces, again. A failing announcement (`hasSearchCopy` or `announce` throwing)
+      * its retry publishes, and so announces, again. A failing announcement (`searchCopies` or `announce` throwing)
       * is logged at debug and leaves the publish successful: it is not retried
       */
     private def publish(): Unit =
@@ -244,6 +257,7 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
                 if !stopping then publisher = new AspenNrtPublisher(writer, directory, Some(userData))
               else
                 publisher.publish()
+              publishedPoint.foreach(p => newest = Some(p))
               publishedPoint
             retry = false
             p
@@ -265,9 +279,9 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
               logger.warn(s"Publishing the NRT checkpoint of $shardId failed; the next refresh publishes again", e)
               None
         // Outside the publish's try: the point is published, so a failure here must not mark it failed and retried
-        point.foreach: (term, version) =>
+        point.foreach: p =>
           try
-            if hasSearchCopy() then announce(term, version)
+            if searchCopies().forall(_.nonEmpty) then announce(p.primaryTerm, p.version)
           catch
             case NonFatal(e) => logger.debug(s"Announcing the published point of $shardId failed", e)
 
@@ -344,18 +358,44 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
   override def refreshNeeded(): Boolean =
     super.refreshNeeded() || (publishing != null && publishing.retryPending)
 
-  /** Only while the shard has no assigned search copy (`hasSearchCopy`, `AspenSearchCopies`). The primary's idleness
-    * counts only searches on the primary, while its search replicas show only what it publishes, which it does at
-    * refresh: with one, an idle primary would leave every replica behind for good, however much they are searched, so
-    * it never skips a scheduled refresh for idleness. Without one, nothing reads its published points but its own
-    * searches, and Elasticsearch's search-idle applies as for any primary: scheduled refreshes are skipped, and the
-    * next search, `wait_for` write or explicit refresh refreshes it. A publish waiting to be retried waits too, until
-    * the first scheduled refresh after the next search (a search with nothing new to show refreshes nothing, but ends
-    * the idleness) or a `wait_for` write or explicit refresh. A search copy added later makes its next scheduled
-    * refresh run, publishing what it held back. A primary with nothing new to show still skips the refresh
-    * (`refreshNeeded`)
+  /** Whether this scheduled refresh may be skipped if nobody searches the primary. The primary's idleness counts only
+    * searches on the primary, while its search replicas show only what it publishes, which it does at refresh, so:
+    *
+    *   - without an assigned search copy (`searchCopies`), true: nothing reads its published points but its own
+    *     searches, and Elasticsearch's search-idle applies as for any primary;
+    *   - with an explicit `index.refresh_interval`, which asks for refreshes on schedule even when idle, false, asking
+    *     nobody;
+    *   - with the shard missing from the cluster state, false, asking nobody: its copies are unknown;
+    *   - otherwise, true once every copy has consented to being held back (`AspenHoldBack`): each then wakes this
+    *     primary (`wake`) before it shows a search anything. Until then false, asking those due to be asked, so the
+    *     refresh runs, and a later one is skipped. It never waits for an answer.
+    *
+    * An idle primary refreshes at the next search on it, `wait_for` write, explicit refresh or wake. A publish waiting
+    * to be retried waits too, until the first scheduled refresh after the next search (a search with nothing new to
+    * show refreshes nothing, but ends the idleness) or one of the others. A search copy added later has not consented,
+    * so makes the next scheduled refresh run, publishing what was held back. A primary with nothing new to show still
+    * skips the refresh (`refreshNeeded`)
     */
-  override def allowSearchIdleOptimization(): Boolean = !hasSearchCopy()
+  override def allowSearchIdleOptimization(): Boolean =
+    searchCopies() match
+      // With no copies it holds at once, forgetting those that left
+      case Some(copies) if copies.isEmpty || !engineConfig.getIndexSettings.isExplicitRefresh =>
+        holdBack.allHeld(copies)
+      case _ => false
+
+  /** Wakes the primary for `copy` (an allocation id), a held search copy that is being searched: drops its consent,
+    * then refreshes, blocking, which publishes every operation processed before the refresh began, and answers the
+    * newest published point, which the copy then shows. The consent goes first, so a write that this refresh misses is
+    * published by the next scheduled one; it stays dropped if the wake fails. Fails `IllegalStateException` if the
+    * refresh's point is not published (its publish failed and waits to be retried, or translog recovery is pending),
+    * and as `refresh` does if the engine is closed: the copy stays held, and tries again
+    */
+  def wake(copy: String): PublishedPoint =
+    holdBack.woken(copy)
+    refresh("search-replica-wake")
+    publishing.lastPublished.filter(_ => publishing.published).getOrElse:
+      throw new IllegalStateException(
+        s"cannot wake $shardId for search copy $copy: its last refresh did not publish its point to Aspen")
 
   /** Completes `listener` at once with the last commit's generation, where `InternalEngine` waits for a flush to cover
     * `location`: there, only a commit shows an operation to search copies, but here a refresh does, by publishing. Its
@@ -369,6 +409,11 @@ final class AspenPrimaryEngine(config: EngineConfig, warm: AspenPrimaryEngine.Wa
       java.lang.Long.valueOf(getLastCommittedSegmentInfos.getGeneration))
 
 object AspenPrimaryEngine:
+  /** A published point, as announced to search replicas: the primary term in its user data and its
+    * `SegmentInfos.getVersion`
+    */
+  final case class PublishedPoint(primaryTerm: Long, version: Long)
+
   /** Warms a new reader's segments that the previous reader (if any) did not have, within the options' limits */
   type Warm = (DirectoryReader, Option[DirectoryReader], PrewarmOptions) => Unit
 

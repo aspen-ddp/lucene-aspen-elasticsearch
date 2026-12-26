@@ -6,6 +6,8 @@ import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig,
 import org.apache.lucene.store.{AlreadyClosedException, FilterDirectory}
 import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.cluster.ClusterState
+import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.IndexSettings
 import org.elasticsearch.index.engine.{Engine, TranslogHandler}
 import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.shard.ShardId
@@ -32,16 +34,17 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
     if e == null then Seq.empty
     else e +: (causes(e.getCause) ++ e.getSuppressed.toSeq.flatMap(causes))
 
-  /** Runs `body` with the index, a writer directory and a bootstrapped shard's fixture at `term` over it, then closes
-    * them
+  /** Runs `body` with the index, a writer directory and a bootstrapped shard's fixture at `term` over it, with
+    * `settings` added to its index settings, then closes them
     */
-  private def onShard[T](term: Long = 1L)(body: (AspenIndex, AspenDirectory, EngineFixture) => T): Future[T] =
+  private def onShard[T](term: Long = 1L, settings: Settings = Settings.EMPTY)
+                         (body: (AspenIndex, AspenDirectory, EngineFixture) => T): Future[T] =
     for
       index <- newIndex()
       res <- blockingly:
         val dir = open(index)
         val pool = new TestThreadPool("aspen-primary-engine")
-        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST)
+        val fixture = EngineFixture(dir, pool, Translog.Durability.REQUEST, settings = settings)
         fixture.primaryTerm.set(term)
         try
           fixture.bootstrap()
@@ -116,22 +119,133 @@ class AspenPrimaryEngineSuite extends AspenElasticsearchSuite:
         published(index)._1 shouldBe 5
       finally engine.close()
 
-  atest("a primary with a search copy never skips a scheduled refresh for search idleness, so its replicas keep up"):
-    onShard(): (_, _, fixture) =>
-      val engine = fixture.openEngine()
-      try engine.allowSearchIdleOptimization() shouldBe false
-      finally engine.close()
+  /** The asks an engine made, in order: the copy asked and the callback for its answer */
+  private final class Asks:
+    val made = new ConcurrentLinkedQueue[(String, HoldBackAnswer => Unit)]()
+    val ask: (String, HoldBackAnswer => Unit) => Unit = (copy, answer) => made.add((copy, answer)): Unit
+    def copies: Seq[String] = made.asScala.toSeq.map(_._1)
 
-  atest("a primary without a search copy allows search-idle; one with a search copy never does"):
+  /** Has the one search copy of `engine`, whose asks are `asks`, consent to being held back */
+  private def consent(engine: Engine, asks: Asks): Unit =
+    engine.allowSearchIdleOptimization() shouldBe false
+    asks.made.asScala.last._2(HoldBackAnswer.Consent)
+    engine.allowSearchIdleOptimization() shouldBe true
+
+  atest("a primary with a search copy allows search-idle only once it consents"):
     onShard(): (_, _, fixture) =>
+      val asks = Asks()
       @volatile var copy = false
-      val engine = fixture.openEngine(hasSearchCopy = () => copy)
+      val engine = fixture.openEngine(hasSearchCopy = () => copy, ask = asks.ask)
       try
+        engine.allowSearchIdleOptimization() shouldBe true
+        asks.copies shouldBe empty
+        copy = true
+        engine.allowSearchIdleOptimization() shouldBe false
+        engine.allowSearchIdleOptimization() shouldBe false
+        asks.copies shouldBe Seq("copy")
+        asks.made.peek._2(HoldBackAnswer.Consent)
+        engine.allowSearchIdleOptimization() shouldBe true
+        asks.copies shouldBe Seq("copy")
+        // Its last copy gone, the primary idles freely, and holds no consent for one that comes back
+        copy = false
         engine.allowSearchIdleOptimization() shouldBe true
         copy = true
         engine.allowSearchIdleOptimization() shouldBe false
-        copy = false
+      finally engine.close()
+
+  atest("a consent survives a publish"):
+    onShard(): (index, _, fixture) =>
+      val asks = Asks()
+      val engine = fixture.openEngine(ask = asks.ask)
+      try
+        consent(engine, asks)
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        published(index)._1 shouldBe 1
         engine.allowSearchIdleOptimization() shouldBe true
+        asks.copies should have size 1
+      finally engine.close()
+
+  atest("a primary of an index with an explicit refresh interval asks nobody"):
+    val explicitInterval = Settings.builder().put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey, "5s").build()
+    onShard(settings = explicitInterval): (_, _, fixture) =>
+      val asks = Asks()
+      val engine = fixture.openEngine(ask = asks.ask)
+      try
+        engine.allowSearchIdleOptimization() shouldBe false
+        asks.copies shouldBe empty
+      finally engine.close()
+
+  atest("a shard missing from the cluster state never idles and asks nobody"):
+    onShard(): (_, _, fixture) =>
+      val asks = Asks()
+      val factory = AspenEngineFactory(searchCopies = _ => None, ask = (_, copy, answer) => asks.ask(copy, answer))
+      val engine = factory.newReadWriteEngine(fixture.config)
+      try
+        engine.allowSearchIdleOptimization() shouldBe false
+        asks.copies shouldBe empty
+      finally engine.close()
+
+  atest("a wake drops the copy's consent, publishes, and answers the published point"):
+    onShard(term = 2L): (index, _, fixture) =>
+      val asks = Asks()
+      val announcements = Announcements()
+      val engine = fixture.openEngine(announce = announcements.announce, ask = asks.ask)
+        .asInstanceOf[AspenPrimaryEngine]
+      try
+        consent(engine, asks)
+        fixture.index(engine, "doc-0")
+        val point = engine.wake("copy")
+        (point.primaryTerm, point.version) shouldBe announcements.all.last
+        val (docs, _, version) = published(index)
+        docs shouldBe 1
+        point shouldBe AspenPrimaryEngine.PublishedPoint(2L, version)
+        engine.allowSearchIdleOptimization() shouldBe false
+        asks.copies should have size 2
+      finally engine.close()
+
+  atest("a wake drops the copy's consent before it publishes, so a write the refresh misses is not held back"):
+    onShard(): (_, _, fixture) =>
+      val asks = Asks()
+      val engine = fixture.openEngine(ask = asks.ask).asInstanceOf[AspenPrimaryEngine]
+      try
+        consent(engine, asks)
+        fixture.index(engine, "doc-0")
+        @volatile var idles = Option.empty[Boolean]
+        engine.beforePublish = () => idles = Some(engine.allowSearchIdleOptimization())
+        engine.wake("copy")
+        idles shouldBe Some(false)
+      finally engine.close()
+
+  atest("a wake with nothing new answers the last published point"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+      try
+        fixture.index(engine, "doc-0")
+        val first = engine.wake("copy")
+        engine.wake("copy") shouldBe first
+        first.version shouldBe published(index)._3
+      finally engine.close()
+
+  atest("a wake whose publish fails fails, and the next succeeds"):
+    onShard(): (index, _, fixture) =>
+      val engine = fixture.openEngine().asInstanceOf[AspenPrimaryEngine]
+      try
+        fixture.index(engine, "doc-0")
+        engine.refresh("test")
+        fixture.index(engine, "doc-1")
+        @volatile var failed = false
+        engine.beforePublish = () =>
+          if !failed then
+            failed = true
+            throw new IOException("Aspen unreachable")
+        intercept[IllegalStateException](engine.wake("copy"))
+        assert(failed, "the publish never ran")
+        published(index)._1 shouldBe 1
+        val point = engine.wake("copy")
+        val (docs, _, version) = published(index)
+        docs shouldBe 2
+        point.version shouldBe version
       finally engine.close()
 
   atest("a shard missing from the cluster state counts as having a search copy"):

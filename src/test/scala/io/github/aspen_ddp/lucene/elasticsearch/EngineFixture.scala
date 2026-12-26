@@ -30,7 +30,7 @@ import org.elasticsearch.common.lucene.uid.Versions
 import org.elasticsearch.index.mapper.{BatchMappingContext, MapperMetrics, MapperService, SourceFieldMapper,
   SourceToParse}
 import org.elasticsearch.index.seqno.{RetentionLeases, SequenceNumbers}
-import org.elasticsearch.index.shard.{EngineResetLock, IndexShard}
+import org.elasticsearch.index.shard.{EngineResetLock, IndexShard, ShardId}
 import org.elasticsearch.index.similarity.SimilarityService
 import org.elasticsearch.sourcebatch.MappedColumns
 import org.elasticsearch.index.translog.Translog
@@ -43,6 +43,7 @@ import org.elasticsearch.xcontent.{NamedXContentRegistry, XContentParserConfigur
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Function
+import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -131,22 +132,27 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
     AspenEngineFactory(flushPrimary = flushPrimary).newReadWriteEngine(searchConfig(warmer, refreshListeners))
 
   /** Opens an engine on the shard through `AspenEngineFactory`, its translog recovery still pending; a primary engine
-    * warms through `warm`, answers whether its shard has a search copy through `hasSearchCopy`, and announces each
-    * published point's (primary term, version) through `announce`, called by a send that then ends at once
+    * warms through `warm`, has one search copy (allocation id `copy`) or none as `hasSearchCopy` answers, announces
+    * each published point's (primary term, version) through `announce`, called by a send that then ends at once, and
+    * asks its copy to be held back through `ask`, which by default refuses
     */
   def newEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true,
-                announce: (Long, Long) => Unit = (_, _) => ()): Engine =
+                announce: (Long, Long) => Unit = (_, _) => (),
+                ask: (String, HoldBackAnswer => Unit) => Unit = EngineFixture.Refusing): Engine =
     val send: AspenEngineFactory.Send = (_, term, version, done) =>
       try announce(term, version)
       finally done()
-    AspenEngineFactory(warm, _ => hasSearchCopy(), send).newReadWriteEngine(config)
+    val searchCopies = (_: ShardId) => Some(if hasSearchCopy() then Set("copy") else Set.empty[String])
+    AspenEngineFactory(warm, searchCopies, send, ask = (_, copy, answer) => ask(copy, answer))
+      .newReadWriteEngine(config)
 
   /** Opens an engine on the shard through `AspenEngineFactory` and recovers it from its translog, as
-    * `EngineTestCase.createEngine` does; a primary engine warms through `warm` and announces through `announce`
+    * `EngineTestCase.createEngine` does; a primary engine is made as by `newEngine`
     */
   def openEngine(warm: AspenPrimaryEngine.Warm = Prewarm.warm, hasSearchCopy: () => Boolean = () => true,
-                 announce: (Long, Long) => Unit = (_, _) => ()): Engine =
-    val engine = newEngine(warm, hasSearchCopy, announce)
+                 announce: (Long, Long) => Unit = (_, _) => (),
+                 ask: (String, HoldBackAnswer => Unit) => Unit = EngineFixture.Refusing): Engine =
+    val engine = newEngine(warm, hasSearchCopy, announce, ask)
     try
       engine.recoverFromTranslog(new TranslogHandler(mapperService), Long.MaxValue)
       engine
@@ -212,6 +218,9 @@ final class EngineFixture(dir: Directory, val threadPool: ThreadPool, durability
   override def close(): Unit = shard.close()
 
 object EngineFixture:
+  /** An ask every search copy refuses, to be asked again at the next scheduled refresh */
+  val Refusing: (String, HoldBackAnswer => Unit) => Unit = (_, answer) => answer(HoldBackAnswer.Refuse(Duration.Zero))
+
   val XContentRegistry: NamedXContentRegistry = new NamedXContentRegistry(ClusterModule.getNamedXWriteables)
 
   /** A mapper service with an empty mapping, made as `TranslogHandler` makes its own */
