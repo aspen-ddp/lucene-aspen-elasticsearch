@@ -88,19 +88,14 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
           (e: Exception) => point.tryFailure(e): Unit))
       point.future)
 
-  /** Executes one of the plugin's own actions through the node client, without waiting, as the node's own and not as
-    * whatever request's context the calling thread carries (a user's search or refresh). Before `createComponents` has
-    * set the client, `listener` fails
-    */
+  /** `AspenPlugin.executeAsNode` through the node client `createComponents` set; before it has, `listener` fails */
   private def executeAsNode[Request <: ActionRequest, Response <: ActionResponse]
                            (action: ActionType[Response], request: Request, listener: ActionListener[Response]): Unit =
     nodeClient match
       case None =>
         listener.onFailure(new IllegalStateException(s"no node client yet to send $request"))
       case Some((c, threadContext)) =>
-        Using.resource(threadContext.stashContext()): _ =>
-          threadContext.markAsSystemContext()
-          c.execute(action, request, listener)
+        AspenPlugin.executeAsNode(c, threadContext, action, request, listener)
 
   /** The node's cluster service, set by `createComponents` */
   @volatile private var clusterService: Option[ClusterService] = None
@@ -382,6 +377,17 @@ object AspenPlugin:
   val StoreType = "aspen"
 
   private val log = LogManager.getLogger(classOf[AspenPlugin])
+
+  /** Executes one of the plugin's own actions through the node client `client`, without waiting, as the node's own and
+    * not as whatever request's context the calling thread carries (a user's search or refresh, a recovery's).
+    * `listener` completes in the system context, not the caller's
+    */
+  private[elasticsearch] def executeAsNode[Request <: ActionRequest, Response <: ActionResponse]
+                                          (client: Client, threadContext: ThreadContext, action: ActionType[Response],
+                                           request: Request, listener: ActionListener[Response]): Unit =
+    Using.resource(threadContext.stashContext()): _ =>
+      threadContext.markAsSystemContext()
+      client.execute(action, request, listener)
 
   private def reportFailure(e: Throwable): Unit =
     log.warn("an Aspen task failed", e)

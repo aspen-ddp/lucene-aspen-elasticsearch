@@ -140,9 +140,13 @@ object AspenClusterOps:
     cluster.client(cluster.master).prepareIndex(index).setId(id).setSource("body", s"hello $id")
       .setRefreshPolicy(refresh).get(timeout)
 
-  def setReplicas(cluster: TestCluster, index: String, replicas: Int): Unit =
+  /** Sets `index`'s number of replicas, without waiting for them to be placed or recovered */
+  def requestReplicas(cluster: TestCluster, index: String, replicas: Int): Unit =
     cluster.client().admin().indices().prepareUpdateSettings(index)
       .setSettings(Settings.builder().put("index.number_of_replicas", replicas)).get()
+
+  def setReplicas(cluster: TestCluster, index: String, replicas: Int): Unit =
+    requestReplicas(cluster, index, replicas)
     cluster.waitForGreen(index)
 
   /** The running node holding `index`'s primary of shard 0 */

@@ -383,12 +383,13 @@ final class AspenPrimaryEngine(config: EngineConfig, holdBack: AspenHoldBack,
         holdBack.allHeld(copies)
       case _ => false
 
-  /** Wakes the primary for `copy` (an allocation id), a held search copy that is being searched: drops its consent,
-    * then refreshes, blocking, which publishes every operation processed before the refresh began, and answers the
-    * newest published point, which the copy then shows. The consent goes first, so a write that this refresh misses is
-    * published by the next scheduled one; it stays dropped if the wake fails. Fails `IllegalStateException` if the
-    * refresh's point is not published (its publish failed and waits to be retried, or translog recovery is pending),
-    * and as `refresh` does if the engine is closed: the copy stays held, and tries again
+  /** Wakes the primary for `copy` (an allocation id), a held search copy that is being searched, or one being
+    * recovered, whose engine opens next (it has given no consent to drop): drops its consent, then refreshes, blocking,
+    * which publishes every operation processed before the refresh began, and answers the newest published point, which
+    * the copy then shows. The consent goes first, so a write that this refresh misses is published by the next
+    * scheduled one; it stays dropped if the wake fails. Fails `IllegalStateException` if the refresh's point is not
+    * published (its publish failed and waits to be retried, or translog recovery is pending), and as `refresh` does if
+    * the engine is closed: the copy stays held, and tries again
     */
   def wake(copy: String): PublishedPoint =
     holdBack.woken(copy)

@@ -459,8 +459,9 @@ final class AspenSearchEngine(config: EngineConfig,
       try ActionListener.completeWith(w.listener, () => result(w))
       catch case NonFatal(e) => logger.warn(s"A refresh listener of $shardId failed", e)
 
-  /** Marks the engine held, for its primary's ask to the copy `allocationId` (this shard's own): from now on it
-    * completes no waiting search before it has woken the primary. Answers a ticket: the ask consents only if
+  /** Marks the engine held, for its primary's ask to the copy `allocationId` (this shard's own), or as it opens when
+    * its recovery could not wake the primary (`TransportAspenReplicaRecoveryAction`, which needs no ticket): from now
+    * on it completes no waiting search before it has woken the primary. Answers a ticket: the ask consents only if
     * `holdConfirmed` accepts it, once a refresh is recorded pending, and otherwise refuses, though the engine stays
     * held. `None`, a refusal, while a wake is under way, or on a handed-off primary's engine, whose point is frozen
     */

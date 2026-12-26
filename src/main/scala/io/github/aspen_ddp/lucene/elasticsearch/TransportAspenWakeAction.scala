@@ -45,15 +45,16 @@ final class AspenWakeResponse(val point: PublishedPoint) extends ActionResponse:
     out.writeVLong(point.primaryTerm)
     out.writeVLong(point.version)
 
-/** Wakes a shard's primary for a held search copy that is being searched: the primary may be skipping scheduled
-  * refreshes on that copy's consent (`TransportAspenHoldBackAction`), so what is published may be old.
+/** Wakes a shard's primary for a held search copy that is being searched, or for one being recovered, before its
+  * engine opens (`TransportAspenReplicaRecoveryAction`): the primary may be skipping scheduled refreshes on its copies'
+  * consent (`TransportAspenHoldBackAction`), so what is published may be old.
   *
   * On the node that calls it, it finds the primary in the applied cluster state and sends one node-level request
   * (`NodeName`) to its node, waiting up to the request's timeout, though never on the calling thread. There, on the
   * refresh pool, `AspenPrimaryEngine.wake` drops the copy's consent, refreshes and publishes, and the reply is the
   * newest published point. A node whose copy is not the started primary, or has handed the shard off, refuses: its
-  * point may be old. Every failure, a timeout included, reaches the caller, whose copy stays held and tries again.
-  * Named in `internal:`, as the plugin's other actions are
+  * point may be old. Every failure, a timeout included, reaches the caller, whose copy stays held and tries again
+  * (one being recovered starts held). Named in `internal:`, as the plugin's other actions are
   */
 final class TransportAspenWakeAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                 clusterService: ClusterService, indicesService: IndicesService)

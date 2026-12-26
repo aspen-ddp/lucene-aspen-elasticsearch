@@ -50,6 +50,17 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     eventually(30.seconds)(shownByEngine(cluster, primary, index, "seed")) shouldBe true
     (primary, replicas)
 
+  /** How many wakes node `node` has answered, as the node of their primary, for every index of the cluster */
+  private def wakesAnswered(cluster: TestCluster, node: Int): Long =
+    cluster.node(node).injector().getInstance(classOf[TransportService])
+      .getRequestHandler(TransportAspenWakeAction.NodeName).getStats.responseCount
+
+  /** The node of `index`'s one replica that is on none of `before` */
+  private def addedReplica(cluster: TestCluster, index: String, before: Seq[Int]): Int =
+    val added = replicaNodes(cluster, index).diff(before)
+    added should have size 1
+    added.head
+
   private def hits(search: ActionFuture[SearchResponse]): Long =
     search.actionGet(timeout).getHits.getTotalHits.value()
 
@@ -198,6 +209,55 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
         TransportAspenWakeAction.failing.remove(index)
         eventually(10.seconds)(search.isDone) shouldBe true
         hits(search) shouldBe 1
+      finally TransportAspenWakeAction.failing.remove(index)
+
+  atest("a second replica of an idle group finds the held-back writes at its first search"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      val written = shardOn(cluster, primary, "aspen").seqNoStats.getMaxSeqNo
+      // The first replica's recovery woke the primary too
+      val before = wakesAnswered(cluster, primary)
+      // The new replica's directory cannot open, so neither can its engine, until its wake was answered: the primary's
+      // next scheduled refresh, which publishes the write too as this copy has not consented, proves nothing
+      val gate = TestAspenSystems.holdOpens(cluster.systemId.get)
+      try
+        requestReplicas(cluster, "aspen", 2)
+        eventually(15.seconds)(wakesAnswered(cluster, primary) == before + 1) shouldBe true
+        shownByEngine(cluster, primary, "aspen", "a") shouldBe true
+      finally gate.release()
+      cluster.waitForGreen("aspen")
+      val added = addedReplica(cluster, "aspen", replicas)
+      val engine = searchEngineOn(cluster, added, "aspen")
+      engine.getMaxSeqNo shouldBe written
+      engine.held shouldBe false
+      foundOn(cluster, added, "aspen", "a") shouldBe 1
+
+  atest("a replica recovers though its wake fails, and catches up"):
+    withAspenCluster(3): cluster =>
+      val index = "aspen-recovery-wake-failing"
+      create(cluster, index, idling(1))
+      val (primary, replicas) = awaitHeld(cluster, index)
+      putHeldBack(cluster, index, primary, "a")
+      TransportAspenWakeAction.failing.add(index)
+      try
+        requestReplicas(cluster, index, 2)
+        cluster.waitForGreen(index, 30.seconds)
+        val added = addedReplica(cluster, index, replicas)
+        searchEngineOn(cluster, added, index).held shouldBe true
+        TransportAspenWakeAction.failing.remove(index)
+        eventually(15.seconds)(foundOn(cluster, added, index, "a") == 1) shouldBe true
+      finally TransportAspenWakeAction.failing.remove(index)
+
+  atest("a replica of an index with an explicit refresh interval recovers without a wake"):
+    withAspenCluster(2): cluster =>
+      val index = "aspen-recovery-explicit-interval"
+      // A wake would fail, and leave the engine held
+      TransportAspenWakeAction.failing.add(index)
+      try
+        create(cluster, index, idling(1, "index.refresh_interval" -> "1s"))
+        searchEngineOn(cluster, replicaNodes(cluster, index).head, index).held shouldBe false
       finally TransportAspenWakeAction.failing.remove(index)
 
   atest("an inactive replica does not poll on an announcement"):
