@@ -2,8 +2,10 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.apache.lucene.index.Term
 import org.apache.lucene.search.TermQuery
+import org.elasticsearch.action.ActionFuture
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.index.IndexRequest
+import org.elasticsearch.action.search.SearchResponse
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.metadata.ProjectId
 import org.elasticsearch.cluster.routing.ShardRouting
@@ -123,12 +125,15 @@ object AspenClusterOps:
 
   private def timeout = TestCluster.timeValue(TestCluster.Timeout)
 
-  /** How many documents with id `id` a search on node `node`'s copy of shard 0 finds */
-  def foundOn(cluster: TestCluster, node: Int, index: String, id: String): Long =
+  /** Starts a search for document `id` on node `node`'s copy of shard 0 */
+  def startSearch(cluster: TestCluster, node: Int, index: String, id: String): ActionFuture[SearchResponse] =
     cluster.client(cluster.master).prepareSearch(index)
       .setPreference(s"_shards:0|_only_nodes:${cluster.nodeId(node)}")
-      .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).get(timeout)
-      .getHits.getTotalHits.value()
+      .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).execute()
+
+  /** How many documents with id `id` a search on node `node`'s copy of shard 0 finds */
+  def foundOn(cluster: TestCluster, node: Int, index: String, id: String): Long =
+    startSearch(cluster, node, index, id).actionGet(timeout).getHits.getTotalHits.value()
 
   def put(cluster: TestCluster, index: String, id: String,
           refresh: WriteRequest.RefreshPolicy = WriteRequest.RefreshPolicy.NONE): Unit =

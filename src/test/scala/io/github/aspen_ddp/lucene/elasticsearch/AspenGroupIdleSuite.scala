@@ -50,12 +50,6 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     eventually(30.seconds)(shownByEngine(cluster, primary, index, "seed")) shouldBe true
     (primary, replicas)
 
-  /** Starts a search for document `id` on node `node`'s copy, as `foundOn` runs it */
-  private def startSearch(cluster: TestCluster, node: Int, index: String, id: String): ActionFuture[SearchResponse] =
-    cluster.client(cluster.master).prepareSearch(index)
-      .setPreference(s"_shards:0|_only_nodes:${cluster.nodeId(node)}")
-      .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).execute()
-
   private def hits(search: ActionFuture[SearchResponse]): Long =
     search.actionGet(timeout).getHits.getTotalHits.value()
 
@@ -110,7 +104,9 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
 
   atest("a searched primary asks nobody"):
     withAspenCluster(2): cluster =>
-      create(cluster, "aspen", idling(1))
+      // Longer than the pauses a loaded machine puts between two searches, but shorter than the refresh interval, so
+      // that the replica would be held if it were asked
+      create(cluster, "aspen", idling(1, "index.search.idle.after" -> "3s"))
       val primary = primaryNode(cluster, "aspen")
       val replica = replicaNodes(cluster, "aspen").head
       searching(cluster, primary, "aspen"):

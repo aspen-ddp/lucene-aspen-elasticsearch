@@ -67,7 +67,7 @@ final class AspenHoldBackResponse(val answer: HoldBackAnswer) extends ActionResp
   * not skip the shard. It consents only if the refresh is then pending, the shard is still search-idle, and no wake
   * has begun since the mark. Anything else refuses, a failure included (logged at debug): the primary must never count
   * the consent of a copy that is not held, while a held copy it does not count costs one unneeded wake. Named in
-  * `internal:`, as `TransportAspenPublishedAction` is, and why
+  * `internal:`, for the reason `TransportAspenPublishedAction` gives
   */
 final class TransportAspenHoldBackAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                     clusterService: ClusterService, indicesService: IndicesService)
