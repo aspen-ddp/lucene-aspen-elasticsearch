@@ -52,7 +52,7 @@ final class AspenFlushResponse(val generation: Long) extends ActionResponse:
   * runs (after any in progress, which may have begun too early), and the reply is the generation of the primary's
   * last commit, by which the replica knows that commit when it sees it: Elasticsearch's own shard flush does not tell
   * it. A node whose copy is not the started primary, or has handed the shard off, refuses: its commit may be old.
-  * Every failure reaches the caller, who may ask again. Named in `internal:`, as the plugin's other action is
+  * Every failure reaches the caller, who may ask again. Named in `internal:`, as the plugin's other actions are
   */
 final class TransportAspenFlushAction @Inject() (transportService: TransportService, actionFilters: ActionFilters,
                                                  clusterService: ClusterService, indicesService: IndicesService)
@@ -70,15 +70,7 @@ final class TransportAspenFlushAction @Inject() (transportService: TransportServ
     ActionListener.run(listener, (l: ActionListener[AspenFlushResponse]) =>
       val shardId = request.shardId
       TransportAspenFlushAction.failIfAsked(shardId.getIndexName)
-      val state = clusterService.state()
-      val routing = state.globalRoutingTable().indexRouting(state.metadata(), shardId.getIndex)
-      val node =
-        for
-          table <- if routing.isPresent then Some(routing.get) else None
-          shard <- Option(table.shard(shardId.id))
-          primary <- Option(shard.primaryShard) if primary.active
-          node <- Option(state.nodes().get(primary.currentNodeId))
-        yield node
+      val node = AspenPrimaries.activeNode(clusterService.state(), shardId)
       transportService.sendRequest(
         node.getOrElse(throw new NoShardAvailableActionException(shardId, "no active primary to flush")),
         TransportAspenFlushAction.NodeName, request,

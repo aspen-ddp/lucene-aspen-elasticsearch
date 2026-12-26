@@ -22,7 +22,7 @@ import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentPa
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
 import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
-import org.elasticsearch.action.{ActionListener, ActionResponse}
+import org.elasticsearch.action.{ActionListener, ActionRequest, ActionResponse, ActionType}
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
 import org.elasticsearch.client.internal.Client
 import org.elasticsearch.common.util.concurrent.ThreadContext
@@ -53,38 +53,54 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
 
   /** Primary engines read their shard's assigned search copies from the node's applied cluster state
     * (`createComponents` runs before any engine is made; without it, every shard counts as missing from the state).
-    * With one they never go search-idle, as the factory's default `ask` has every copy refuse to be held back.
-    * They announce each point they publish through the node client (`TransportAspenPublishedAction`); a failed
-    * announcement is logged at debug and lost (the replicas' fallback poll covers it). A search replica's engine has
-    * its primary flush through the node client too (`TransportAspenFlushAction`)
+    * The rest go between a shard's copies through the node client. A primary announces each point it publishes
+    * (`TransportAspenPublishedAction`); a failed announcement is logged at debug and lost (the replicas' fallback poll
+    * covers it). It asks its search copies to be held back while nobody searches them (`TransportAspenHoldBackAction`);
+    * a failed ask is a refusal, logged at debug. A search replica's engine has its primary flush
+    * (`TransportAspenFlushAction`), and, while held, wakes it (`TransportAspenWakeAction`)
     */
   private lazy val engineFactory = AspenEngineFactory(
     searchCopies = shardId =>
       clusterService.flatMap(c => AspenSearchCopies.assigned(c.state(), shardId))
         .map(_.map(_.allocationId.getId).toSet),
     send = (shardId, term, version, done) =>
-      nodeClient match
-        case None => done()
-        case Some((c, threadContext)) =>
-          // As the node's own, not as whatever request's context the publishing thread carries (a user's refresh)
-          Using.resource(threadContext.stashContext()): _ =>
-            threadContext.markAsSystemContext()
-            c.execute(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
-              ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
-                (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
-                () => done())),
+      executeAsNode(TransportAspenPublishedAction.TYPE, new AspenPublishedRequest(shardId, term, version),
+        ActionListener.runAfter(ActionListener.wrap((_: ActionResponse.Empty) => (),
+          (e: Exception) => AspenPlugin.log.debug(s"$shardId: announcing a published point failed", e)),
+          () => done())),
     flushPrimary = shardId =>
-      nodeClient match
-        case None => AspenEngineFactory.NoFlushPrimary(shardId)
-        case Some((c, threadContext)) =>
-          val generation = Promise[Long]()
-          // As the node's own, as an announcement is
-          Using.resource(threadContext.stashContext()): _ =>
-            threadContext.markAsSystemContext()
-            c.execute(TransportAspenFlushAction.TYPE, new AspenFlushRequest(shardId),
-              ActionListener.wrap((r: AspenFlushResponse) => generation.trySuccess(r.generation): Unit,
-                (e: Exception) => generation.tryFailure(e): Unit))
-          generation.future)
+      val generation = Promise[Long]()
+      executeAsNode(TransportAspenFlushAction.TYPE, new AspenFlushRequest(shardId),
+        ActionListener.wrap((r: AspenFlushResponse) => generation.trySuccess(r.generation): Unit,
+          (e: Exception) => generation.tryFailure(e): Unit))
+      generation.future,
+    ask = (shardId, copy, answer) =>
+      executeAsNode(TransportAspenHoldBackAction.TYPE, new AspenHoldBackRequest(shardId, copy),
+        ActionListener.wrap((r: AspenHoldBackResponse) => answer(r.answer),
+          (e: Exception) =>
+            AspenPlugin.log.debug(s"$shardId: asking search copy $copy to be held back failed", e)
+            answer(HoldBackAnswer.Refuse(Duration.Zero)))),
+    wakePrimary = (shardId, copy) =>
+      val point = Promise[AspenPrimaryEngine.PublishedPoint]()
+      executeAsNode(TransportAspenWakeAction.TYPE,
+        new AspenWakeRequest(shardId, copy, TransportAspenWakeAction.Timeout),
+        ActionListener.wrap((r: AspenWakeResponse) => point.trySuccess(r.point): Unit,
+          (e: Exception) => point.tryFailure(e): Unit))
+      point.future)
+
+  /** Executes one of the plugin's own actions through the node client, without waiting, as the node's own and not as
+    * whatever request's context the calling thread carries (a user's search or refresh). Before `createComponents` has
+    * set the client, `listener` fails
+    */
+  private def executeAsNode[Request <: ActionRequest, Response <: ActionResponse]
+                           (action: ActionType[Response], request: Request, listener: ActionListener[Response]): Unit =
+    nodeClient match
+      case None =>
+        listener.onFailure(new IllegalStateException(s"no node client yet to send $request"))
+      case Some((c, threadContext)) =>
+        Using.resource(threadContext.stashContext()): _ =>
+          threadContext.markAsSystemContext()
+          c.execute(action, request, listener)
 
   /** The node's cluster service, set by `createComponents` */
   @volatile private var clusterService: Option[ClusterService] = None
@@ -323,8 +339,9 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     * hand-off (`TransportAspenPrimaryRelocationAction`), and making documents searchable on replicas for realtime term
     * vectors (`TransportAspenEnsureDocsSearchableAction`): Elasticsearch sends these actions but registers handlers for
     * them only in stateless mode. And the plugin's own: a primary's announcement of each point it publishes to its
-    * search replicas (`TransportAspenPublishedAction`), and a search replica's request that its primary flush
-    * (`TransportAspenFlushAction`)
+    * search replicas (`TransportAspenPublishedAction`), its ask to each to be held back while nobody searches
+    * (`TransportAspenHoldBackAction`), and a search replica's requests that its primary flush
+    * (`TransportAspenFlushAction`) or wake (`TransportAspenWakeAction`)
     */
   override def getActions: java.util.List[ActionHandler] =
     java.util.List.of(
@@ -332,7 +349,9 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
       new ActionHandler(StatelessPrimaryRelocationAction.TYPE, classOf[TransportAspenPrimaryRelocationAction]),
       new ActionHandler(EnsureDocsSearchableAction.TYPE, classOf[TransportAspenEnsureDocsSearchableAction]),
       new ActionHandler(TransportAspenPublishedAction.TYPE, classOf[TransportAspenPublishedAction]),
-      new ActionHandler(TransportAspenFlushAction.TYPE, classOf[TransportAspenFlushAction]))
+      new ActionHandler(TransportAspenFlushAction.TYPE, classOf[TransportAspenFlushAction]),
+      new ActionHandler(TransportAspenHoldBackAction.TYPE, classOf[TransportAspenHoldBackAction]),
+      new ActionHandler(TransportAspenWakeAction.TYPE, classOf[TransportAspenWakeAction]))
 
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =

@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import org.apache.lucene.index.Term
+import org.apache.lucene.search.TermQuery
 import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.index.IndexRequest
 import org.elasticsearch.action.support.WriteRequest
@@ -8,15 +10,19 @@ import org.elasticsearch.cluster.routing.ShardRouting
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.engine.Engine
+import org.elasticsearch.index.mapper.{IdFieldMapper, Uid}
 import org.elasticsearch.index.query.QueryBuilders
 import org.elasticsearch.index.shard.IndexShard
 import org.elasticsearch.indices.IndicesService
+import org.scalatest.Assertion
 import org.scalatest.matchers.should.Matchers.*
 
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 /** Operations the cluster suites share, on an Aspen index of `shards` shards and no replicas */
 object AspenClusterOps:
@@ -105,6 +111,76 @@ object AspenClusterOps:
   def shardOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): IndexShard =
     cluster.node(node).injector().getInstance(classOf[IndicesService]).indexServiceSafe(
       cluster.state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex).getShard(shard)
+
+  /** The running node holding `shard` */
+  def nodeOf(cluster: TestCluster, shard: ShardRouting): Int =
+    cluster.running.find(cluster.nodeId(_) == shard.currentNodeId)
+      .getOrElse(fail(s"$shard is on no running node"))
+
+  /** The nodes holding the replicas of `index`, one for each */
+  def replicaNodes(cluster: TestCluster, index: String): Seq[Int] =
+    shardsOf(cluster, index).filterNot(_.primary).map(nodeOf(cluster, _))
+
+  private def timeout = TestCluster.timeValue(TestCluster.Timeout)
+
+  /** How many documents with id `id` a search on node `node`'s copy of shard 0 finds */
+  def foundOn(cluster: TestCluster, node: Int, index: String, id: String): Long =
+    cluster.client(cluster.master).prepareSearch(index)
+      .setPreference(s"_shards:0|_only_nodes:${cluster.nodeId(node)}")
+      .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).get(timeout)
+      .getHits.getTotalHits.value()
+
+  def put(cluster: TestCluster, index: String, id: String,
+          refresh: WriteRequest.RefreshPolicy = WriteRequest.RefreshPolicy.NONE): Unit =
+    cluster.client(cluster.master).prepareIndex(index).setId(id).setSource("body", s"hello $id")
+      .setRefreshPolicy(refresh).get(timeout)
+
+  def setReplicas(cluster: TestCluster, index: String, replicas: Int): Unit =
+    cluster.client().admin().indices().prepareUpdateSettings(index)
+      .setSettings(Settings.builder().put("index.number_of_replicas", replicas)).get()
+    cluster.waitForGreen(index)
+
+  /** The running node holding `index`'s primary of shard 0 */
+  def primaryNode(cluster: TestCluster, index: String): Int =
+    shardsOf(cluster, index).find(_.primary).map(nodeOf(cluster, _)).get
+
+  /** Whether the reader of node `node`'s engine of `index`'s shard `shard` shows document `id`, read without a search
+    * (which would mark the shard searched, or wait for a refresh)
+    */
+  def shownByEngine(cluster: TestCluster, node: Int, index: String, id: String, shard: Int = 0): Boolean =
+    val engine = shardOn(cluster, node, index, shard).getEngineOrNull
+    Using.resource(engine.acquireSearcher("test", Engine.SearcherScope.EXTERNAL)): searcher =>
+      searcher.count(new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId(id)))) == 1
+
+  /** The search engine of node `node`'s replica of `index`'s shard `shard` */
+  def searchEngineOn(cluster: TestCluster, node: Int, index: String, shard: Int = 0): AspenSearchEngine =
+    shardOn(cluster, node, index, shard).getEngineOrNull match
+      case e: AspenSearchEngine => e
+      case other => fail(s"${cluster.nodeName(node)}'s copy of $index runs $other, not an AspenSearchEngine")
+
+  /** Counts the Aspen polls of node `node`'s replica of `index` from now on */
+  def countPolls(cluster: TestCluster, node: Int, index: String): AtomicInteger =
+    val polls = new AtomicInteger()
+    searchEngineOn(cluster, node, index).beforeAspenRefresh = () => polls.incrementAndGet(): Unit
+    polls
+
+  /** `index`'s primary node, once its copy is search-idle */
+  def idlePrimary(cluster: TestCluster, index: String): Int =
+    val primary = primaryNode(cluster, index)
+    eventually(30.seconds)(shardOn(cluster, primary, index).isSearchIdle) shouldBe true
+    primary
+
+  /** Writes `id` to a search-idle primary and checks that more than a refresh interval later (the shard's own, so at
+    * least one scheduled refresh has come) its engine still does not show it: its scheduled refreshes were skipped, so
+    * nothing was published
+    */
+  def putHeldBack(cluster: TestCluster, index: String, primary: Int, id: String): Assertion =
+    put(cluster, index, id)
+    val interval = shardOn(cluster, primary, index).indexSettings.getRefreshInterval
+    interval.millis should be > 0L
+    Thread.sleep(interval.millis + 1000)
+    shownByEngine(cluster, primary, index, id) shouldBe false
+    shardOn(cluster, primary, index).hasRefreshPending shouldBe true
 
   /** How many of `ids` `index` holds, after a refresh */
   def countIds(cluster: TestCluster, index: String, ids: Iterable[String]): Long =

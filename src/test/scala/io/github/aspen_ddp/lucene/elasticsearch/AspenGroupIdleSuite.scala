@@ -1,0 +1,329 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import org.elasticsearch.ExceptionsHelper
+import org.elasticsearch.action.{ActionFuture, ActionListenerResponseHandler}
+import org.elasticsearch.action.search.SearchResponse
+import org.elasticsearch.action.support.PlainActionFuture
+import org.elasticsearch.cluster.metadata.ProjectId
+import org.elasticsearch.cluster.routing.IndexRouting
+import org.elasticsearch.common.settings.Settings
+import org.elasticsearch.index.query.QueryBuilders
+import org.elasticsearch.index.shard.ShardNotInPrimaryModeException
+import org.elasticsearch.transport.{TransportRequestOptions, TransportResponseHandler, TransportService}
+
+import java.util.concurrent.ConcurrentLinkedQueue
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+
+/** Aspen shards going search-idle as a group, on a cluster of in-process nodes: while no copy of a shard is searched
+  * its primary publishes nothing, its search replicas being held back (`TransportAspenHoldBackAction`), and the next
+  * search on one wakes the primary first (`TransportAspenWakeAction`), so it finds every write at once, not
+  * eventually. Whatever fails between them costs refreshes or waiting, never a stale search. See
+  * docs/superpowers/specs/2026-12-25-group-wide-search-idling-design.md
+  *
+  * Indices refresh every 5 s, Aspen indices' default: an explicit interval would stop any copy from idling
+  */
+class AspenGroupIdleSuite extends AspenElasticsearchSuite:
+  import AspenClusterOps.*
+
+  private def timeout = TestCluster.timeValue(TestCluster.Timeout)
+
+  /** Aspen indices' default refresh interval */
+  private val Interval = 5.seconds
+
+  /** Settings of an index of one shard whose copies are search-idle a second after their last search */
+  private def idling(replicas: Int, extra: (String, String)*): Settings =
+    aspenIndex(1, Seq("index.number_of_replicas" -> replicas.toString, "index.search.idle.after" -> "1s") ++ extra*)
+
+  /** Leaves `index` unsearched until every replica is held: its primary asks them at the first scheduled refresh with
+    * something to refresh (a document `seed`), so skips the next. That refresh runs on while they answer, and the next
+    * is scheduled an interval after it ends, so this waits for its end too. Its primary's node and its replicas'
+    */
+  private def awaitHeld(cluster: TestCluster, index: String): (Int, Seq[Int]) =
+    val primary = idlePrimary(cluster, index)
+    val replicas = replicaNodes(cluster, index)
+    eventually(30.seconds)(replicas.forall(shardOn(cluster, _, index).isSearchIdle)) shouldBe true
+    put(cluster, index, "seed")
+    eventually(30.seconds)(replicas.forall: node =>
+      searchEngineOn(cluster, node, index).held && shardOn(cluster, node, index).hasRefreshPending) shouldBe true
+    eventually(30.seconds)(shownByEngine(cluster, primary, index, "seed")) shouldBe true
+    (primary, replicas)
+
+  /** Starts a search for document `id` on node `node`'s copy, as `foundOn` runs it */
+  private def startSearch(cluster: TestCluster, node: Int, index: String, id: String): ActionFuture[SearchResponse] =
+    cluster.client(cluster.master).prepareSearch(index)
+      .setPreference(s"_shards:0|_only_nodes:${cluster.nodeId(node)}")
+      .setQuery(QueryBuilders.idsQuery().addIds(id)).setSize(0).setTrackTotalHits(true).execute()
+
+  private def hits(search: ActionFuture[SearchResponse]): Long =
+    search.actionGet(timeout).getHits.getTotalHits.value()
+
+  /** Runs `body` while node `node`'s copy of `index` is searched every 200 ms, once a first search is done */
+  private def searching[T](cluster: TestCluster, node: Int, index: String)(body: => T): T =
+    val failures = new ConcurrentLinkedQueue[Throwable]()
+    foundOn(cluster, node, index, "none") shouldBe 0
+    @volatile var running = true
+    val searcher = new Thread((() =>
+      while running do
+        try foundOn(cluster, node, index, "none")
+        catch case e: Exception => failures.add(e)
+        Thread.sleep(200)): Runnable, s"searcher-$index")
+    searcher.start()
+    val res =
+      try body
+      finally
+        running = false
+        searcher.join(TestCluster.Timeout.toMillis * 2)
+    failures.asScala.toSeq shouldBe empty
+    res
+
+  atest("with one replica unsearched, the primary holds writes back; the replica's next search finds them"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      foundOn(cluster, replicas.head, "aspen", "a") shouldBe 1
+
+  atest("with two replicas likewise, and each finds them"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", idling(2))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      replicas should have size 2
+      putHeldBack(cluster, "aspen", primary, "a")
+      for node <- replicas do
+        withClue(s"${cluster.nodeName(node)}: "):
+          foundOn(cluster, node, "aspen", "a") shouldBe 1
+      succeed
+
+  atest("one searched replica of two keeps the primary refreshing"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", idling(2))
+      val primary = idlePrimary(cluster, "aspen")
+      searching(cluster, replicaNodes(cluster, "aspen").head, "aspen"):
+        // More than one: the scheduled refresh that first asks the replicas runs whatever they answer
+        for i <- 0 until 3 do
+          withClue(s"a$i: "):
+            put(cluster, "aspen", s"a$i")
+            eventually(Interval * 2)(shownByEngine(cluster, primary, "aspen", s"a$i")) shouldBe true
+        succeed
+
+  atest("a searched primary asks nobody"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val primary = primaryNode(cluster, "aspen")
+      val replica = replicaNodes(cluster, "aspen").head
+      searching(cluster, primary, "aspen"):
+        val end = (Interval * 2).fromNow
+        var i = 0
+        while end.hasTimeLeft() do
+          put(cluster, "aspen", s"a$i")
+          i += 1
+          searchEngineOn(cluster, replica, "aspen").held shouldBe false
+          Thread.sleep(200)
+        // It did refresh, so could have asked
+        shownByEngine(cluster, primary, "aspen", "a0") shouldBe true
+
+  atest("can_match does not skip a held replica"):
+    withAspenCluster(2): cluster =>
+      // Two shards: Elasticsearch runs the can_match phase only on more shards than the pre-filter size, at least 1. A
+      // date: the only field type whose range queries it checks against the values a shard shows
+      cluster.client(cluster.master).admin().indices().prepareCreate("aspen")
+        .setSettings(aspenIndex(2, "index.number_of_replicas" -> "1", "index.search.idle.after" -> "1s"))
+        .setMapping("at", "type=date,format=epoch_millis").get(timeout)
+      cluster.waitForGreen("aspen")
+      val client = cluster.client(cluster.master)
+      def index(id: String, at: Long): Unit =
+        client.prepareIndex("aspen").setId(id).setSource("at", at).get(timeout)
+      val copies = shardsOf(cluster, "aspen")
+      eventually(30.seconds)(copies.forall(c => shardOn(cluster, nodeOf(cluster, c), "aspen", c.id).isSearchIdle))
+        .shouldBe(true)
+      for i <- 0 until 20 do index(s"seed-$i", i)
+      eventually(30.seconds)(copies.filterNot(_.primary).forall: c =>
+        val node = nodeOf(cluster, c)
+        searchEngineOn(cluster, node, "aspen", c.id).held && shardOn(cluster, node, "aspen", c.id).hasRefreshPending)
+        .shouldBe(true)
+      // The refreshes that asked have ended (see `awaitHeld`)
+      eventually(30.seconds)(copies.filter(_.primary).forall: c =>
+        !shardOn(cluster, nodeOf(cluster, c), "aspen", c.id).getEngineOrNull.refreshNeeded()) shouldBe true
+      index("beyond", 1000)
+      Thread.sleep(Interval.toMillis + 1000)
+      val shard = IndexRouting.fromIndexMetadata(
+        cluster.state().metadata.getProject(ProjectId.DEFAULT).index("aspen")).getShard("beyond", null)
+      def node(primary: Boolean): Int =
+        nodeOf(cluster, copies.find(c => c.id == shard && c.primary == primary).get)
+      shownByEngine(cluster, node(primary = true), "aspen", "beyond", shard) shouldBe false
+      // On two nodes, this one has the replica of the document's shard and one copy of the other
+      def atLeast(at: Long): SearchResponse =
+        client.prepareSearch("aspen").setPreference(s"_only_nodes:${cluster.nodeId(node(primary = false))}")
+          .setPreFilterShardSize(1).setQuery(QueryBuilders.rangeQuery("at").gte(at)).setTrackTotalHits(true)
+          .get(timeout)
+      atLeast(500).getHits.getTotalHits.value() shouldBe 1
+      // The phase does run, and skips shards that show everything and hold nothing matching
+      atLeast(5000).getSkippedShards shouldBe 2
+
+  atest("an explicit _refresh of a held group, then more writes: the next search finds them"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      put(cluster, "aspen", "a")
+      cluster.client(cluster.master).admin().indices().prepareRefresh("aspen").get(timeout).getFailedShards shouldBe 0
+      shownByEngine(cluster, replicas.head, "aspen", "a") shouldBe true
+      putHeldBack(cluster, "aspen", primary, "b")
+      foundOn(cluster, replicas.head, "aspen", "b") shouldBe 1
+
+  atest("asks failing: the primary keeps refreshing"):
+    withAspenCluster(2): cluster =>
+      // Its own name: `failing` is shared by every cluster of the test run
+      val index = "aspen-asks-failing"
+      TransportAspenHoldBackAction.failing.add(index)
+      try
+        create(cluster, index, idling(1))
+        val primary = idlePrimary(cluster, index)
+        // More than one: the scheduled refresh that first asks runs whatever is answered
+        for i <- 0 until 3 do
+          withClue(s"a$i: "):
+            put(cluster, index, s"a$i")
+            eventually(Interval * 2)(shownByEngine(cluster, primary, index, s"a$i")) shouldBe true
+        searchEngineOn(cluster, replicaNodes(cluster, index).head, index).held shouldBe false
+      finally TransportAspenHoldBackAction.failing.remove(index)
+
+  atest("wakes failing: a search waits, and finds the writes once they succeed"):
+    withAspenCluster(2): cluster =>
+      val index = "aspen-wakes-failing"
+      create(cluster, index, idling(1))
+      val (primary, replicas) = awaitHeld(cluster, index)
+      putHeldBack(cluster, index, primary, "a")
+      TransportAspenWakeAction.failing.add(index)
+      try
+        val search = startSearch(cluster, replicas.head, index, "a")
+        Thread.sleep(3000)
+        search.isDone shouldBe false
+        TransportAspenWakeAction.failing.remove(index)
+        eventually(10.seconds)(search.isDone) shouldBe true
+        hits(search) shouldBe 1
+      finally TransportAspenWakeAction.failing.remove(index)
+
+  atest("an inactive replica does not poll on an announcement"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1, "index.aspen.replica_fallback_poll_interval" -> "1h"))
+      val replica = replicaNodes(cluster, "aspen").head
+      val shard = shardOn(cluster, replica, "aspen")
+      eventually(30.seconds)(shard.isSearchIdle) shouldBe true
+      shard.flushOnIdle(0)
+      shard.isActive shouldBe true
+      val polls = countPolls(cluster, replica, "aspen")
+      put(cluster, "aspen", "a")
+      cluster.client(cluster.master).admin().indices().prepareFlush("aspen").get(timeout).getFailedShards shouldBe 0
+      eventually(10.seconds)(searchEngineOn(cluster, replica, "aspen").announcementUnshown) shouldBe true
+      Thread.sleep(2000)
+      polls.get shouldBe 0
+
+  atest("a node refuses an ask for a copy it does not hold, and a wake of a primary it does not hold"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val replica = replicaNodes(cluster, "aspen").head
+      val shard = shardOn(cluster, replica, "aspen")
+      eventually(30.seconds)(shard.isSearchIdle) shouldBe true
+      val transport = cluster.node(replica).injector().getInstance(classOf[TransportService])
+      val asked = new PlainActionFuture[AspenHoldBackResponse]()
+      transport.sendRequest(transport.getLocalNode, TransportAspenHoldBackAction.NodeName,
+        new AspenHoldBackRequest(shard.shardId, "another-copy"), TransportRequestOptions.EMPTY,
+        new ActionListenerResponseHandler[AspenHoldBackResponse](asked, in => new AspenHoldBackResponse(in),
+          TransportResponseHandler.TRANSPORT_WORKER))
+      asked.actionGet(timeout).answer shouldBe HoldBackAnswer.Refuse(Duration.Zero)
+      searchEngineOn(cluster, replica, "aspen").held shouldBe false
+      val woken = new PlainActionFuture[AspenWakeResponse]()
+      transport.sendRequest(transport.getLocalNode, TransportAspenWakeAction.NodeName,
+        new AspenWakeRequest(shard.shardId, shard.routingEntry.allocationId.getId, timeout),
+        TransportRequestOptions.EMPTY,
+        new ActionListenerResponseHandler[AspenWakeResponse](woken, in => new AspenWakeResponse(in),
+          TransportResponseHandler.TRANSPORT_WORKER))
+      ExceptionsHelper.unwrapCause(intercept[Exception](woken.actionGet(timeout))) shouldBe
+        a[ShardNotInPrimaryModeException]
+
+  atest("a separated index idles, and its replica's search finds the writes"):
+    val copies = Seq("index", "index", "search")
+    withAspenCluster(3, nodeSettings = i => Settings.builder().put("aspen.node.copies", copies(i)).build()): cluster =>
+      create(cluster, "aspen", aspenIndex(1, "index.aspen.primary_searchable" -> "false",
+        "index.search.idle.after" -> "1s"))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      replicas shouldBe Seq(2)
+      putHeldBack(cluster, "aspen", primary, "a")
+      foundOn(cluster, 2, "aspen", "a") shouldBe 1
+
+  atest("the primary relocated from an idle group: a search finds the writes"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      val target = cluster.running.find(n => n != primary && n != replicas.head).get
+      move(cluster, "aspen", 0, primary, target)
+      waitForSettled(cluster, "aspen")
+      primaryNode(cluster, "aspen") shouldBe target
+      put(cluster, "aspen", "b")
+      foundOn(cluster, replicas.head, "aspen", "a") shouldBe 1
+      foundOn(cluster, replicas.head, "aspen", "b") shouldBe 1
+
+  atest("Review Focus 1: the primary's node lost while the group idles: a search finds every acknowledged write"):
+    withAspenCluster(3): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, _) = awaitHeld(cluster, "aspen")
+      put(cluster, "aspen", "a")
+      putHeldBack(cluster, "aspen", primary, "b")
+      cluster.crashNode(primary)
+      waitForSettled(cluster, "aspen")
+      primaryNode(cluster, "aspen") should not be primary
+      val replica = replicaNodes(cluster, "aspen").head
+      for id <- Seq("seed", "a", "b") do
+        withClue(s"$id: "):
+          foundOn(cluster, replica, "aspen", id) shouldBe 1
+      succeed
+
+  atest("Review Focus 2: ten searches at once on a held replica all find the writes"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      val searches = Seq.fill(10)(startSearch(cluster, replicas.head, "aspen", "a"))
+      searches.map(hits) shouldBe Seq.fill(10)(1L)
+
+  atest("Review Focus 3: deleting an index whose replica's wake keeps failing completes"):
+    withAspenCluster(2): cluster =>
+      val index = "aspen-wakes-failing-deleted"
+      create(cluster, index, idling(1))
+      val (primary, replicas) = awaitHeld(cluster, index)
+      putHeldBack(cluster, index, primary, "a")
+      TransportAspenWakeAction.failing.add(index)
+      try
+        val search = startSearch(cluster, replicas.head, index, "a")
+        Thread.sleep(1500)
+        search.isDone shouldBe false
+        cluster.client(cluster.master).admin().indices().prepareDelete(index).get(timeout).isAcknowledged shouldBe true
+        // Failed or not, it ends
+        Try(search.actionGet(timeout))
+        search.isDone shouldBe true
+      finally TransportAspenWakeAction.failing.remove(index)
+
+  atest("Review Focus 4: an explicit refresh interval set on an idle group resumes its refreshes"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", idling(1))
+      val (primary, replicas) = awaitHeld(cluster, "aspen")
+      putHeldBack(cluster, "aspen", primary, "a")
+      cluster.client(cluster.master).admin().indices().prepareUpdateSettings("aspen")
+        .setSettings(Settings.builder().put("index.refresh_interval", "1s")).get(timeout)
+      eventually(10.seconds)(shownByEngine(cluster, replicas.head, "aspen", "a")) shouldBe true
+      // And they go on, unsearched
+      put(cluster, "aspen", "b")
+      eventually(10.seconds)(shownByEngine(cluster, replicas.head, "aspen", "b")) shouldBe true
+
+  atest("Review Focus 5: with index.search.idle.after 0, each search finds what was written before it"):
+    withAspenCluster(2): cluster =>
+      create(cluster, "aspen", aspenIndex(1, "index.number_of_replicas" -> "1", "index.search.idle.after" -> "0"))
+      val replica = replicaNodes(cluster, "aspen").head
+      for i <- 0 until 5 do
+        withClue(s"a$i: "):
+          put(cluster, "aspen", s"a$i")
+          Thread.sleep(Interval.toMillis + 1000)
+          foundOn(cluster, replica, "aspen", s"a$i") shouldBe 1
+      succeed
