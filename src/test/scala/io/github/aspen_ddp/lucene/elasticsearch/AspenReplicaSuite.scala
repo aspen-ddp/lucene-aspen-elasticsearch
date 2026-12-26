@@ -251,23 +251,62 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
 
   atest("Review Focus 4: a search-idle replica shows documents indexed meanwhile on its next search"):
     withAspenCluster(3): cluster =>
-      create(cluster, "aspen", aspen(1, "index.search.idle.after" -> "1s"))
-      val node = replicaNodes(cluster, "aspen").head
-      foundOn(cluster, node, "aspen", "a") shouldBe 0
-      // Every copy goes search-idle: nothing searches either for over a second. The replica's scheduled refreshes
-      // (polls) are skipped from then on, so only its next search makes it poll
-      val primary = primaryNode(cluster, "aspen")
-      eventually(30.seconds)(shardOn(cluster, node, "aspen").isSearchIdle
-        && shardOn(cluster, primary, "aspen").isSearchIdle) shouldBe true
-      put(cluster, "aspen", "a")
-      // A flush publishes it, where the idle primary's scheduled refreshes need not (`AspenGroupIdleSuite`). The
-      // announcement has the replica record a pending refresh at once, sooner than its own scheduled refresh would (the
-      // default interval, 5 s), and not poll
-      cluster.client(cluster.master).admin().indices().prepareFlush("aspen").get(timeout)
-      eventually(2.seconds)(shardOn(cluster, node, "aspen").hasRefreshPending) shouldBe true
-      shownByEngine(cluster, node, "aspen", "a") shouldBe false
-      shardOn(cluster, node, "aspen").isSearchIdle shouldBe true
-      foundOn(cluster, node, "aspen", "a") shouldBe 1
+      // An idle replica records a refresh pending, which its next search waits for, when a point is announced, but also
+      // at its own scheduled refresh, or its primary's, which asks it to be held back. To show that the announcement
+      // is enough: asks fail (an index name of its own: `failing` is shared by every cluster of the test run), and a
+      // round counts only if the refresh is pending before the replica's next scheduled refresh can have come
+      val index = "aspen-idle-announced"
+      TransportAspenHoldBackAction.failing.add(index)
+      try
+        create(cluster, index, aspen(1, "index.search.idle.after" -> "1s"))
+        val node = replicaNodes(cluster, index).head
+        val shard = shardOn(cluster, node, index)
+        val interval = shard.indexSettings.getRefreshInterval.nanos
+
+        /** Searches the replica, which shows it everything announced and leaves nothing pending, then waits until it is
+          * idle again; whether nothing is pending still
+          */
+        def cleared(): Boolean =
+          foundOn(cluster, node, index, "none") shouldBe 0
+          eventually(30.seconds)(shard.isSearchIdle) shouldBe true
+          !shard.hasRefreshPending
+
+        /** Waits for a scheduled refresh of the replica, idle and with nothing pending: held, it needs a refresh, so
+          * records one pending. A time before that refresh recorded it: the next comes an interval after it ends
+          */
+        def awaitScheduledRefresh(): Long =
+          var before = System.nanoTime()
+          searchEngineOn(cluster, node, index).holdBack(shard.routingEntry.allocationId.getId) should not be empty
+          def recorded(): Boolean =
+            val now = System.nanoTime()
+            val pending = shard.hasRefreshPending
+            if !pending then before = now
+            pending
+          eventually(30.seconds)(recorded()) shouldBe true
+          before
+
+        /** Whether the announcement of `id`'s point recorded a refresh pending before the replica's next scheduled
+          * refresh; if so, checks that the replica polled nothing until its next search, which finds `id`
+          */
+        def recordedByAnnouncement(id: String): Boolean = cleared() && {
+          val refreshed = awaitScheduledRefresh()
+          // The search wakes the primary, which ends the hold
+          val clear = cleared()
+          put(cluster, index, id)
+          // A flush publishes, whatever the primary's scheduled refreshes do
+          cluster.client(cluster.master).admin().indices().prepareFlush(index).get(timeout)
+          val left = (interval - (System.nanoTime() - refreshed)).max(0L).nanos
+          val inTime = eventually(left)(shard.hasRefreshPending) && System.nanoTime() - refreshed < interval
+          if clear && inTime then
+            shownByEngine(cluster, node, index, id) shouldBe false
+            shard.isSearchIdle shouldBe true
+            foundOn(cluster, node, index, id) shouldBe 1
+          clear && inTime
+        }
+
+        // The first round, unless the machine stalls for seconds: such a round shows nothing, so another is made
+        (0 until 10).exists(i => recordedByAnnouncement(s"a$i")) shouldBe true
+      finally TransportAspenHoldBackAction.failing.remove(index)
 
   /** Settings of the announcement tests: a 1 s refresh interval, and a fallback poll so far off that within a test
     * only an announcement (or a search) can make the replica poll
@@ -303,8 +342,8 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
         "index.search.idle.after" -> "1s"))
       val replica = replicaNodes(cluster, "aspen").head
       val polls = countPolls(cluster, replica, "aspen")
-      // The replica's own scheduled refresh would also record the pending refresh within 5 s, so this test does not
-      // show the handler records it at once: "Review Focus 4" does, waiting less than that
+      // The replica's own scheduled refresh, or an ask of its primary's, may record the pending refresh too, so this
+      // test does not show that the announcement does: "Review Focus 4" does, ruling both out
       eventually(30.seconds)(shardOn(cluster, replica, "aspen").isSearchIdle) shouldBe true
       polls.set(0)
       put(cluster, "aspen", "a")

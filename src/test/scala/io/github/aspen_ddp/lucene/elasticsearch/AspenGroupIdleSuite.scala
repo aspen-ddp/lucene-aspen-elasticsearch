@@ -321,9 +321,19 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", aspenIndex(1, "index.number_of_replicas" -> "1", "index.search.idle.after" -> "0"))
       val replica = replicaNodes(cluster, "aspen").head
+      val shard = shardOn(cluster, replica, "aspen")
+      val engine = searchEngineOn(cluster, replica, "aspen")
+      // Why the replica's next search is to wait for something: it is held, or was told of a point it does not show. A
+      // refresh pending with neither could only be left over from an earlier round
+      def behind: Boolean = engine.held || engine.announcementUnshown
       for i <- 0 until 5 do
         withClue(s"a$i: "):
+          // Nothing is left of the round before (a search clears it), so what is pending next comes from this write
+          eventually(30.seconds):
+            foundOn(cluster, replica, "aspen", "none") == 0 && !shard.hasRefreshPending && !behind
+          .shouldBe(true)
           put(cluster, "aspen", s"a$i")
-          Thread.sleep(Interval.toMillis + 1000)
+          // The primary's next scheduled refresh asks the replica to be held back, and publishes
+          eventually(30.seconds)(shard.hasRefreshPending && behind) shouldBe true
           foundOn(cluster, replica, "aspen", s"a$i") shouldBe 1
       succeed
