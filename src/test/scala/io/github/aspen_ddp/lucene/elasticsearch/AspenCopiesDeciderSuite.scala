@@ -84,3 +84,21 @@ class AspenCopiesDeciderSuite extends AnyFunSuite:
   test("every node takes every copy of an index that is not separated"):
     for md <- others; (copies, _, _) <- table; primary <- Seq(true, false); (q, d) <- decisions(md, primary, copies) do
       assert(d.`type` != Decision.Type.NO, s"$q, ${md.getIndex.getName}, primary $primary, $copies")
+
+  test("a separated index's primary recovering from local shards (a shrink's) may start on a search node, not stay"):
+    val decider = AspenCopiesDecider()
+    val node = allocation.routingNodes.node(nodeId(Some("search")))
+    def primary(source: RecoverySource): ShardRouting =
+      ShardRouting.newUnassigned(new ShardId(separated.getIndex, 0), true, source,
+        new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "test"), AspenRoleStrategy.newEmptyRole(0, separated),
+        RecoveryPriority.UNASSIGNED_EXPECTED)
+    val shrunk = primary(RecoverySource.LocalShardsRecoverySource.INSTANCE)
+    assert(decider.canAllocate(shrunk, node, allocation).`type` != Decision.Type.NO)
+    val initializing = shrunk.initialize(node.nodeId, null, 0L)
+    assert(decider.canRemain(separated, initializing, node, allocation).`type` == Decision.Type.NO)
+    val started = initializing.moveToStarted(0L)
+    assert(decider.canRemain(separated, started, node, allocation).`type` == Decision.Type.NO)
+    assert(decider.canAllocate(started, node, allocation).`type` == Decision.Type.NO)
+    for source <- Seq(RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+        RecoverySource.ExistingStoreRecoverySource.INSTANCE) do
+      assert(decider.canAllocate(primary(source), node, allocation).`type` == Decision.Type.NO, source)
