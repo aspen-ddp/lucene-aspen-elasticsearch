@@ -12,6 +12,7 @@ import org.elasticsearch.index.shard.ShardNotInPrimaryModeException
 import org.elasticsearch.transport.{TransportRequestOptions, TransportResponseHandler, TransportService}
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import scala.concurrent.Promise
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -50,10 +51,10 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     eventually(30.seconds)(shownByEngine(cluster, primary, index, "seed")) shouldBe true
     (primary, replicas)
 
-  /** How many wakes node `node` has answered, as the node of their primary, for every index of the cluster */
-  private def wakesAnswered(cluster: TestCluster, node: Int): Long =
+  /** How many wakes node `node` has received, as the node of their primary, for every index of the cluster */
+  private def wakesReceived(cluster: TestCluster, node: Int): Long =
     cluster.node(node).injector().getInstance(classOf[TransportService])
-      .getRequestHandler(TransportAspenWakeAction.NodeName).getStats.responseCount
+      .getRequestHandler(TransportAspenWakeAction.NodeName).getStats.requestCount
 
   /** The node of `index`'s one replica that is on none of `before` */
   private def addedReplica(cluster: TestCluster, index: String, before: Seq[Int]): Int =
@@ -121,6 +122,9 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
       val primary = primaryNode(cluster, "aspen")
       val replica = replicaNodes(cluster, "aspen").head
       searching(cluster, primary, "aspen"):
+        awaitNotHeld(cluster, replica, "aspen")
+        // Idle again, so that it would consent if it were asked
+        eventually(30.seconds)(shardOn(cluster, replica, "aspen").isSearchIdle) shouldBe true
         val end = (Interval * 2).fromNow
         var i = 0
         while end.hasTimeLeft() do
@@ -186,6 +190,7 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
       TransportAspenHoldBackAction.failing.add(index)
       try
         create(cluster, index, idling(1))
+        awaitNotHeld(cluster, replicaNodes(cluster, index).head, index)
         val primary = idlePrimary(cluster, index)
         // More than one: the scheduled refresh that first asks runs whatever is answered
         for i <- 0 until 3 do
@@ -213,26 +218,50 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
 
   atest("a second replica of an idle group finds the held-back writes at its first search"):
     withAspenCluster(3): cluster =>
-      create(cluster, "aspen", idling(1))
-      val (primary, replicas) = awaitHeld(cluster, "aspen")
-      putHeldBack(cluster, "aspen", primary, "a")
-      val written = shardOn(cluster, primary, "aspen").seqNoStats.getMaxSeqNo
+      // Its own name: `withheld` is shared by every cluster of the test run
+      val index = "aspen-recovery-wake-withheld"
+      create(cluster, index, idling(1))
+      val (primary, replicas) = awaitHeld(cluster, index)
+      putHeldBack(cluster, index, primary, "a")
+      val written = shardOn(cluster, primary, index).seqNoStats.getMaxSeqNo
       // The first replica's recovery woke the primary too
-      val before = wakesAnswered(cluster, primary)
-      // The new replica's directory cannot open, so neither can its engine, until its wake was answered: the primary's
-      // next scheduled refresh, which publishes the write too as this copy has not consented, proves nothing
-      val gate = TestAspenSystems.holdOpens(cluster.systemId.get)
+      val before = wakesReceived(cluster, primary)
+      val released = Promise[Unit]()
+      TransportAspenWakeAction.withheld.put(index, released.future)
       try
-        requestReplicas(cluster, "aspen", 2)
-        eventually(15.seconds)(wakesAnswered(cluster, primary) == before + 1) shouldBe true
-        shownByEngine(cluster, primary, "aspen", "a") shouldBe true
-      finally gate.release()
-      cluster.waitForGreen("aspen")
-      val added = addedReplica(cluster, "aspen", replicas)
-      val engine = searchEngineOn(cluster, added, "aspen")
-      engine.getMaxSeqNo shouldBe written
-      engine.held shouldBe false
-      foundOn(cluster, added, "aspen", "a") shouldBe 1
+        requestReplicas(cluster, index, 2)
+        eventually(15.seconds)(wakesReceived(cluster, primary) == before + 1) shouldBe true
+        val added = addedReplica(cluster, index, replicas)
+        // The engine opens only once the wake is answered, so on what the wake published. That it shows the write would
+        // not prove it: the primary's next scheduled refresh publishes it too, as this copy has not consented
+        eventually(2.seconds)(shardOn(cluster, added, index).getEngineOrNull != null) shouldBe false
+        released.success(())
+        cluster.waitForGreen(index)
+        val engine = searchEngineOn(cluster, added, index)
+        engine.getMaxSeqNo shouldBe written
+        engine.held shouldBe false
+        foundOn(cluster, added, index, "a") shouldBe 1
+      finally
+        TransportAspenWakeAction.withheld.remove(index)
+        released.trySuccess(())
+
+  atest("a replica recovers though its wake is never answered, and starts held"):
+    withAspenCluster(3): cluster =>
+      val index = "aspen-recovery-wake-unanswered"
+      create(cluster, index, idling(1))
+      val (primary, replicas) = awaitHeld(cluster, index)
+      val before = wakesReceived(cluster, primary)
+      val released = Promise[Unit]()
+      TransportAspenWakeAction.withheld.put(index, released.future)
+      try
+        requestReplicas(cluster, index, 2)
+        cluster.waitForGreen(index, 30.seconds)
+        // It was received, and nothing answered it: the recovery went on at its timeout
+        wakesReceived(cluster, primary) should be > before
+        searchEngineOn(cluster, addedReplica(cluster, index, replicas), index).held shouldBe true
+      finally
+        TransportAspenWakeAction.withheld.remove(index)
+        released.trySuccess(())
 
   atest("a replica recovers though its wake fails, and catches up"):
     withAspenCluster(3): cluster =>
@@ -279,6 +308,7 @@ class AspenGroupIdleSuite extends AspenElasticsearchSuite:
     withAspenCluster(2): cluster =>
       create(cluster, "aspen", idling(1))
       val replica = replicaNodes(cluster, "aspen").head
+      awaitNotHeld(cluster, replica, "aspen")
       val shard = shardOn(cluster, replica, "aspen")
       eventually(30.seconds)(shard.isSearchIdle) shouldBe true
       val transport = cluster.node(replica).injector().getInstance(classOf[TransportService])

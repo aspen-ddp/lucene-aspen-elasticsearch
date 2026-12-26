@@ -16,6 +16,9 @@ import org.elasticsearch.threadpool.ThreadPool
 import org.elasticsearch.transport.{TransportChannel, TransportRequestOptions, TransportResponseHandler,
   TransportService}
 
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
+
 /** Asks for `shardId`'s primary to be woken for its search copy `allocationId`, waiting up to `timeout` for it */
 final class AspenWakeRequest(val shardId: ShardId, val allocationId: String, val timeout: TimeValue)
     extends ActionRequest:
@@ -64,7 +67,12 @@ final class TransportAspenWakeAction @Inject() (transportService: TransportServi
   transportService.registerRequestHandler(TransportAspenWakeAction.NodeName,
     transportService.getThreadPool.executor(ThreadPool.Names.REFRESH), (in: StreamInput) => new AspenWakeRequest(in),
     (request: AspenWakeRequest, channel: TransportChannel, _: Task) =>
-      ActionListener.completeWith(new ChannelActionListener[AspenWakeResponse](channel), () => wake(request)))
+      val answering = new ChannelActionListener[AspenWakeResponse](channel)
+      val woken = Try(wake(request))
+      def answer(): Unit = ActionListener.completeWith(answering, () => woken.get)
+      Option(TransportAspenWakeAction.withheld.get(request.shardId.getIndexName)) match
+        case None => answer()
+        case Some(released) => released.onComplete(_ => answer())(using ExecutionContext.parasitic))
 
   override protected def doExecute(task: Task, request: AspenWakeRequest,
                                    listener: ActionListener[AspenWakeResponse]): Unit =
@@ -102,3 +110,7 @@ object TransportAspenWakeAction:
 
   /** Tests: names of indices whose wakes fail on the search copy's node */
   val failing: java.util.Set[String] = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+
+  /** Tests: by index name, what the answers of wakes already done on the primary's node wait for, holding no thread */
+  val withheld: java.util.Map[String, Future[Unit]] =
+    new java.util.concurrent.ConcurrentHashMap[String, Future[Unit]]()

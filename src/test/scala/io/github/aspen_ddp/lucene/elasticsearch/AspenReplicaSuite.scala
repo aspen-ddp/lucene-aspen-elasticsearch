@@ -262,6 +262,8 @@ class AspenReplicaSuite extends AspenElasticsearchSuite:
         val node = replicaNodes(cluster, index).head
         val shard = shardOn(cluster, node, index)
         val interval = shard.indexSettings.getRefreshInterval.nanos
+        // No wake left over from its recovery is under way, during which `holdBack` refuses
+        awaitNotHeld(cluster, node, index)
 
         /** Searches the replica, which shows it everything announced and leaves nothing pending, then waits until it is
           * idle again; whether nothing is pending still

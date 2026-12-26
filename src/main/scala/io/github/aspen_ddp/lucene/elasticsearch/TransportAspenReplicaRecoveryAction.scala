@@ -14,6 +14,8 @@ import org.elasticsearch.tasks.Task
 import org.elasticsearch.threadpool.ThreadPool
 import org.elasticsearch.transport.TransportService
 
+import scala.util.control.NonFatal
+
 /** Recovers a search replica of an Aspen index (a copy not promotable to primary, `AspenRoleStrategy`) by opening its
   * engine, which reads the primary's Aspen index in place: Elasticsearch's peer recovery runs this action, on the
   * target node, for every unpromotable copy, a first recovery and a relocation alike. It copies nothing and never
@@ -83,8 +85,9 @@ final class TransportAspenReplicaRecoveryAction @Inject() (transportService: Tra
   /** Wakes `shard`'s primary for this copy, `allocationId` (`TransportAspenWakeAction`), so that it publishes what it
     * held back while nobody searched, waiting up to `WakeTimeout` but holding no thread. Completes `listener` on the
     * generic pool, in the caller's context, with whether what is published is fresh: false if the wake failed (logged
-    * at debug), which is never a failure of `listener`. True at once for an index with an explicit refresh interval,
-    * whose primary refreshes on schedule even when idle
+    * at debug), however it failed, which is never a failure of `listener`. True at once for an index with an explicit
+    * refresh interval, whose primary refreshes on schedule even when idle. A closed index's copy sends a wake too, which
+    * its primary's node refuses at once, having no `AspenPrimaryEngine`: false, and there is nothing to hold back
     */
   private def wakePrimary(shard: IndexShard, allocationId: String, listener: ActionListener[Boolean]): Unit =
     if shard.indexSettings.isExplicitRefresh then
@@ -92,11 +95,16 @@ final class TransportAspenReplicaRecoveryAction @Inject() (transportService: Tra
     else
       val resumed = ContextPreservingActionListener.wrapPreservingContext(
         new ThreadedActionListener[Boolean](threadPool.generic(), listener), threadPool.getThreadContext)
-      val woken = resumed.map((_: AspenWakeResponse) => true).delegateResponse: (_, e) =>
-        log.debug(s"${shard.shardId}: waking the primary before recovering copy $allocationId failed", e)
-        resumed.onResponse(false)
-      AspenPlugin.executeAsNode(client, threadPool.getThreadContext, TransportAspenWakeAction.TYPE,
-        new AspenWakeRequest(shard.shardId, allocationId, WakeTimeout), woken)
+      // Once: a call that throws may have completed it already
+      val woken = ActionListener.notifyOnce(
+        resumed.map((_: AspenWakeResponse) => true).delegateResponse: (_, e) =>
+          log.debug(s"${shard.shardId}: waking the primary before recovering copy $allocationId failed", e)
+          resumed.onResponse(false))
+      try
+        AspenPlugin.executeAsNode(client, threadPool.getThreadContext, TransportAspenWakeAction.TYPE,
+          new AspenWakeRequest(shard.shardId, allocationId, WakeTimeout), woken)
+      catch
+        case NonFatal(e) => woken.onFailure(new IllegalStateException("the wake could not be sent", e))
 
   /** Marks the engine just opened held, its primary not woken. An engine of another kind (a closed index's) is left */
   private def holdBack(shard: IndexShard, allocationId: String): Unit =

@@ -167,6 +167,15 @@ object AspenClusterOps:
       case e: AspenSearchEngine => e
       case other => fail(s"${cluster.nodeName(node)}'s copy of $index runs $other, not an AspenSearchEngine")
 
+  /** Searches node `node`'s replica of `index` until its engine is not held. A new index's replica may start held: its
+    * recovery's wake fails if the primary's node, or its own, has yet to apply the cluster state that starts the
+    * primary. Unsearched, it would stay so; searched, it wakes the primary. The replica is not search-idle after this
+    */
+  def awaitNotHeld(cluster: TestCluster, node: Int, index: String): Assertion =
+    eventually(30.seconds):
+      foundOn(cluster, node, index, "none") == 0 && !searchEngineOn(cluster, node, index).held
+    .shouldBe(true)
+
   /** Counts the Aspen polls of node `node`'s replica of `index` from now on */
   def countPolls(cluster: TestCluster, node: Int, index: String): AtomicInteger =
     val polls = new AtomicInteger()
