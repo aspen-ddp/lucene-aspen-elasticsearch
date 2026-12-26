@@ -664,6 +664,62 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
       count(search) shouldBe 2
       wakes.count shouldBe 1
 
+  atest("the poll after a wake waits for a poll in flight, then completes the waiting search"):
+    val listeners = refreshListeners()
+    onHoldable(listeners): (p, primary, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      val fired = awaitRefresh(listeners, search)
+      val refreshed = startMaybeRefresh(search)
+      p.primary.index(primary, "doc-1")
+      val parked = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      search.beforeAspenRefresh = () =>
+        search.beforeAspenRefresh = () => ()
+        parked.countDown()
+        release.await()
+      val inFlight = blockingly(search.refresh("in-flight"))
+      try
+        parked.await(30, TimeUnit.SECONDS) shouldBe true
+        woken.completeWith(wakes.ofPrimary("copy"))
+        // Skipped behind the poll in flight, it would have ended by now, completing `refreshed` and never `fired`
+        Thread.sleep(500)
+        search.held shouldBe false
+        refreshed.isDone shouldBe false
+        fired.isDone shouldBe false
+      finally release.countDown()
+      fired.get(30, TimeUnit.SECONDS) shouldBe false
+      count(search) shouldBe 2
+      refreshed.get(30, TimeUnit.SECONDS)
+      Await.result(inFlight, 30.seconds)
+      wakes.count shouldBe 1
+
+  atest("a wake that succeeds after the engine closed refreshes nothing and fails nothing"):
+    onHoldable(): (_, _, wakes, search) =>
+      val woken = Promise[PublishedPoint]()
+      wakes.answer = _ => woken.future
+      search.holdBack("copy")
+      val refreshed = startMaybeRefresh(search)
+      val polls = new AtomicInteger()
+      search.beforeAspenRefresh = () => polls.incrementAndGet(): Unit
+      search.close()
+      intercept[ExecutionException](refreshed.get(30, TimeUnit.SECONDS)).getCause shouldBe an[AlreadyClosedException]
+      val escaped = new ConcurrentLinkedQueue[Throwable]()
+      val before = Thread.getDefaultUncaughtExceptionHandler
+      // Only this suite's pool: other suites run in the same JVM
+      Thread.setDefaultUncaughtExceptionHandler: (t, e) =>
+        if t.getName.contains("aspen-search-engine") then escaped.add(e): Unit
+        else if before != null then before.uncaughtException(t, e)
+      try
+        // The engine applies the answer on this thread, and polls on the refresh pool
+        woken.completeWith(wakes.ofPrimary("copy"))
+        Thread.sleep(500)
+      finally Thread.setDefaultUncaughtExceptionHandler(before)
+      escaped.asScala.toSeq shouldBe empty
+      polls.get shouldBe 0
+      wakes.count shouldBe 1
+
   atest("closing during a wake ends its listeners and retries"):
     onHoldable(): (_, _, wakes, search) =>
       val woken = Promise[PublishedPoint]()
