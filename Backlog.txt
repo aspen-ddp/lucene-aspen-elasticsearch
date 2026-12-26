@@ -109,12 +109,21 @@ an item moves there when it is decided.
    many-shard bulks first.
 
 10. An aspen snapshot repository
-   Possible behaviour: a RepositoryPlugin whose blob store is Aspen, so snapshots need no separate object store; with
-   chunk sharing (Todo.txt item 1's lucene-aspen feature) perhaps copy-free for unchanged files, which the blob store
-   API does not offer today.
+   Possible behaviour: a RepositoryPlugin whose blob store is Aspen, so snapshots need no separate object store; if
+   lucene-aspen could share files or chunks between indexes (item 12), perhaps copy-free for unchanged files, which the
+   blob store API does not offer today.
    Drawbacks: snapshots then share the failure domain of the indices they protect.
 
 11. Read-only mounts of another cluster's Aspen indexes
    Possible behaviour: an index whose shards follow another cluster's Aspen index read-only, a copy-free alternative to
    Elastic-licensed cross-cluster replication and searchable snapshots on clusters sharing one Aspen system.
    Drawbacks: large; needs a way for an index to exist without a writing primary, and a lifecycle across clusters.
+
+12. Split and clone of Aspen indices
+   Today: refused; a shrink copies its source's bytes (docs/Design.md, "Shrink").
+   Why not yet: replicas scale reads and rollover handles growing time series, so split is rarely needed; ILM clones
+   an index only to force-merge it without its replicas repeating the merge, and Aspen replicas never merge.
+   Possible behaviour: both by a byte copy, as shrink (split then deletes each shard's foreign documents); or cheap
+   clones, the target's files borrowing whole source files, so nothing is copied.
+   Drawbacks: with borrowed files, deleting an index waits on its borrowers. Sharing chunks by reference counts
+   instead needs every free in lucene-aspen to count references, and the fork's StoreDirectory to forward copyFrom.

@@ -26,7 +26,8 @@ A hot node keeps a local mirror of each Aspen shard it hosts, under the shard's 
 (`aspen.mirror.serve_first`; set off, new hot copies wait for their download, up to `aspen.mirror.wait_timeout`: a
 preference, not a guarantee), and counts it in Elasticsearch's disk accounting; a warm node reads from Aspen through the
 block cache. An index moves between tiers by `_tier_preference` (ILM's `migrate`) as an ordinary copy-free relocation. A
-hot node needs local disk for its shards' full size, below the high watermark. What is still to come is in
+hot node needs local disk for its shards' full size, below the high watermark. An Aspen index can be shrunk (so ILM's
+`shrink` works), copying its data; split and clone are refused. What is still to come is in
 [Todo.txt](Todo.txt). Everything below the next heading describes what those stages build, the same as
 lucene-aspen-opensearch offers on OpenSearch today.
 

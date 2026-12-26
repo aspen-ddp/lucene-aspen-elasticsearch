@@ -326,6 +326,32 @@ sed 's/^/  /' "$scratch/separated-shards.out"
 curl -s --max-time 60 -XDELETE "$h/aspen-separated" | grep -q '"acknowledged":true' \
   || fail "deleting the separated index"
 
+# A shrink, as ILM's: each node holds a copy of both source shards, their primaries spread over the two, so the node
+# the target starts on copies at least one shard from a search replica. Nothing flushes the documents before it
+curl -s --max-time 120 -XPUT "$h/aspen-shrink" "${json[@]}" \
+  -d '{"settings":{"index.aspen.enabled":true,"number_of_shards":2,"number_of_replicas":1}}' \
+  | grep -q '"acknowledged":true' || fail "creating the index to shrink"
+green aspen-shrink || fail "the index to shrink did not go green"
+kbulk=""
+for i in $(seq 1 10); do kbulk+='{"index":{"_id":"'"$i"'"}}'$'\n''{"msg":"shrunk aspen '"$i"'"}'$'\n'; done
+curl -s --max-time 60 -XPOST "$h/aspen-shrink/_bulk" -H 'Content-Type: application/x-ndjson' --data-binary "$kbulk" \
+  | grep -q '"errors":false' || fail "bulk indexing into the index to shrink"
+curl -s --max-time 60 -XPUT "$h/aspen-shrink/_settings" "${json[@]}" -d '{"index.blocks.write":true}' \
+  | grep -q '"acknowledged":true' || fail "blocking writes to the index to shrink"
+curl -s --max-time 120 -XPOST "$h/aspen-shrink/_shrink/aspen-shrunk" "${json[@]}" \
+  -d '{"settings":{"index.number_of_shards":1,"index.number_of_replicas":0}}' > "$scratch/shrink.out"
+grep -q '"acknowledged":true' "$scratch/shrink.out" || { cat "$scratch/shrink.out"; fail "the shrink"; }
+green aspen-shrunk || fail "the shrunk index did not go green"
+kfound="$(count aspen-shrunk)"
+[ "$kfound" = "10" ] || fail "a search of the shrunk index found '$kfound' documents, not 10"
+no_local_folders "$(uuid_of aspen-shrunk)" \
+  || fail "a local index or translog folder exists under the shrunk index's shard"
+curl -s --max-time 60 -XDELETE "$h/aspen-shrink" | grep -q '"acknowledged":true' || fail "deleting the shrink's source"
+kfound="$(count aspen-shrunk)"
+[ "$kfound" = "10" ] || fail "with its source deleted, the shrunk index holds '$kfound' documents, not 10"
+echo "An index of 2 shards and 10 unflushed documents shrunk to 1 shard: green, all 10 found, its source deleted too"
+curl -s --max-time 60 -XDELETE "$h/aspen-shrunk" | grep -q '"acknowledged":true' || fail "deleting the shrunk index"
+
 # Hot tier: the data node's roles make it hot, so a shard of an index preferring data_hot is allocated there and
 # mirrored in a folder of its shard path; the first node (default roles, so warm) keeps none. Moving the index to the
 # first node (data_content, pinned by name) reopens it there from Aspen, and the hot node's mirror folder goes

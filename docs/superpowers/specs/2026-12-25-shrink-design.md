@@ -76,6 +76,10 @@ All in the plugin.
    once started it moves, copy-free, to a node that takes primaries. With no such node it stays, as any copy that cannot
    move does. Replicas are unaffected.
 
+   *Changed while building:* replicas are affected. With one search node the target's primary never moved: the desired
+   balance named that node for the replica, and is not told apart by copy. The decider now also refuses a separated
+   index's replica on a `search` node its primary is still on. See docs/Design.md, "Shrink".
+
 ## Behaviour to document
 
 - A shrink through the API gets Elasticsearch's default of 1 replica unless the request says otherwise: it does not

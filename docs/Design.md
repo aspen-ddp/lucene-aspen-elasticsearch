@@ -13,7 +13,8 @@ pushes each point it publishes to its search replicas, which poll Aspen on that 
 (`docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md`, see "Pushed refreshes"; no fork change). An index may
 also separate indexing from search, on different nodes
 (`docs/superpowers/specs/2026-12-25-separated-indexing-and-search-design.md`, fork change 16, see "Separated indexing
-and search"). Stage 5
+and search"), and be shrunk (`docs/superpowers/specs/2026-12-25-shrink-design.md`, see "Shrink"; no fork
+change). Stage 5
 (`docs/superpowers/specs/2026-12-20-hot-and-warm-tiers-design.md`, see "Hot and warm tiers"): hot nodes mirror their
 shards locally, serving first, with the mirror counted in disk accounting; it needed no fork change, and one general
 option from lucene-aspen (`MirrorOptions.usableSpace`, below). Stage 4
@@ -545,12 +546,13 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
 - **Refusals.** Refused at creation, and where they apply on settings updates and on closed indices:
   `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled, `aspen` without it; an
   existing-shards allocator other than `aspen`; `auto_expand_replicas` (a non-goal: set `index.number_of_replicas`);
-  a shrink, split or clone whose source or target is an Aspen index; `index.aspen.primary_searchable: false` without
+  a split or clone whose source or target is an Aspen index, and a shrink between an Aspen index and a plain one (see
+  "Shrink"); `index.aspen.primary_searchable: false` without
   `index.aspen.enabled`, or with 0 replicas (on a restore too). Replicas are accepted, at creation and on
   updates, since stage 3's copy-free search replicas. Elasticsearch validates a create request's raw settings before
   providers run, so the auto-expand check cannot be a dependent validator on `index.aspen.enabled`; it runs in
   `onIndexModule` (creation, closed-index updates) and as an update-consumer validator on the setting (open-index
-  updates). The resize refusal runs first, so a resize target that inherits Aspen settings is refused as a resize.
+  updates). The resize checks run first, so a resize target that inherits Aspen settings is refused as a resize.
 - **One Aspen client per node.** Node settings `aspen.client.config` (a path under the config directory; one outside
   fails startup), `aspen.index.metadata_allocator` and `aspen.index.content_allocator` (`pool:<uuid>` or
   `group:<uuid>`, required with a client), `aspen.index.chunk_size` (8 MB). `createComponents` validates them and
@@ -668,6 +670,38 @@ listed by prefix):
   and `node_concurrent_recoveries`, so on that node new primaries of other indices, Aspen or not, wait behind them
   (throttled, not failed) until the opens complete or fail. A shard closed meanwhile frees its slot at once (its open
   is abandoned). Possible remedies, and what they cost in allocation retries, are `Backlog.txt` item 2.
+
+### Shrink (implemented)
+
+`_shrink` of an Aspen index, so ILM's `shrink` too, gives an Aspen index holding every acknowledged document. Spec:
+`docs/superpowers/specs/2026-12-25-shrink-design.md`. Split and clone stay refused (`Backlog.txt` item 12).
+
+- **A byte copy.** Elasticsearch recovers the target from the source shards' last commits (`addIndexes`), which copies
+  the segment files as they are: `AspenShardDirectory` is a `NoHardLinksDirectory`, so nothing tries to hard-link them.
+  The data is read from and written to Aspen once, and takes twice its space until the source is deleted. The target
+  then shares nothing with its source. Sharing chunks between the two would save the copy, but every free in
+  lucene-aspen would have to count references, and ILM's `forcemerge` after a shrink rewrites most of the data anyway.
+- **What is refused** (`AspenStoreSettings.checkResize`, on a target's settings, told by `index.resize.source.uuid`).
+  Setting providers do not run on a resize, so a target inherits its source's Aspen settings: one with some of
+  `index.aspen.enabled`, the `aspen` store type and the `aspen` allocator but not all three was asked to cross between
+  Aspen and local storage. A request overriding all three by hand is not detected. A separated target needs a replica.
+- **A source copy that is a search replica.** Elasticsearch shrinks on any node holding a started copy of every source
+  shard, and copies from those copies' last commits, flushing them first. A replica cannot flush, and the newest commit
+  misses what only the primary's translog holds, so the shrink would silently lose it. So
+  `AspenSearchEngine.acquireLastIndexCommit(flushFirst = true)` has the primary flush (`TransportAspenFlushAction`,
+  which answers the generation of the primary's last commit), then waits until this copy sees that commit and its shown
+  point covers it, for at most 2 minutes. If anything fails it throws, never returning an older commit: the target's
+  recovery fails and Elasticsearch retries it. The disk usage API asks the same of replicas.
+- **Separated indices.** ILM gathers a source's copies on a node without asking `AspenCopiesDecider`, so perhaps its
+  replicas on a `search` node. The target's primary may start there, as a shrink's must start where the source copies
+  are, and then moves, copy-free, to a node that takes primaries. Its replica is refused that node until it has gone:
+  Elasticsearch's desired balance is a set of nodes for each shard, not saying which copy is for which node, and is
+  computed on a simulation in which the primary has already moved. With one search node, it would name that node for the
+  replica, find the primary on a desired node, and never move it. Without a node that takes primaries, it stays.
+- **As for any index.** A shrink through the API gives the target 1 replica unless the request names a count (ILM
+  passes the source's). A write in flight when the write block is applied is treated as Elasticsearch treats it.
+- **A file merged away during the copy** fails the recovery, which is retried: only the primary's deletion policy keeps
+  the files a replica reads.
 
 ## Caches and warming (implemented, stage 4)
 
@@ -916,9 +950,9 @@ stops writing at its close, and Elasticsearch then removes the folder.
 - `migrate` (implicit in every phase after hot) rewrites `_tier_preference`, so it moves the index as above; ILM
   itself is x-pack and not run by any test here. Its actions that act on the index through Elasticsearch's own APIs
   (`forcemerge`, `readonly`, `rollover`, `delete`) are not affected by the store.
-- **ILM steps that stall on Aspen indices.** `shrink` is refused for Aspen indices (stage 2's refusal of a shrink, split
-  or clone: `Todo.txt` item 1), and `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is not an
-  Aspen index. A policy using either stalls at that step. They are documented, not refused: leave them out of the
+- ILM's `shrink` moves a copy of every shard to one node, copy-free, then shrinks there (see "Shrink").
+- **An ILM step that stalls on Aspen indices.** `searchable_snapshot` (x-pack) mounts a snapshot as a new index that is
+  not an Aspen index, so a policy using it stalls at that step. It is documented, not refused: leave it out of the
   policies of Aspen indices. Cold and frozen nodes are warm for Aspen shards (nothing but hot mirrors).
 
 ### Operational requirements
@@ -985,7 +1019,8 @@ indexing, and each side scales and fails on its own. Spec:
   hand fails startup. `AspenCopiesDecider` refuses a separated index's primary on a `search` node and its replica on an
   `index` node, for both allocating and remaining. It is strict: a copy with no node to take it stays unassigned, and
   allocation explain says why, and a node replacement (a `REPLACE` shutdown) does not override it. A node restarted with
-  another value is given only the copies it now takes. It holds on a node without `aspen.client.config` too. Every other
+  another value is given only the copies it now takes. The one exception is a shrink's new primary, which may start on a
+  `search` node but not stay (see "Shrink"). It holds on a node without `aspen.client.config` too. Every other
   index ignores the setting, so data tiers or allocation filters must keep them off these nodes if that is wanted; tiers
   also still apply to separated indices.
 - **What the primary leaves out.** Its directory opens without warming and, even on a hot node, without a mirror
@@ -1082,7 +1117,9 @@ The limits are listed under "Key trade-offs".
   nothing created; a one-shard index with one search replica, searched with `preference=_only_nodes` on each node
   after a refresh (both find every document, no local folder); a separated index, with `aspen.node.copies` `index` on
   the master and `search` on the data node: its primary on the first, its replica on the second, a `wait_for` bulk
-  whose documents a search then finds; the data node, started with a block cache disk tier
+  whose documents a search then finds; an index of two shards with a replica, shrunk to one shard with its documents
+  unflushed, which the target still holds once the source is deleted; the
+  data node, started with a block cache disk tier
   (`aspen.cache.memory_size` and `aspen.cache.disk_size` at 64 MB), has block files in `data/aspen-cache` and the
   master none, and both start with the tier's entitlement; a restart of the data node (reopening its tier); deletion of
   both indices through the cleaner (`aspen_deletions` and its log line). The data node's roles are `data_hot` and
@@ -1192,6 +1229,13 @@ over the in-memory system, the cleaner's deletion steps: unforced retries, the f
 losing mastership), an empty primary forced while the crashed holder's lease lives, snapshots and restores, and no
 Aspen call on the cluster applier thread (`AspenApplierSuite`, through a recorder on every directory call and open of
 the test system).
+
+Shrink: `AspenShrinkSuite` shrinks indices whose documents are in no commit: updates and deletes kept, the target
+intact once its source is deleted and the node restarted; on a node holding only the source's replicas, hot or not;
+a flush of the primary that fails and a copy that fails midway, both retried; a separated index gathered on a search
+node; empty shards, a shrink of a shrunk index, the default replica, and a force merge before the source is deleted.
+`AspenFlushActionSuite` and `AspenSearchEngineSuite` cover the primary's flush for a replica, `AspenClusterSuite` the
+refusals.
 
 Separated indices: `AspenPlacementSuite` runs clusters whose nodes set `aspen.node.copies` (each kind of copy on its
 kind of node, other indices ignoring the setting, copies left unassigned with the reason until a suitable node joins, a
