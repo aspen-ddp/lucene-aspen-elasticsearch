@@ -1,6 +1,7 @@
 # Cluster state in Aspen (design)
 
-Status: approved 2026-12-26. Not yet built.
+Status: approved 2026-12-26; section 9 (small files in lucene-aspen) added and approved the same day, after the timing
+spike. Not yet built.
 
 ## Intent
 
@@ -175,7 +176,29 @@ Each general, opt-in, with tests and its own section in `docs/ElasticsearchForkD
    ordinary exception instead; the default is unchanged.
 
 The build may find more, for example in health reporting or in opening the writer without a local path. lucene-aspen
-is expected to need nothing; if it does, the change is a general one.
+needs the general feature in section 9.
+
+### 9. Small files in lucene-aspen
+
+Measured (below), a plain `AspenDirectory` is too slow for this: a commit of about 10 KB takes some 88 transactions one
+after another, and opening 160 small files takes a reader registration and its removal each. An optional feature,
+`DirectoryOptions.smallFiles` (off by default), changes how files up to a size limit are stored and read. It uses only
+Lucene's `Directory` contract and knows nothing of Elasticsearch.
+
+- **Grouped writes.** A small file is held in memory until `sync`, which writes every closed one still in memory, with its
+  directory entry, in as few fenced transactions as Aspen's limits allow. A larger file takes today's path. `sync`
+  returns only once everything it names is durable, so the publishing rename still comes strictly after its data.
+- **Deletes** of files that never reached Aspen cost nothing. The rest are hidden at once and go in groups in the
+  background, fenced, after the commit that made them unnecessary.
+- **An index's first group** can't fill two empty trees in one transaction (`RootAlreadyModified`). It is handled inside the
+  feature and never surfaces.
+- **After the lock is released or lost** nothing is written: unsynced files are dropped, as in a crash.
+- **Reads.** A complete small file is read whole into memory, which needs no registration: its content never changes,
+  and a file reclaimed meanwhile is `NoSuchFileException`. `preload` reads many in parallel. Memory is bounded. Content is
+  served by name only under `write.lock`; otherwise the entry is looked up and its file id must match.
+- **Reclaiming** frees several files in one transaction.
+- Durability moves from an output's `close` to `sync`. Whatever relies on `close` (the NRT publisher) syncs first. Mirror
+  mode doesn't support the feature and refuses it.
 
 ## Order of work
 
@@ -183,8 +206,29 @@ is expected to need nothing; if it does, the change is a general one.
    Aspen system, with small and large states (for example 10, 1,000 and 5,000 indices), against local disk. If the
    median incremental commit of the 1,000-index state is over 500 ms, stop and bring the numbers back, with C as the
    alternative.
-2. The fork changes. 3. The term record and election strategy. 4. The persisted state. 5. Every index in Aspen.
-6. The guards, documentation and the real-system script.
+2. Small files in lucene-aspen, and its measurement. If loading a 1,000-index state after 50 commits (lock, check, read)
+   takes over 2 s on the same drive, stop and bring the numbers back.
+3. The fork changes. 4. The term record and election strategy. 5. The persisted state. 6. Every index in Aspen.
+7. The guards, documentation and the real-system script.
+
+### Results of the spike (2026-12-26)
+
+One Aspen host with three replicas on one NVMe drive (Samsung 990 PRO, 7.6 ms per fdatasync), on a shared machine. Median
+incremental commit, in ms:
+
+| Indices | Local | Plain | In `NRTCachingDirectory` | Small files grouped (prototype) |
+|---|---|---|---|---|
+| 10 | 64 | 3,836 | 2,455 | 130 |
+| 1,000 | not measured | 3,822-3,881 | 1,989-2,473 | 137-229 (p99 at most 295) |
+| 5,000 | 81 | 4,103 | 2,920 | 226 |
+
+The prototype takes two transactions on the commit path and one in the background, against 88. 600 commits in a row
+had a median of 248. After each of 40 `kill -9` mid-commit the index held a full, correct commit, and a writer taken over at
+four points could neither commit nor delete. Loading 1,000 indices still took 11-18 s, nearly all of it opening files.
+Not covered: several Aspen hosts, host failures, files over 4 MiB, readers on other nodes, paced commits.
+
+Kibana: its main branch's saved-object migrations don't clone indices (read from the source, not run; other Kibana
+callers of clone were not searched), so refusing clone stands.
 
 ## Testing
 
