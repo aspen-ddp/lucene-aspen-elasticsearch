@@ -1,23 +1,12 @@
 lucene-aspen-elasticsearch: what is left, in order
 
 Stages 0 to 5 are built, as are search-idle primaries without search copies, the 5 s refresh default, pushed refreshes
-to search replicas, indexing and search separated per index, and shrink (docs/Design.md, its "Status"; their specs and
-plans are in docs/superpowers/). The items below change approaches the first design took from lucene-aspen-opensearch
-where Elasticsearch's own architecture, mostly its stateless mode, has a better fit, then add features beyond parity.
-Each gets its own spec and plan in docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and
-ends tested. Ideas not yet scheduled, with their reasoning, are in Backlog.txt.
+to search replicas, indexing and search separated per index, shrink, and group-wide search idling (docs/Design.md, its
+"Status"; their specs and plans are in docs/superpowers/).
+
+No item is scheduled. Ideas, with their reasoning, are in Backlog.txt; one moves here when it is decided. Each item gets
+its own spec and plan in docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
-
-1. Group-wide search idling
-   Gap: a primary with search copies refreshes on schedule even when no copy is searched, writing small segments and
-   publishing (and announcing) for nobody; and inactive replicas refresh on each announcement even when search-idle
-   (Elasticsearch skips a search-idle shard's refresh only while it is active, and a replica, receiving no writes,
-   stays inactive after 5 min), as do search-idle replicas of an index with an explicit index.refresh_interval
-   (isExplicitRefresh disables search-idle skipping). See docs/Design.md, "Known limits", and the pushed refreshes
-   spec's non-goal (docs/superpowers/specs/2026-12-21-pushed-refreshes-design.md).
-   Fix: let the primary idle while no copy is searched (replicas report search activity, or a waking replica asks the
-   primary to refresh), and keep replicas active while announcements arrive.
-   Needs from lucene-aspen: nothing expected. Needs from the fork: nothing expected.

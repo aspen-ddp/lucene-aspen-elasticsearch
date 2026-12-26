@@ -1,6 +1,8 @@
 # Group-wide search idling (`Todo.txt` item 1)
 
-**Status:** designed, not built.
+**Status:** implemented (commits 1c4ff6d to 6f46b6a). `docs/Design.md`, "Group-wide search idling", is current. Where
+this spec and the code or Elasticsearch differed, the spec was corrected: `too_many_listeners`, the reads that do not
+wait, and the cases of a recovery's wake.
 
 ## Intent
 
@@ -25,8 +27,8 @@ data streams) are Elasticsearch's commonest workload, and without replicas they 
   refreshes publish and announce as today.
 - Anti-goal: stale results. A lost message, a new replica, a restart or a race may cost extra refreshes, but must
   never leave a replica that keeps being searched behind by more than it can be today (about one refresh interval, or
-  the fallback poll's bound for a lost announcement). The first read after a quiet spell has the exceptions listed
-  under "Behaviour to document", all of them Elasticsearch's own.
+  the fallback poll's bound for a lost announcement). Reads after a quiet spell have the exceptions listed under
+  "Behaviour to document", which come from Elasticsearch's own code.
 
 ## Constraints
 
@@ -96,7 +98,7 @@ still search-idle, and no wake has begun since it marked the engine; otherwise i
 held. The held mark and the wake's state change under one lock.
 
 A pending refresh, not just the held mark, matters: Elasticsearch's `can_match` phase may skip a shard that seems to
-hold nothing matching unless a refresh is pending.
+hold nothing matching unless a refresh is pending. (Among range queries it checks only those on dates.)
 
 ### A held replica (`AspenSearchEngine`)
 
@@ -134,7 +136,14 @@ wake succeeds and the poll fails, the point stays unshown, and is polled again a
 Its engine opens on the newest *published* point, which may be hours old if the primary has idled, and its searches
 would not wait. So `TransportAspenReplicaRecoveryAction` wakes the primary (no thread held) before it opens the engine,
 which then opens on a fresh point. If that fails or takes over 10 s, the recovery goes on, logged at debug, so an
-unresponsive primary does not hold a recovery slot; the engine then starts held, and its first tick wakes the primary.
+unresponsive primary does not hold a recovery slot; the engine then starts held, and its first tick wakes the primary,
+or, if the shard is search-idle by then, records a refresh pending that its next search wakes the primary for. A search
+before that tick does not wait, and sees the point the engine opened on.
+
+- A replica of a newly created index may have its wake refused, its primary not started, or not yet so in the state
+  applied on the replica's node. It then starts held and makes one unneeded wake: harmless.
+- A closed index's replica sends a wake too, refused at once; its engine is not held.
+- With an explicit refresh interval no wake is sent: the primary never idles while it has replicas.
 
 ### Why the races are safe
 
@@ -164,13 +173,15 @@ nothing is lost.
 - Aspen indices with search replicas and no explicit `index.refresh_interval` now go search-idle after
   `index.search.idle.after` without a search. The first search then takes a primary refresh, a publish and a poll
   longer, and waits while the primary cannot answer. Setting `index.refresh_interval` explicitly opts out.
-- Reads that never wait for a search-idle shard in Elasticsearch do not wait here: non-realtime get and multi-get,
-  `_field_caps` with an index filter, `_terms_enum`, `_validate/query` and ES|QL lookup joins. The first after a quiet
-  spell may show data as old as the last publish; those that count as a search end the idleness, so the replica
-  catches up within about one refresh interval.
-- Once `index.max_refresh_listeners` (1000) searches wait on one shard, Elasticsearch forces a refresh for the next
-  (`too_many_listeners`) and runs it at once: on a held replica that polls only, so it may see old data. Waking the
-  primary there would block the calling thread on the network.
+- Some reads never wait on a search replica in Elasticsearch, and do not here; they show what the replica last showed.
+  `_field_caps` with an index filter, `_terms_enum`, `_validate/query` and ES|QL lookup joins count as searches, so they
+  end the idleness and the replica catches up within about one refresh interval. Non-realtime get and multi-get do not
+  count as searches: repeated alone, they stay as old until a search or a refresh. (On a searchable primary they wait.)
+- Once `index.max_refresh_listeners` (1000) searches wait on one held replica, Elasticsearch forces a refresh for the
+  next (`too_many_listeners`) and runs it at once. On a held replica that polls only, and
+  `IndexShard.ensureShardSearchActive` then clears the pending mark: so that search, and every later one until the wake
+  succeeds and its point is shown, sees what the replica shows, which may be old. Waking the primary there would block
+  the calling thread on the network.
 - `docs/Design.md`: "Primary engine", "Pushed refreshes", the "Replicas lag their primary" trade-off and its known
   limits (two are lifted; the explicit-interval one becomes intended), and "Testing". `Todo.txt`: the item removed.
   `docs/ElasticsearchForkDesign.md` is unaffected.
