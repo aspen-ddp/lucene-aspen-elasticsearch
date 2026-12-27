@@ -34,21 +34,10 @@ if [ $# -ne 2 ]; then
   echo "usage: $0 <elasticsearch-checkout> <aspen-checkout>" >&2
   exit 2
 fi
-here="$(cd "$(dirname "$0")/.." && pwd)"
-es="$(cd "$1" && pwd)"
-aspen_cli="$(cd "$2" && pwd)/aspen"
-[ -x "$aspen_cli" ] || { echo "no $aspen_cli launcher" >&2; exit 2; }
-version="$(sed -n 's/^[[:space:]]*version[[:space:]]*:=[[:space:]]*"\([^"]*\)".*/\1/p' "$here/build.sbt" | head -1)"
-[ -n "$version" ] || { echo "no version := \"...\" found in $here/build.sbt" >&2; exit 2; }
-zip="$here/target/lucene-aspen-elasticsearch-$version.zip"
-[ -f "$zip" ] || { echo "no $zip: run sbt pluginZip first" >&2; exit 2; }
-# The most recently built local distribution ("./gradlew localDistro" in the checkout)
-dist="$(ls -td "$es"/build/distribution/local/elasticsearch-* 2>/dev/null | head -1 || true)"
-[ -n "$dist" ] && [ -x "$dist/bin/elasticsearch" ] \
-  || { echo "no local distribution in $es: run ./gradlew localDistro there" >&2; exit 2; }
+source "$(dirname "$0")/check-lib.sh"
+find_builds "$1" "$2"
 
-# Fixed ports, apart from check-plugin-loads.sh's and Aspen's defaults (4750-4752), checked free first: an Aspen host
-# or a node already on them is someone else's, and is neither stopped nor reused
+# Fixed ports, apart from the other check scripts' and Aspen's defaults (4750-4752)
 port=19210         # the master node (also a data node)
 transport=19310
 port2=19211        # the second node, data only
@@ -56,39 +45,18 @@ transport2=19311
 aspen_data=47750   # UDP (QUIC)
 aspen_http=47751
 aspen_transfer=47752
-for p in "$port" "$transport" "$port2" "$transport2" "$aspen_http" "$aspen_transfer"; do
-  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-    echo "FAIL: TCP port $p is already in use: stop what listens on it and rerun" >&2
-    exit 1
-  fi
-done
-if command -v ss > /dev/null && ss -lunH | awk '{print $4}' | grep -q ":$aspen_data\$"; then
-  echo "FAIL: UDP port $aspen_data is already in use: stop what listens on it and rerun" >&2
-  exit 1
-fi
+ports_free "$aspen_data" "$port" "$transport" "$port2" "$transport2" "$aspen_http" "$aspen_transfer"
 
 scratch="$(mktemp -d)"
-aspen_pid=""
 es_pid=""
 es2_pid=""
-stop() { # pid of a node's session leader: TERM to its whole process group (launcher, CLI and server JVMs), then KILL
-  # after 30 s, whatever state the node is in (it stops slowly, or never, while its shards wait on an Aspen host that
-  # is gone); then waits up to 10 s for the group to be gone
-  kill -TERM -- "-$1" 2>/dev/null || return 0
-  for _ in $(seq 1 30); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 1; done
-  echo "node process group $1 still running 30 s after TERM: killing it" >&2
-  kill -KILL -- "-$1" 2>/dev/null || true
-  for _ in $(seq 1 10); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 1; done
-  echo "node process group $1 survived KILL" >&2
-}
 cleanup() {
   # Both nodes at once; wait for that stop only (a bare wait would also wait for the Aspen host, killed below)
   local stopping=""
   if [ -n "$es2_pid" ]; then stop "$es2_pid" & stopping=$!; fi
   if [ -n "$es_pid" ]; then stop "$es_pid"; fi
   if [ -n "$stopping" ]; then wait "$stopping" || true; fi
-  # The host was started in its own session: its process group holds the launcher and its JVM. Aspen is crash-only
-  if [ -n "$aspen_pid" ]; then kill -9 -- "-$aspen_pid" 2>/dev/null || true; fi
+  stop_aspen
   rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -103,26 +71,8 @@ fail() {
   exit 1
 }
 
-# --- The Aspen system: one host, the bootstrap pool replicated 3 ways (2 to read, 3 to write), and a pool for shards
 cd "$scratch"
-"$aspen_cli" bootstrap "$scratch/aspen-host" aspen-host 127.0.0.1 replication 2 3 3 \
-  --data-port "$aspen_data" --http-port "$aspen_http" --store-transfer-port "$aspen_transfer" \
-  --output-client-config "$scratch/aspen-client.yaml" > "$scratch/aspen-bootstrap.out" 2>&1 \
-  || { cat "$scratch/aspen-bootstrap.out"; fail "aspen bootstrap"; }
-setsid "$aspen_cli" host "$scratch/aspen-host" > "$scratch/aspen-host.out" 2>&1 &
-aspen_pid=$!
-up=0
-for _ in $(seq 1 60); do
-  if curl -s --max-time 2 -o /dev/null "127.0.0.1:$aspen_http/bootstrap"; then up=1; break; fi
-  kill -0 "$aspen_pid" 2>/dev/null || break
-  sleep 1
-done
-[ "$up" -eq 1 ] || fail "the Aspen host did not come up"
-"$aspen_cli" create-pool -c "$scratch/aspen-client.yaml" shards Replication 3 2 3 bootstrap > "$scratch/pool.out" 2>&1 \
-  || { cat "$scratch/pool.out"; fail "aspen create-pool"; }
-pool="$(sed -n 's/.*New Pool Created: \([0-9a-f-]*\).*/\1/p' "$scratch/pool.out" | head -1)"
-[ -n "$pool" ] || { cat "$scratch/pool.out"; fail "no pool id in create-pool's output"; }
-echo "Aspen system up; shard pool $pool"
+start_aspen "$aspen_data" "$aspen_http" "$aspen_transfer"
 
 # --- The nodes: each its own copy of the distribution, with the client config in its config directory (where
 # aspen.client.config must be) and both allocators the pool. The first is the master; both hold shards. path.repo is
@@ -169,7 +119,6 @@ two_nodes() { # waits until both nodes are in the cluster
 two_nodes || fail "the two nodes did not form a cluster"
 echo "Two nodes up"
 
-json=(-H 'Content-Type: application/json')
 green() { # index: waits until it is green
   curl -s --max-time 100 "$h/_cluster/health/$1?wait_for_status=green&timeout=90s" | grep -q '"status":"green"'
 }
@@ -568,9 +517,5 @@ for u in "$uuid" "$ruuid"; do
 done
 
 logs=("$log" "$scratch/es.out" "$log2" "$scratch/es2.out")
-if grep -qiE "NotEntitledException|not entitled" "${logs[@]}" 2>/dev/null; then
-  grep -hiE -A3 "NotEntitledException|not entitled" "${logs[@]}" 2>/dev/null | head -30
-  fail "an entitlement check refused something the plugin did"
-fi
-if grep -q "Cannot connect to the Aspen system" "${logs[@]}" 2>/dev/null; then fail "a node could not connect to Aspen"; fi
+no_plugin_faults "${logs[@]}"
 echo "OK: the plugin ran against a real Aspen system"

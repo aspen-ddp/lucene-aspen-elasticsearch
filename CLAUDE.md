@@ -66,6 +66,9 @@ yet built is marked as planned; mark it implemented when it lands.
   (bootstrapped from the Aspen checkout, whose `./aspen` launcher needs `sbt compile` there): create, index, search,
   a one-shard index with a search replica (both nodes find every document), snapshot, restore, restart, delete; it
   fails on entitlement errors. Rerun it after a change to the store, the entitlements or the bundled Netty
+- `scripts/check-plugin-cluster-state.sh ../elasticsearch ../aspen` does the same for a cluster that keeps its state in
+  Aspen, with security on: it kills every node under load, deletes their disks and checks that new nodes bring the
+  cluster back. Rerun it after a change to that mode. Both source `scripts/check-lib.sh`
 - Publish steps: `sbt publishLocal` in `../aspen` and `../lucene-aspen`; in `../elasticsearch` (branch
   `lucene-on-aspen`) `JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew publishToMavenLocal localDistro`; after a
   change to its test framework only, `./gradlew :test:framework:publishToMavenLocal` is enough
