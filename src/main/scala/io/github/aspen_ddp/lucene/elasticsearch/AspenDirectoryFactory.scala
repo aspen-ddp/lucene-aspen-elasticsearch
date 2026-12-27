@@ -36,6 +36,11 @@ import scala.util.Try
   * no lock token, as a replica never writes nor takes `write.lock` (its `AspenShardDirectory` answers `write.lock`
   * without reaching Aspen).
   *
+  * A primary's directory lists and looks files up with settled reads (`settledReads`), which miss no commit made before
+  * them. Elasticsearch reads the last commit several times before its `IndexWriter` takes `write.lock`, and an ordinary
+  * read can miss that commit while some of Aspen's stores have yet to apply it. A search replica's reads stay ordinary:
+  * it polls, so the next poll finds what one missed, while a settled read can wait for as long as a store is silent
+  *
   * On a hot node, a shard mirrors its index under its shard folder (`AspenMirrors.mirrorOptions` through
   * `AspenNode.mirror`, never waiting on open for a download), a closed index's shard too, so that closing and reopening
   * an index never downloads it again; a shard on a warm node, an index-only primary, or a shard with a custom
@@ -115,7 +120,8 @@ final class AspenDirectoryFactory(node: FiniteDuration => Option[AspenNode],
             else
               AspenMirrors.sweepTrash(Seq(shardPath.getRootDataPath))
             val prewarm = if shardRouting.isSearchable then n.options.prewarm else AspenDirectoryFactory.NoPrewarm
-            val options = n.options.copy(mirror = mirror, prewarm = prewarm)
+            val options = n.options.copy(mirror = mirror, prewarm = prewarm,
+              settledReads = shardRouting.primary)
             AspenDirectoryFactory.bounded(name, openDirectory(n, name, options, mayCreate),
               openTimeout(n.options))
           .map: directory =>
@@ -178,7 +184,7 @@ object AspenDirectoryFactory:
     * directory's lease is in place) off both the cluster applier thread and the node's `ExecutionContext` (whose
     * threads the lease's own work may need): daemon threads, made as needed and dropped when idle
     */
-  private val openers: ExecutionContext = ExecutionContext.fromExecutorService(
+  private[elasticsearch] val openers: ExecutionContext = ExecutionContext.fromExecutorService(
     Executors.newCachedThreadPool: r =>
       val t = new Thread(r, "aspen-directory-open")
       t.setDaemon(true)

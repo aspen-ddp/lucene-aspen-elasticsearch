@@ -628,7 +628,8 @@ section differ, this section is current.
   (lucene-aspen's token rule); the same term waits for a crashed writer's lease (the directory's `lockWait`); a lower
   term fails with `LockSuperseded`. The fenced writer's next append, sync or commit fails; the failure becomes the
   translog's tragic exception and fails that write. Its engine fails at its next operation, which meets the tragic
-  exception, as with Elasticsearch's translog.
+  exception, as with Elasticsearch's translog. The reads between that release and the `IndexWriter` are not under the
+  lock, but the directory's settled reads (see "Shard to Aspen index") miss no commit made before the fence.
 
 ## The store (implemented, stage 2)
 
@@ -673,6 +674,11 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   restores into the same Aspen indexes. A replica routing opens the same index without ever creating it (a replica
   allocated before its primary's index exists fails, and its allocation is retried) and sets no lock token: a replica
   never writes.
+- **Which commit a shard reads.** An ordinary Aspen read can miss a commit that some stores have not applied yet.
+  lucene-aspen's reads are settled, missing none, under `write.lock`, but Elasticsearch reads a primary's last commit
+  several times before its `IndexWriter` takes it. So a primary's directory (a relocation target's and an index-only
+  primary's included) is opened with `settledReads`, which settles them without the lock (`AspenPrimaryReadsSuite`). A
+  search replica's is not: it polls, so the next poll finds what one missed, and it must not wait for a silent store.
 - **No Aspen I/O on the cluster applier thread.** `newDirectory` runs there, and a node still applying a cluster state
   after `cluster.follower_lag.timeout` (90 s) is removed from the cluster, its other indices with it. So it only makes
   its check (a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
@@ -712,7 +718,10 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   nodes at once, with `node_left.delayed_timeout` 0), a forced empty primary, a restore and a reopened closed index.
   The fork's in-sync check accepts these primaries' fresh allocation ids. A lost primary is never force-allocated:
   while every node's deciders refuse it, it stays unassigned. Reroute's `allocate_stale_primary` opens the shard's Aspen
-  index as it is, with every acknowledged document; `allocate_empty_primary` empties it (the new primary's empty
+  index as it is, with every acknowledged document. One gap is known there: if the old primary is still alive and
+  flushes between the read of the last commit and the new history's commit, the new history starts from the older
+  sequence numbers and assigns some of them again, and a later recovery can then drop an acknowledged update as older
+  than the document it replaced. `allocate_empty_primary` empties it (the new primary's empty
   commit, at its higher term, replaces the index's contents), so it discards the data, as its name says. A restore's primary is placed at once too:
   with the disk threshold decider on, the restore allocated without a size gate (tested).
 - **Primary moves (implemented, stage 3).** A started Aspen primary moves copy-free (see "Primary relocation"
@@ -1203,9 +1212,9 @@ by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-desig
   with an uncommitted cluster UUID, which becomes the cluster's if it starts one. Data paths get the node metadata file
   only, for the node's ID.
 - **Loading.** A new master takes the index's `write.lock` with its term as the lock token, then reads: from then on no
-  earlier master can commit, so what it reads is the last state stored. It finds the newest commit with settled reads,
-  since ordinary ones can miss one that some stores have not applied yet, checks the index with `CheckIndex`, and
-  upgrades and prepares the state as a node's start does (unknown settings are archived). It keeps the state it accepted
+  earlier master can commit, so what it reads is the last state stored: lucene-aspen's reads under the lock are
+  settled, where ordinary ones can miss a commit that some stores have not applied yet. It checks the index with
+  `CheckIndex` (a read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the state as a node's start does (unknown settings are archived). It keeps the state it accepted
   itself if that is as new or newer, by term, then version. Otherwise it takes the stored one, at the higher of the two
   versions: a master may only publish versions above the one it last accepted, which a state that was never stored can
   have raised. It replaces the voters stored, the last master's, with its own. Loading has 30 s.

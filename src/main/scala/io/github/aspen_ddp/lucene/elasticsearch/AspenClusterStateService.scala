@@ -1,9 +1,8 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex}
-import io.github.aspen_ddp.lucene.impl.Keys
-import org.apache.lucene.index.{CheckIndex, DirectoryReader, IndexFileNames, SegmentInfos}
+import io.github.aspen_ddp.lucene.AspenDirectory
+import org.apache.lucene.index.{CheckIndex, CorruptIndexException, DirectoryReader, IndexFormatTooNewException,
+  IndexFormatTooOldException, IndexNotFoundException, SegmentInfos}
 import org.apache.lucene.store.{Directory, Lock}
 import org.elasticsearch.cluster.coordination.CoordinationMetadata
 import org.elasticsearch.cluster.coordination.CoordinationMetadata.VotingConfiguration
@@ -17,15 +16,11 @@ import org.elasticsearch.gateway.{ClusterStateUpdaters, PersistedClusterStateSer
 import org.elasticsearch.logging.LogManager
 import org.elasticsearch.xcontent.NamedXContentRegistry
 
-import java.io.{ByteArrayOutputStream, IOException, PrintStream, UncheckedIOException}
+import java.io.{ByteArrayOutputStream, FileNotFoundException, IOException, PrintStream, UncheckedIOException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.Path
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.nio.file.{NoSuchFileException, Path}
 import java.util.function.LongSupplier
-import scala.concurrent.duration.*
-import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
-import scala.util.control.NonFatal
 
 /** Elasticsearch's cluster state format, in the Lucene index of an `AspenDirectory`: writing, checking and reading it,
   * and preparing what was read for use. It decides neither who writes nor when (`AspenPersistedState`). The node's data
@@ -74,25 +69,36 @@ final class AspenClusterStateService(dataPaths: Array[Path], nodeId: String, reg
       throw new IOException(s"this node's version cannot use the cluster state in Aspen: ${e.getMessage}", e)
     loadOnDiskStateMetadataFromUserData(userData)
 
-  /** Reads the state of `commit`, the newest in `directory`, after checking the index's checksums. `CheckIndex` would
-    * take `write.lock` itself, and release it when closed: it is given `lock`, held by the caller, and is not closed
-    */
+  /** Reads the state of `commit`, the newest in `directory`, after checking the index */
   def read(directory: AspenDirectory, lock: Lock, commit: SegmentInfos): OnDiskState =
     directory.preload(commit.files(true).asScala)
+    check(directory, lock, directory.index.name)
+    val reader = DirectoryReader.open(directory)
+    try
+      // A master of a higher term may have committed since
+      if reader.getIndexCommit.getGeneration != commit.getGeneration then
+        throw new IOException(s"commit ${commit.getGeneration} of ${directory.index.name} was not the one read")
+      loadOnDiskState(Path.of(directory.index.name), reader)
+    finally reader.close()
+
+  /** Checks the checksums of the index `name` in `directory`: `ClusterStateDamaged` if they are wrong, and what the
+    * read failed with if the index cannot be read. `CheckIndex` would take `write.lock` itself, and release it
+    * when closed: it is given `lock`, held by the caller, and is not closed
+    */
+  private[elasticsearch] def check(directory: Directory, lock: Lock, name: String): Unit =
     val report = new ByteArrayOutputStream
     val check = new CheckIndex(directory, lock)
     check.setThreadCount(1)
     check.setInfoStream(new PrintStream(report, true, UTF_8))
     check.setLevel(CheckIndex.Level.MIN_LEVEL_FOR_CHECKSUM_CHECKS)
-    if !check.checkIndex().clean then
+    // A failure is thrown as it is, not reported as a problem of the index
+    check.setFailFast(true)
+    val clean =
+      try check.checkIndex().clean
+      catch case e: Exception if isCorruption(e) => false
+    if !clean then
       report.toString(UTF_8).linesIterator.foreach(line => log.error(s"checkIndex: $line"))
-      throw new ClusterStateDamaged(s"The cluster state index ${directory.index.name} is corrupt")
-    val reader = DirectoryReader.open(directory)
-    try
-      if reader.getIndexCommit.getGeneration != commit.getGeneration then
-        throw new IOException(s"commit ${commit.getGeneration} of ${directory.index.name} was not the one read")
-      loadOnDiskState(Path.of(directory.index.name), reader)
-    finally reader.close()
+      throw new ClusterStateDamaged(s"The cluster state index $name is corrupt")
 
   /** The state with `metadata`, loaded and upgraded, prepared as `GatewayMetaState` prepares one at startup */
   def prepare(clusterName: ClusterName, version: Long, metadata: Metadata, localNode: DiscoveryNode): ClusterState =
@@ -128,38 +134,19 @@ final class AspenClusterStateService(dataPaths: Array[Path], nodeId: String, reg
 private[elasticsearch] object AspenClusterStateService:
   private val log = LogManager.getLogger(classOf[AspenClusterStateService])
 
-  /** The newest commit in `directory`, which must hold `write.lock`, or `None` if it is proven to have none.
-    *
-    * The directory's own listing proves neither: Aspen's ordinary reads can miss a transaction that has committed while
-    * some stores have yet to apply it, here the last commit of the previous master, or see the delete of the commit
-    * before it alone. So this lists with settled reads, which miss nothing. `preload`, under the lock, then makes the
-    * commit part of the directory's listing, which `CheckIndex`, `DirectoryReader` and `IndexWriter` go by. It stays
-    * there while the directory keeps its content in memory, so call this again before making a writer: one that missed
-    * the commit would number its own below it, and no later master would read those
+  /** The newest commit in `directory`, or `None` if it has none. Both are proven only while it holds `write.lock`: its
+    * reads are settled then, where ordinary ones can miss the last commit of the previous master
     */
-  def newestCommit(directory: AspenDirectory, timeout: FiniteDuration): Option[SegmentInfos] =
-    val index = directory.index
-    val names =
-      // The reads give up at the deadline themselves
-      try Await.result(listFiles(index, timeout.fromNow), timeout + 1.second)
-      catch case NonFatal(e) => throw new IOException(s"listing the cluster state index ${index.name} failed", e)
-    val newest = SegmentInfos.getLastCommitGeneration(names.toArray)
-    if newest >= 0 then
-      // With the segments' descriptions, which are read with the commit: ordinary reads can miss them too
-      directory.preload(IndexFileNames.fileNameFromGeneration(IndexFileNames.SEGMENTS, "", newest) ::
-        names.filter(_.endsWith(".si")).toList)
-    val shown = SegmentInfos.getLastCommitGeneration(directory.listAll())
-    if shown != newest then
-      throw new IOException(s"the newest commit of ${index.name} is $newest, but its listing shows $shown")
-    Option.when(newest >= 0)(SegmentInfos.readLatestCommit(directory))
+  def newestCommit(directory: AspenDirectory): Option[SegmentInfos] =
+    try Some(SegmentInfos.readLatestCommit(directory))
+    catch case _: IndexNotFoundException => None
 
-  /** The names of the files of `index`, listed with settled reads: none that a committed transaction made is missing */
-  def listFiles(index: AspenIndex, deadline: Deadline): Future[Iterable[String]] =
-    given ExecutionContext = index.client.clientContext
-    val settled = new KVObjectRootManager(index.client, Keys.FilesTree, index.root,
-      readWith = Some(index.client.settledReaderBy(deadline)))
-    val names = new ConcurrentLinkedQueue[String]
-    new TieredKeyValueList(index.client, settled).foreach: (_, key, _) =>
-      names.add(new String(key.bytes, UTF_8))
-      Future.unit
-    .map(_ => names.asScala)
+  /** Whether `e`, thrown by a check of an index, says that the index is damaged (a file missing included), not that it
+    * could not be read. Lucene adds to a failed read what it then found of the file's checksum, as a suppressed
+    * `CorruptIndexException`, so only causes count
+    */
+  private def isCorruption(e: Throwable): Boolean =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists:
+      case _: (CorruptIndexException | IndexFormatTooOldException | IndexFormatTooNewException |
+        CheckIndex.CheckIndexException | NoSuchFileException | FileNotFoundException) => true
+      case _ => false

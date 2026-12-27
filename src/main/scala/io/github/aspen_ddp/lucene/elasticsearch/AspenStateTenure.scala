@@ -33,7 +33,7 @@ final class ClusterStateNotWritten(message: String, cause: Exception = null)
   */
 private[elasticsearch] final class AspenStateTenure private (
     val term: Long, directory: AspenDirectory, lock: Lock, service: AspenClusterStateService,
-    ioTimeout: FiniteDuration, writeLimit: FiniteDuration)(using executor: ExecutionContext):
+    writeLimit: FiniteDuration)(using executor: ExecutionContext):
   import AspenStateTenure.*
 
   private val ended = new AtomicBoolean(false)
@@ -55,8 +55,7 @@ private[elasticsearch] final class AspenStateTenure private (
     * `upgrade` is Elasticsearch's upgrade of loaded metadata
     */
   def load(local: ClusterState, upgrade: UnaryOperator[Metadata]): Option[ClusterState] =
-    val stored = AspenClusterStateService.newestCommit(directory, ioTimeout)
-      .map(commit => commit -> service.describe(commit))
+    val stored = AspenClusterStateService.newestCommit(directory).map(commit => commit -> service.describe(commit))
     checkIdentity(local, stored.map(_._2))
     stored.filter((_, state) => isNewer(state, local)).map: (commit, _) =>
       val state = service.read(directory, lock, commit)
@@ -116,9 +115,7 @@ private[elasticsearch] final class AspenStateTenure private (
     try
       // Given up before it started
       if !result.isCompleted then
-        val w = writer.getOrElse:
-          AspenClusterStateService.newestCommit(directory, ioTimeout)
-          service.createWriter(new Held(directory, lock))
+        val w = writer.getOrElse(service.createWriter(new Held(directory, lock)))
         writer = Some(w)
         written match
           case Some(previous) => w.writeIncrementalStateAndCommit(term, previous, state)
@@ -178,8 +175,7 @@ private[elasticsearch] object AspenStateTenure:
     val directory = AspenDirectory.open(index, opts)(using node.executionContext)
     try
       directory.setLockToken(term)
-      AspenStateTenure(term, directory, directory.obtainLock(AspenDirectory.WriteLock), service, opts.ioTimeout,
-        writeLimit)
+      AspenStateTenure(term, directory, directory.obtainLock(AspenDirectory.WriteLock), service, writeLimit)
     catch
       case e: Throwable =>
         directory.close()

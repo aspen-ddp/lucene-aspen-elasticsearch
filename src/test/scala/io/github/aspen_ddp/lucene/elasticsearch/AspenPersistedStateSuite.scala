@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.common.transaction.TransactionId
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig}
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos}
-import org.apache.lucene.store.IOContext
+import org.apache.lucene.store.{FilterDirectory, IOContext, IndexInput}
 import org.elasticsearch.ExceptionsHelper
 import org.elasticsearch.TransportVersion
 import org.elasticsearch.action.support.PlainActionFuture
@@ -34,7 +34,7 @@ import org.elasticsearch.xcontent.{NamedXContentRegistry, ToXContent}
 
 import java.io.IOException
 import java.net.InetAddress
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, NoSuchFileException, Path}
 import java.util.concurrent.{CountDownLatch, ExecutorService, Executors, TimeUnit}
 import java.util.function.UnaryOperator
 import scala.concurrent.duration.*
@@ -522,6 +522,25 @@ class AspenPersistedStateSuite extends AspenElasticsearchSuite:
     failsToLoad(Node("b")).getClass should be (classOf[ClusterStateDamaged])
     failsToLoad(Node("c")).getClass should be (classOf[ClusterStateDamaged])
 
+  stest("a read that fails while the index is checked is not taken for corruption"):
+    storeOne()
+    withDirectory: d =>
+      d.setLockToken(await(record.claim(1, "test")))
+      Using.resource(d.obtainLock(AspenDirectory.WriteLock)): lock =>
+        val service = newService("b")
+        service.check(d, lock, "whole")
+        for suffix <- List(".cfs", ".si", "segments_1") do
+          val timeout = new IOException("timed out")
+          val failing = new FilterDirectory(d):
+            override def openInput(name: String, context: IOContext): IndexInput =
+              if name.endsWith(suffix) then throw timeout else super.openInput(name, context)
+          intercept[IOException](service.check(failing, lock, "unreadable")) should be theSameInstanceAs timeout
+          val missing = new FilterDirectory(d):
+            override def openInput(name: String, context: IOContext): IndexInput =
+              if name.endsWith(suffix) then throw new NoSuchFileException(name) else super.openInput(name, context)
+          a [ClusterStateDamaged] should be thrownBy service.check(missing, lock, "incomplete")
+        succeed
+
   stest("a state written by a newer version is refused, also by a node that has it in memory"):
     val a = Node("a")
     a.elect()
@@ -597,7 +616,7 @@ class AspenPersistedStateSuite extends AspenElasticsearchSuite:
         val listed = SegmentInfos.getLastCommitGeneration(d.listAll())
         d.setLockToken(await(record.claim(1, "test")))
         Using.resource(d.obtainLock(AspenDirectory.WriteLock)): _ =>
-          val found = AspenClusterStateService.newestCommit(d, 10.seconds).fold(-1L)(_.getGeneration)
+          val found = AspenClusterStateService.newestCommit(d).fold(-1L)(_.getGeneration)
           // What Lucene goes by from here on
           SegmentInfos.getLastCommitGeneration(d.listAll()) should be (found)
           (listed, found)

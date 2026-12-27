@@ -3,14 +3,14 @@ package io.github.aspen_ddp.lucene.elasticsearch
 import io.github.aspen_ddp.aspen.client.{KeyValueObjectState, StopRetrying, Transaction, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision,
   Value}
-import io.github.aspen_ddp.lucene.{AspenIndex, IndexNameInUse, NoSuchIndex}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, IndexNameInUse, NoSuchIndex}
 
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.duration.{Deadline, FiniteDuration}
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, blocking}
 
 /** What a term record holds: the highest term granted and the node it was granted to (0 and empty before the first
   * claim), and the last heartbeat with the term it was sent at (both 0 before the first). A claim leaves the heartbeat
@@ -158,8 +158,12 @@ object AspenTermRecord:
     /** Fails if `index` has files. If they are those of a master whose record was created since it was looked for, the
       * record is there now
       */
-    def requireUnused(index: AspenIndex, deadline: Deadline): Future[Unit] =
-      AspenClusterStateService.listFiles(index, deadline).flatMap: files =>
+    def requireUnused(index: AspenIndex): Future[Unit] =
+      val files = Future(blocking:
+        // Settled, as a file missed would pass for an unused index
+        val directory = AspenDirectory.open(index, node.options.copy(mirror = None, settledReads = true))
+        try directory.listAll().toSeq finally directory.close())(using AspenDirectoryFactory.openers)
+      files.flatMap: files =>
         if files.isEmpty then
           Future.unit
         else
@@ -186,7 +190,7 @@ object AspenTermRecord:
       registeredId().flatMap:
         case Some(id) => openRecord(id)
         case None =>
-          ensureIndex(deadline).flatMap(requireUnused(_, deadline)).flatMap(_ => createRecord(deadline)).recoverWith:
+          ensureIndex(deadline).flatMap(requireUnused).flatMap(_ => createRecord(deadline)).recoverWith:
             case _: KeyAlreadyExists => attempt(deadline)
 
     bounded(node, clusterName, "Opening the term record", node.options.ioTimeout): deadline =>
