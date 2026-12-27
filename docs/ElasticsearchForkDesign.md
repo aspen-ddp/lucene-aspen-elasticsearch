@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** sixteen changes are implemented (sections 4 to 19), and all five stages of
+**Status:** eighteen changes are implemented (sections 4 to 21), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -48,9 +48,11 @@ and warm tiers", "Local size").
 17. [An election strategy named by a plugin](#17-an-election-strategy-named-by-a-plugin)
 18. [How a failed cluster state commit surfaces](#18-how-a-failed-cluster-state-commit-surfaces)
 19. [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins)
-20. [New public API at a glance](#20-new-public-api-at-a-glance)
-21. [Compatibility](#21-compatibility)
-22. [Reviewing tips](#22-reviewing-tips)
+20. [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data)
+21. [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state)
+22. [New public API at a glance](#22-new-public-api-at-a-glance)
+23. [Compatibility](#23-compatibility)
+24. [Reviewing tips](#24-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -80,8 +82,9 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
 5. **Cluster state is stored on local disks.** Elasticsearch already lets a plugin supply the persisted state, the
    service that writes it and the election strategy, which is how stateless mode keeps cluster state in an object
    store. But a plugin can select its strategy only through a setting the voting-only plugin also sets, a failed
-   commit stops the node, and the incremental write is closed to other packages. Sections 17 to 19 lift these. The
-   plugin's side, cluster state in Aspen, is planned
+   commit stops the node, the incremental write is closed to other packages, and a state the plugin loads itself skips
+   the version check and the metadata upgrade. Sections 17 to 21 lift these. The plugin's side,
+   cluster state in Aspen, is planned
    (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`).
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
@@ -121,6 +124,8 @@ extension points.
 | [An election strategy named by a plugin](#17-an-election-strategy-named-by-a-plugin) | implemented (`Let a plugin name the election strategy`) | `ClusterCoordinationPlugin`, `DiscoveryModule` |
 | [How a failed cluster state commit surfaces](#18-how-a-failed-cluster-state-commit-surfaces) | implemented (`Let a service choose how a failed commit surfaces`) | `PersistedClusterStateService` |
 | [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins) | implemented (`Open cluster state writes to plugin services`) | `PersistedClusterStateService` |
+| [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data) | implemented (`Read node metadata from commit user data`) | `PersistedClusterStateService` |
+| [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state) | implemented (`Let plugins upgrade the metadata they load`) | `ClusterCoordinationPlugin`, `GatewayMetaState`, `Plugin` (javadoc) |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -808,7 +813,91 @@ Nothing that compiled before behaves differently.
 
 None of its own: `PersistedClusterStateServiceTests` and `GatewayMetaStatePersistedStateTests` cover both methods.
 
-## 20. New public API at a glance
+## 20. Node metadata from a commit's user data
+
+**Commit:** `Read node metadata from commit user data`.
+
+### The problem
+
+Each cluster state commit records, in its Lucene user data, the ID and version of the node that wrote it and the oldest
+index version in it. At startup a node reads these from its data paths and refuses to start if the version is newer
+than its own, or too old to upgrade from directly (`NodeMetadata.verifyUpgradeToCurrentVersion`). The one reader,
+`PersistedClusterStateService.nodeMetadata(Path...)`, opens local paths, and the keys are not public. A service whose
+commits are in another `Directory` could not make this check.
+
+### The change
+
+`public static NodeMetadata nodeMetadata(Map<String, String> userData)` reads it from the user data of any commit, and
+the path version uses it for the first path that has a commit. User data without the node ID or the node version, or
+with a version that is not readable, is a `CorruptStateException`. A missing oldest index version is still
+`IndexVersions.ZERO`, since older versions did not record it.
+
+### Why it is built this way
+
+Making the keys public instead would have each caller repeat the parsing and tie it to the format. The method returns
+`NodeMetadata`, whose public check gives the messages an operator already knows. A damaged commit is an exception of
+the kind the class throws for other damage, rather than an assertion, because the caller may have been given a commit
+from anywhere.
+
+### Compatibility
+
+Valid commits give the same result from the data paths, node ID check included, and its assertions stay. With
+assertions off, damaged user data in the first path is now a `CorruptStateException`: an unreadable or missing version
+was a `NumberFormatException`, and a missing node ID was passed over.
+
+### Tests
+
+`PersistedClusterStateServiceTests.testNodeMetadataFromCommitUserData`: the same result as from the data paths, a newer
+version refused by the check, no oldest index version, and missing and unreadable values. The path version's existing
+tests, there and in `OverrideNodeVersionCommandTests` and `NodeEnvironmentTests`, pass unchanged.
+
+## 21. The metadata upgrade for a plugin's persisted state
+
+**Commit:** `Let plugins upgrade the metadata they load`.
+
+### The problem
+
+`GatewayMetaState` upgrades the metadata a master-eligible node loads from its data paths. It refuses an index too old
+for this version, removes old tier filters, and runs the installed plugins' upgraders of templates and custom metadata.
+A plugin's `PersistedStateFactory` is given neither service this needs (`IndexMetadataVerifier`, `MetadataUpgrader`).
+Where every master loads its state through such a plugin, no version upgrade would ever run it.
+
+### The change
+
+`ClusterCoordinationPlugin` gains `getPersistedStateFactory(UnaryOperator<Metadata> metadataUpgrade)`, which by default
+calls `getPersistedStateFactory()`. `GatewayMetaState` calls the new one, with its own `upgradeMetadataForNode` bound to
+both services. The plugin applies the function to every state it loads from durable storage, before using it.
+
+### Why it is built this way
+
+- **An overload on the plugin, not on `PersistedStateFactory`.** The factory is a functional interface that plugins
+  implement with a lambda. A second, defaulted method there would leave a plugin that needs the function to write a
+  class and also implement the old method, which nothing would call. Here it overrides one method and still returns a
+  lambda. Adding a parameter to the existing method would break every implementation.
+- **A function, not the two services.** The plugin runs exactly what Elasticsearch runs, and later changes to it, and
+  needs to know neither.
+- **Applied by the plugin, not by `GatewayMetaState` to what the factory returns.** A plugin may load states long after
+  startup, for instance each time its node becomes master.
+- **It may be called from any thread, repeatedly.** With the arguments used here, `IndexMetadataVerifier` works only on
+  its input, and `MetadataUpgrader` copies the templates on each call. Every upgrader in the repository depends only on
+  its input, and `TemplateUpgradeService` already runs the template ones after startup. The javadoc of the two
+  upgrader methods in `Plugin` now asks this of all plugins.
+
+It does not cover the version that wrote the state (section 20), nor the archiving of unknown cluster settings
+(`ClusterStateUpdaters.upgradeAndArchiveUnknownOrInvalidSettings`, already public).
+
+### Compatibility
+
+Plugins that override the existing method, stateless mode's included, are called through the default and behave as
+before. Without a plugin's factory nothing changes.
+
+### Tests
+
+`GatewayMetaStateTests.testPluggablePersistedStateUpgradesLoadedMetadata`: a plugin's factory applies the upgrade, which
+still works after startup and returns upgraded metadata as it is, and an index the verifier refuses stops the start. The
+existing `testPluggablePersistedStateValidation` covers a plugin with only the old method.
+
+## 22. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -830,10 +919,12 @@ None of its own: `PersistedClusterStateServiceTests` and `GatewayMetaStatePersis
 | `ClusterCoordinationPlugin#getElectionStrategyName()` | The election strategy a plugin requires, over the setting |
 | `PersistedClusterStateService#onCommitFailure(IOException)` | Protected: the exception a failed cluster state commit throws |
 | `PersistedClusterStateService.Writer#writeIncrementalStateAndCommit`, `PersistedClusterStateService#writeLegacyNodeMetadata` | Now public, for a plugin's persisted state |
+| `PersistedClusterStateService#nodeMetadata(Map<String, String>)` | Which node and version wrote a cluster state commit, from its user data |
+| `ClusterCoordinationPlugin#getPersistedStateFactory(UnaryOperator<Metadata>)` | A plugin's persisted state, given the upgrade to apply to metadata it loads |
 | (none) | Sections 13, 15 and 16 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 21. Compatibility
+## 23. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -858,8 +949,10 @@ For clusters that do not use these extension points, nothing changes:
 - **An election strategy named by a plugin:** the setting decides unless a plugin names one.
 - **How a failed cluster state commit surfaces:** still an `IOError` unless a plugin's service overrides the hook.
 - **Cluster state writes open to plugins:** visibility only.
+- **Node metadata from a commit's user data:** the same result for valid commits; damaged ones fail more clearly.
+- **The metadata upgrade for a plugin's persisted state:** the new method calls the old one unless overridden.
 
-## 22. Reviewing tips
+## 24. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
