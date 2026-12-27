@@ -23,6 +23,7 @@ final class NodeLink(target: AspenClient)(using ExecutionContext):
   /** The transactions left until the cut that `cutAt` asked for, and whether that one still commits */
   private val left = AtomicInteger(-1)
   @volatile private var commits = false
+  @volatile private var counts: () => Boolean = () => true
 
   val client: AspenClient = wrap(target, classOf[AspenClient])
 
@@ -30,11 +31,13 @@ final class NodeLink(target: AspenClient)(using ExecutionContext):
 
   def wasCut: Boolean = isCut
 
-  /** Cuts the link at the node's transaction after the next `n`: before it is sent, or with `committed`, once it has
-    * committed and before the node learns of it
+  /** Cuts the link at the node's transaction after the next `n` of those that `counted` holds for: before it is sent,
+    * or with `committed`, once it has committed and before the node learns of it. `counted` is asked on the thread that
+    * starts the transaction (`NodeLink.callers`), and the others, a heartbeat or a lease renewal say, go on as ever
     */
-  def cutAt(n: Int, committed: Boolean): Unit =
+  def cutAt(n: Int, committed: Boolean)(counted: => Boolean): Unit =
     commits = committed
+    counts = () => counted
     left.set(n)
 
   private def dead: IOException = new IOException(Message)
@@ -44,7 +47,7 @@ final class NodeLink(target: AspenClient)(using ExecutionContext):
 
   private def transact(prepare: Transaction => Future[Any], run: (Transaction => Future[Any]) => Future[Any])
       : Future[Any] =
-    val last = left.get >= 0 && left.getAndDecrement() == 0
+    val last = left.get >= 0 && counts() && left.getAndDecrement() == 0
     if last && !commits then
       cut()
     def result = run(tx => alive(prepare(tx)))
@@ -72,6 +75,12 @@ final class NodeLink(target: AspenClient)(using ExecutionContext):
 object NodeLink:
   /** The message of the `IOException` that everything fails with once the link is cut */
   val Message = "simulated crash: this node no longer reaches Aspen"
+
+  /** Of a thread that starts a transaction: the methods of class `cls` that it is in, innermost first. A closure's name
+    * begins with that of the method it is in
+    */
+  def callers(cls: String): Seq[String] =
+    Thread.currentThread.getStackTrace.toSeq.filter(_.getClassName == cls).map(_.getMethodName)
 
   private val NoWait: () => Future[Unit] = () => Future.unit
 

@@ -299,6 +299,20 @@ class AspenClusterRecoverySuite extends AspenElasticsearchSuite:
   /** Where in a write the only node dies: at its transaction after the next `n`, not sent, or committed unseen */
   private val Cuts = for n <- 0 to 1; committed <- List(false, true) yield (n, committed)
 
+  /** Of lucene-aspen */
+  private val FileTable = "io.github.aspen_ddp.lucene.impl.FileTable"
+  private val LogStore = "io.github.aspen_ddp.lucene.impl.LogStore"
+
+  /** Whether the transaction that this thread is about to start is one of the two that store a small cluster state: the
+    * first writes its files (`createComplete`, by its `attempt`), the second makes them the last commit. Not the later
+    * ones that delete the files of the state before
+    */
+  private def storesState: Boolean =
+    NodeLink.callers(FileTable).exists(m => m.startsWith("attempt") || m.startsWith("rename"))
+
+  /** Whether it is one that appends to a translog: the first writes an operation, the second its global checkpoint */
+  private def appendsToTranslog: Boolean = NodeLink.callers(LogStore).exists(_.startsWith("commitBatch"))
+
   atest("the only node is lost at each step of a cluster state write, and of a document's"):
     val rounds = Cuts.size * 2
     withAspenCluster(rounds + 1, settings = inMode(1), firstNodes = Some(1), seeds = Some(i => Seq(i))): cluster =>
@@ -308,34 +322,41 @@ class AspenClusterRecoverySuite extends AspenElasticsearchSuite:
         cluster.wipeNode(i)
         cluster.startNode(i + 1)
         awaitPrimaries(cluster, i + 1): Unit
-      def cut(i: Int, n: Int, committed: Boolean): NodeLink =
-        val link = TestAspenSystems.link(cluster.systemId.get, cluster.nodeName(i)).get
-        link.cutAt(n, committed)
-        link
+      def link(i: Int): NodeLink = TestAspenSystems.link(cluster.systemId.get, cluster.nodeName(i)).get
       for ((n, committed), i) <- Cuts.zipWithIndex do
         withClue(s"cluster state, transaction $n, committed $committed: "):
           note(cluster, i, s"old $i") shouldBe true
-          val link = cut(i, n, committed)
+          // No other change of the state is under way
+          cluster.awaitCluster()
+          link(i).cutAt(n, committed)(storesState)
           val acked = note(cluster, i, s"new $i", 2.seconds)
-          eventually(10.seconds)(link.wasCut) shouldBe true
+          eventually(10.seconds)(link(i).wasCut) shouldBe true
           acked shouldBe false
           replace(i)
           info(s"cluster state, transaction $n, committed $committed: ${noted(cluster, i + 1)}")
-          noted(cluster, i + 1) should (be(s"old $i") or be(s"new $i"))
+          // Stored by the second transaction, and by nothing less
+          noted(cluster, i + 1) shouldBe (if n == 1 && committed then s"new $i" else s"old $i")
       for ((n, committed), k) <- Cuts.zipWithIndex do
         withClue(s"document, transaction $n, committed $committed: "):
           val i = k + Cuts.size
           def write(source: Int) = cluster.client(i).prepareIndex("docs").setId("a").setSource("n", source)
             .get(TestCluster.timeValue(5.seconds))
           val before = write(i).getVersion
-          val link = cut(i, n, committed)
+          val shard = shardOn(cluster, i, "docs")
+          eventually(10.seconds)(shard.getLastSyncedGlobalCheckpoint == shard.getLastKnownGlobalCheckpoint &&
+            !shard.isSyncNeeded) shouldBe true
+          link(i).cutAt(n, committed)(appendsToTranslog)
           val acked = Try(write(-i)).isSuccess
-          eventually(10.seconds)(link.wasCut) shouldBe true
+          eventually(10.seconds)(link(i).wasCut) shouldBe true
           replace(i)
           val found = cluster.client(i + 1).prepareGet("docs", "a").get(timeout)
           info(s"document, transaction $n, committed $committed: acknowledged $acked, found ${found.getSourceAsString}")
-          val outcomes = if acked then Seq((-i, before + 1)) else Seq((-i, before + 1), (i, before))
-          outcomes should contain ((found.getSourceAsMap.get("n"), found.getVersion))
+          // Stored by the first transaction, and not acknowledged before it
+          val stored = n == 1 || committed
+          if n == 0 then
+            acked shouldBe false
+          found.getSourceAsMap.get("n").asInstanceOf[Int] shouldBe (if stored then -i else i)
+          found.getVersion shouldBe (if stored then before + 1 else before)
       cluster.fatalErrors shouldBe empty
 
   // ---- An old master ----
