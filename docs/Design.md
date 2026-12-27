@@ -129,6 +129,14 @@ explains each in full.
 - **No search warmers on an unsearchable copy (implemented).** `IndexWarmer`, which loads global ordinals and bitset
   filters for the next search at each refresh, does nothing on an `INDEX_ONLY` copy. Elasticsearch leaves that work out
   on indexing nodes only in stateless mode; a separated index's primary needs it left out too.
+- **An election strategy named by a plugin (implemented).** `ClusterCoordinationPlugin.getElectionStrategyName()` wins
+  over `cluster.election.strategy`, which the voting-only node plugin already sets and two plugins may not both set.
+  This and the next two are for cluster state in Aspen, which is planned
+  (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`); nothing in the plugin uses them yet.
+- **How a failed cluster state commit surfaces (implemented).** `PersistedClusterStateService.onCommitFailure` lets a
+  service throw an ordinary exception where the default `IOError` stops the node.
+- **Cluster state writes open to plugins (implemented).** `Writer.writeIncrementalStateAndCommit` and
+  `writeLegacyNodeMetadata` are public.
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 

@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** thirteen changes are implemented (sections 4 to 16), and all five stages of
+**Status:** sixteen changes are implemented (sections 4 to 19), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -45,9 +45,12 @@ and warm tiers", "Local size").
 14. [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary)
 15. [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators)
 16. [No search warmers on an unsearchable copy](#16-no-search-warmers-on-an-unsearchable-copy)
-17. [New public API at a glance](#17-new-public-api-at-a-glance)
-18. [Compatibility](#18-compatibility)
-19. [Reviewing tips](#19-reviewing-tips)
+17. [An election strategy named by a plugin](#17-an-election-strategy-named-by-a-plugin)
+18. [How a failed cluster state commit surfaces](#18-how-a-failed-cluster-state-commit-surfaces)
+19. [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins)
+20. [New public API at a glance](#20-new-public-api-at-a-glance)
+21. [Compatibility](#21-compatibility)
+22. [Reviewing tips](#22-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -74,6 +77,12 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
 4. **A few checks name stateless.** An assertion accepts an in-sync reset only for the allocator named `stateless`;
    realtime term vectors on search replicas are routed to the primary only in stateless mode; only `stateless` indices
    get the 5 s refresh default that a shared store wants.
+5. **Cluster state is stored on local disks.** Elasticsearch already lets a plugin supply the persisted state, the
+   service that writes it and the election strategy, which is how stateless mode keeps cluster state in an object
+   store. But a plugin can select its strategy only through a setting the voting-only plugin also sets, a failed
+   commit stops the node, and the incremental write is closed to other packages. Sections 17 to 19 lift these. The
+   plugin's side, cluster state in Aspen, is planned
+   (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`).
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
 extension points.
@@ -109,6 +118,9 @@ extension points.
 | [Copy-free relocation of a searchable primary](#14-copy-free-relocation-of-a-searchable-primary) | implemented (`Relocate shared-store primaries copy-free`, stage 3) | `IndexStorePlugin.DirectoryFactory`, `Store`, `IndexService`, `PeerRecoveryTargetService` |
 | [A 5 s refresh default for shared-store allocators](#15-a-5-s-refresh-default-for-shared-store-allocators) | implemented (`Default 5s refresh for shared-store allocators`) | `IndexSettings` |
 | [No search warmers on an unsearchable copy](#16-no-search-warmers-on-an-unsearchable-copy) | implemented (`Skip search warmers on unsearchable shards`) | `IndexWarmer` |
+| [An election strategy named by a plugin](#17-an-election-strategy-named-by-a-plugin) | implemented (`Let a plugin name the election strategy`) | `ClusterCoordinationPlugin`, `DiscoveryModule` |
+| [How a failed cluster state commit surfaces](#18-how-a-failed-cluster-state-commit-surfaces) | implemented (`Let a service choose how a failed commit surfaces`) | `PersistedClusterStateService` |
+| [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins) | implemented (`Open cluster state writes to plugin services`) | `PersistedClusterStateService` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -669,7 +681,125 @@ counted empty ones.
 `IndexWarmerTests.testWarmsOnlySearchableCopies`: a listener runs, and a warm is recorded, for a copy of each role but
 `INDEX_ONLY`. `ShardRoutingRoleIT` and `FieldDataLoadingIT` pass unchanged.
 
-## 17. New public API at a glance
+## 17. An election strategy named by a plugin
+
+**Commit:** `Let a plugin name the election strategy`.
+
+### The problem
+
+A plugin registers election strategies through `ClusterCoordinationPlugin.getElectionStrategies()`, but the node uses
+the one `cluster.election.strategy` names. A plugin can only supply that setting from `additionalSettings`, and
+`Node.mergePluginSettings` refuses to start a node on which two plugins supply the same key. The voting-only node
+plugin, in every default distribution, already supplies this one. So no other plugin can select its strategy itself.
+
+### The change
+
+`ClusterCoordinationPlugin.getElectionStrategyName()`, an `Optional<String>`, empty by default. `DiscoveryModule` uses
+the name a plugin gives instead of the setting. More than one plugin giving a name is an `IllegalStateException`, even
+if the names are equal; a name nobody registered is the same `IllegalArgumentException` as for the setting. Both stop
+the node from starting.
+
+### Why it is built this way
+
+- **The name wins over the setting.** The setting always has a value where the voting-only plugin is installed, so a
+  name that yielded to it would never apply. A plugin names a strategy because its cluster state is unsafe without
+  it, so an operator's setting does not override it either. It is ignored without a message.
+- **A name, not a strategy.** Strategies are already registered by name; this only selects among them.
+- **Two names fail,** as two reconfigurators or two pre-vote collectors already do in the same class.
+- **Merging the plugins' settings more leniently** was rejected: which plugin's value won would depend on load order.
+
+### Compatibility
+
+With no plugin naming a strategy, the setting selects it as before, with the same error for an unknown one. When one
+does, the voting-only strategy is not used, so that plugin's voting-only nodes lose its extra quorum rule: a plugin
+that names a strategy takes responsibility for the whole election.
+
+### Tests
+
+`DiscoveryModuleTests`: `testElectionStrategyFromSetting`, `testElectionStrategyNamedByPluginOverridesSetting` (over no
+setting, a known one and an unknown one), `testRejectsMultipleElectionStrategyNames` and `testUnknownElectionStrategy`
+(from the setting and from a plugin).
+
+## 18. How a failed cluster state commit surfaces
+
+**Commit:** `Let a service choose how a failed commit surfaces`.
+
+### The problem
+
+When a Lucene commit of the cluster state fails, `PersistedClusterStateService.Writer` throws an `IOError`, which
+Elasticsearch's uncaught exception handler turns into the end of the process. For a local disk that is right: whether
+the old or the new state is stored is unknown, and restarting reads what is there. On a store that fences a deposed
+master, a failed commit is an expected event: the node lost its mastership, or cannot reach the store. It should stop
+being master and go on serving its shards.
+
+### The change
+
+A protected method on the service, `RuntimeException onCommitFailure(IOException e)`, supplies the exception the writer
+throws. The default does not return: it throws the same `IOError`.
+
+The writer calls it in one place, `Writer.completeCommit`, through which every kind of write commits: full,
+incremental, and the term alone. The writer is closed first, so a failed one is never reused, and a failure to close
+it is added to `e` as suppressed, as before.
+
+### Why it is built this way
+
+- **A hook on the service, not a flag.** A plugin already supplies the service, and the exception's type is its own to
+  choose, so its persisted state can tell a failed commit from other failures.
+- **The default throws because `IOError` is an `Error`,** which a method returning `RuntimeException` cannot return.
+  Returning `Throwable` would push a cast or a wider `throws` onto the writer.
+- **Only the final step of the commit goes through it.** Other failures were never an `IOError`, and still reach the
+  caller as they are: an `IOException` while adding documents, flushing or preparing the commit (which is where files
+  are synced), and unchecked exceptions such as Lucene's `AlreadyClosedException` at any step. A failure to prepare or
+  complete a commit always closes the writer. An earlier one closes it only when Lucene closed its index writer, so
+  a persisted state that must never reuse a writer after a failure closes it itself.
+
+### Compatibility
+
+A service that does not override the method behaves as before, `IOError` and its cause included.
+
+### Tests
+
+`PersistedClusterStateServiceTests.testThrowsExceptionFromCommitFailureHook`: for each kind of write, with and without
+a failure to close, an override's exception is the one thrown, the closing failure is suppressed in its cause and the
+writer is closed. The existing `testCrashesWithIOErrorOnCommitFailure` checks the default.
+
+## 19. Cluster state writes open to plugins
+
+**Commit:** `Open cluster state writes to plugin services`.
+
+### The problem
+
+`PersistedClusterStateService.Writer` is public, with the full write and the write of a term alone, but its incremental
+write was package-private, as was the service's `writeLegacyNodeMetadata`. A plugin's persisted state could therefore
+only rewrite the whole state on each update, unless it extended Elasticsearch's own, and could not write the node
+metadata file from which a node keeps its ID when its data path holds no cluster state.
+
+### The change
+
+`Writer.writeIncrementalStateAndCommit` and `PersistedClusterStateService.writeLegacyNodeMetadata` are public. No code
+changes; their javadoc now states what callers inside the package knew:
+
+- An incremental write needs a full one by the same writer first, and the previous state passed must be the one that
+  writer last committed, in the same term.
+- The node metadata file is written only once the node's coordination state is durable. Otherwise a crash in between
+  could bring the node back under its old ID having forgotten the term it had accepted.
+
+### Why it is built this way
+
+The alternative is a plugin subclassing `GatewayMetaState.LucenePersistedState`, as stateless does, which makes the
+incremental write itself. But that class opens a writer in its constructor, when the node starts, and replaces a writer
+that failed with a new one. A store fenced by term wants a writer only on the elected master, and never a new one in
+the same term.
+
+### Compatibility
+
+Nothing that compiled before behaves differently.
+
+### Tests
+
+None of its own: `PersistedClusterStateServiceTests` and `GatewayMetaStatePersistedStateTests` cover both methods.
+
+## 20. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -688,10 +818,13 @@ counted empty ones.
 | `ShardRoutingRoleStrategy#newEmptyRole(int, IndexMetadata)`, `#newReplicaRole(IndexMetadata)`, `#newRestoredRole(int, IndexMetadata)` | A copy's role chosen per index |
 | `RoutingTable.Builder#updateNumberOfReplicas(int, String[], Predicate<String>, Function<String, IndexMetadata>)` | A replica count change that tells the strategy each index; the forms without the lookup are deprecated |
 | `Engine#getSegmentInfo(SegmentInfos)`, `#getSegmentInfo(SegmentInfos, boolean, boolean)` | Now `protected final`: segment reporting for engines in plugins |
+| `ClusterCoordinationPlugin#getElectionStrategyName()` | The election strategy a plugin requires, over the setting |
+| `PersistedClusterStateService#onCommitFailure(IOException)` | Protected: the exception a failed cluster state commit throws |
+| `PersistedClusterStateService.Writer#writeIncrementalStateAndCommit`, `PersistedClusterStateService#writeLegacyNodeMetadata` | Now public, for a plugin's persisted state |
 | (none) | Sections 13, 15 and 16 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 18. Compatibility
+## 21. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -713,8 +846,11 @@ For clusters that do not use these extension points, nothing changes:
 - **The 5 s refresh default:** indices on the gateway allocator keep 1 s; searchable snapshot indices report a 5 s
   default, which changes nothing for a read-only index.
 - **No search warmers on an unsearchable copy:** only `INDEX_ONLY` copies differ, and only a role strategy makes one.
+- **An election strategy named by a plugin:** the setting decides unless a plugin names one.
+- **How a failed cluster state commit surfaces:** still an `IOError` unless a plugin's service overrides the hook.
+- **Cluster state writes open to plugins:** visibility only.
 
-## 19. Reviewing tips
+## 22. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the
