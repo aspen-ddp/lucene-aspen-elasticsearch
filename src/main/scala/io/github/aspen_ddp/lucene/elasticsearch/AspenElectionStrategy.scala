@@ -1,0 +1,85 @@
+package io.github.aspen_ddp.lucene.elasticsearch
+
+import org.elasticsearch.action.ActionListener
+import org.elasticsearch.cluster.ClusterState
+import org.elasticsearch.cluster.coordination.CoordinationMetadata.VotingConfiguration
+import org.elasticsearch.cluster.coordination.CoordinationState.VoteCollection
+import org.elasticsearch.cluster.coordination.{CoordinationStateRejectedException, ElectionStrategy, StartJoinRequest}
+import org.elasticsearch.cluster.node.DiscoveryNode
+import org.elasticsearch.threadpool.ThreadPool
+
+import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future}
+
+/** Elections decided by the cluster's term record instead of by votes: a node stands only at a term the record granted
+  * to it, and the record grants each term once, so a term has one candidate whatever nodes have forgotten. The
+  * candidate's own vote then elects it. See "Cluster state in Aspen" in docs/Design.md. Threads: `AspenTermCalls`
+  *
+  * @param record see `AspenTermCalls`
+  */
+final class AspenElectionStrategy(record: () => Future[AspenTermRecord], threadPool: ThreadPool)(using ExecutionContext)
+  extends ElectionStrategy:
+  import AspenElectionStrategy.*
+
+  private val calls = AspenTermCalls(record, threadPool)
+
+  /** Claims a term for the candidate and starts the election at the term granted, which is `proposedTerm` or higher. No
+    * grant, no election: a failed claim only fails the listener, and Elasticsearch tries again
+    */
+  override def onNewElection(candidate: DiscoveryNode, proposedTerm: Long,
+                             listener: ActionListener[StartJoinRequest]): Unit =
+    calls(ClaimLimit, listener): (r, limit) =>
+      r.claim(proposedTerm, candidate.getId, limit).map(granted => new StartJoinRequest(candidate, granted))
+
+  /** Fails unless the record can be read and still holds `term`. This only stops a deposed master early: a claim may
+    * follow the read at once. What keeps its writes out is the state index's `write.lock`
+    */
+  override def beforeCommit(term: Long, version: Long, listener: ActionListener[Void]): Unit =
+    calls(CommitCheckLimit, listener): (r, limit) =>
+      r.read(limit).map[Void]: state =>
+        if state.term != term then
+          throw new CoordinationStateRejectedException(s"cluster state version $version of term $term is not " +
+            s"committed: the current term is ${state.term}, claimed by node ${state.owner}")
+        null
+
+  /** The configurations don't matter: a recovered state names the voters of a cluster that may be gone */
+  override def isElectionQuorum(localNode: DiscoveryNode, localCurrentTerm: Long, localAcceptedTerm: Long,
+                                localAcceptedVersion: Long, lastCommittedConfiguration: VotingConfiguration,
+                                lastAcceptedConfiguration: VotingConfiguration, joinVotes: VoteCollection): Boolean =
+    joinVotes.containsVoteFor(localNode)
+
+  /** The master's own acceptance, which is what made the state durable in Aspen. Each new master makes itself the only
+    * voter of the states it publishes (`SingleNodeReconfigurator`). With any other configuration, votes would not prove
+    * that the master accepted the state, so there is no quorum
+    */
+  override def isPublishQuorum(votes: VoteCollection, lastCommittedConfiguration: VotingConfiguration,
+                               latestPublishedConfiguration: VotingConfiguration): Boolean =
+    latestPublishedConfiguration.getNodeIds.size == 1 && votes.isQuorum(latestPublishedConfiguration)
+
+  /** Never: a new master replaces the voter of the state it recovered, committed or not */
+  override def isInvalidReconfiguration(clusterState: ClusterState, lastAcceptedConfiguration: VotingConfiguration,
+                                        lastCommittedConfiguration: VotingConfiguration): Boolean = false
+
+  /** Always, voting exclusions or not: any one master-eligible node must be able to run the cluster */
+  override def nodeMayWinElection(lastAcceptedState: ClusterState,
+                                  node: DiscoveryNode): ElectionStrategy.NodeEligibility =
+    ElectionStrategy.NODE_MAY_WIN_ELECTION
+
+  override protected def satisfiesAdditionalQuorumConstraints(
+      localNode: DiscoveryNode, localCurrentTerm: Long, localAcceptedTerm: Long, localAcceptedVersion: Long,
+      lastCommittedConfiguration: VotingConfiguration, lastAcceptedConfiguration: VotingConfiguration,
+      joinVotes: VoteCollection): Boolean = true
+
+object AspenElectionStrategy:
+  /** The name it is registered under */
+  val Name = "aspen"
+
+  /** Long enough to settle a claim whose outcome Aspen reports as unknown, which takes about 22 s. A claim still
+    * retrying long after its election was given up could only depose the master elected meanwhile
+    */
+  private[elasticsearch] val ClaimLimit: FiniteDuration = 30.seconds
+
+  /** With the 20 s a state write may take, within Elasticsearch's 30 s publication timeout: a publication must not find
+    * itself committed after it was given up
+    */
+  private[elasticsearch] val CommitCheckLimit: FiniteDuration = 8.seconds

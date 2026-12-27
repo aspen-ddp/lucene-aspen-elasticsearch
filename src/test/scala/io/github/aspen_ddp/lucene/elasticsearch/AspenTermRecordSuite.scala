@@ -342,6 +342,21 @@ class AspenTermRecordSuite extends AspenElasticsearchSuite:
       all (failures.map(_.getMessage)) should include (Cluster)
       state should be (TermState(0, "", 0, 0))
 
+  atest("a call's own limit is shorter than the node's, and never longer"):
+    for
+      r <- record()
+      short <- record(300.millis)
+      _ <- waitForTransactionsToComplete()
+      failures <- within(10.seconds, "the calls"):
+        net.withObjectReadsSilenced(Set(r.pointer.id)):
+          Future.sequence(List(r.read(300.millis).failed, r.claim(1, "node-a", 300.millis).failed,
+            r.heartbeat(0, 1, 300.millis).failed, short.read(60.seconds).failed))
+      state <- r.read()
+    yield
+      all (failures) shouldBe an [IOException]
+      all (failures.map(_.getMessage)) should include ("300 milliseconds")
+      state should be (TermState(0, "", 0, 0))
+
   test("the registry names are the documented ones"):
     stateIndexName(Cluster) should be (IndexName)
     RegistryNamespace should not be AspenIndex.RegistryNamespace

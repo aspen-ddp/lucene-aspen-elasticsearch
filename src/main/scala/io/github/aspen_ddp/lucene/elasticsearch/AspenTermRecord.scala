@@ -9,7 +9,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 
 /** What a term record holds: the highest term granted and the node it was granted to (0 and empty before the first
@@ -32,8 +32,9 @@ final class ClusterStateMissing(message: String) extends IOException(message)
   * commits, terms only rise, and a claim and a heartbeat cannot overwrite each other.
   *
   * Reads are settled (`AspenClient.settledReaderBy`): they reflect every write committed before they began. Every call
-  * takes at most the node's `ioTimeout` and then fails, as every other failure does, with an `IOException` naming the
-  * cluster. A write it had already sent may still commit: at worst a term is lost, granted to nobody
+  * takes at most the node's `ioTimeout`, or its own `limit` if that is shorter, and then fails, as every other failure
+  * does, with an `IOException` naming the cluster. It starts no further attempt then, but a write it had already sent
+  * may still commit: at worst a term is lost, granted to nobody
   *
   * @param node the node whose client and options it uses
   */
@@ -46,8 +47,8 @@ final class AspenTermRecord private (val node: AspenNode, clusterName: String,
   /** The name of the lucene-aspen index that holds the cluster's state */
   val stateIndexName: String = AspenTermRecord.stateIndexName(clusterName)
 
-  def read(): Future[TermState] =
-    bounded(node, clusterName, "Reading the term record"): deadline =>
+  def read(limit: FiniteDuration = node.options.ioTimeout): Future[TermState] =
+    bounded(node, clusterName, "Reading the term record", limit): deadline =>
       load(deadline).map(decode)
 
   /** Claims a term for the node `owner` and returns the term granted: `proposed`, or the one after the record's if that
@@ -62,8 +63,8 @@ final class AspenTermRecord private (val node: AspenNode, clusterName: String,
     * finds it. An attempt that committed and was superseded before that read has lost its term. A claim not settled in
     * time fails
     */
-  def claim(proposed: Long, owner: String): Future[Long] =
-    bounded(node, clusterName, "Claiming a term"): deadline =>
+  def claim(proposed: Long, owner: String, limit: FiniteDuration = node.options.ioTimeout): Future[Long] =
+    bounded(node, clusterName, "Claiming a term", limit): deadline =>
       // The term each attempt of this call would be granted, by the revision it would write. Attempts run one at a time
       @volatile var attempts = Map.empty[ObjectRevision, Long]
       retrying(node, deadline):
@@ -82,8 +83,8 @@ final class AspenTermRecord private (val node: AspenNode, clusterName: String,
     * record's term is another. An attempt of unknown outcome is simply repeated: writing a heartbeat twice is harmless,
     * and neither attempt can commit once a claim has
     */
-  def heartbeat(term: Long, millis: Long): Future[Unit] =
-    bounded(node, clusterName, "Writing a heartbeat"): deadline =>
+  def heartbeat(term: Long, millis: Long, limit: FiniteDuration = node.options.ioTimeout): Future[Unit] =
+    bounded(node, clusterName, "Writing a heartbeat", limit): deadline =>
       retrying(node, deadline):
         load(deadline).flatMap: state =>
           val current = decode(state)
@@ -168,7 +169,7 @@ object AspenTermRecord:
           ensureIndex(deadline).flatMap(_ => createRecord(deadline)).recoverWith:
             case _: KeyAlreadyExists => attempt(deadline)
 
-    bounded(node, clusterName, "Opening the term record"): deadline =>
+    bounded(node, clusterName, "Opening the term record", node.options.ioTimeout): deadline =>
       retrying(node, deadline)(attempt(deadline))
 
   // ---- Encoding: two keys, each value a format byte and its fields, big-endian ----
@@ -197,14 +198,15 @@ object AspenTermRecord:
 
   // ---- Limits and failures ----
 
-  /** Runs `f` with a deadline `ioTimeout` from now, failing at the deadline if it has not completed: `f` may then still
-    * be waiting for Aspen, and its outcome is dropped. Every failure is an `IOException` naming the cluster
+  /** Runs `f` with a deadline `limit`, at most `ioTimeout`, from now, failing at the deadline if it has not completed:
+    * `f` may then still be waiting for Aspen, and its outcome is dropped. Every failure is an `IOException` naming the
+    * cluster
     */
-  private def bounded[T](node: AspenNode, clusterName: String, what: String)(f: Deadline => Future[T])
-                        (using ExecutionContext): Future[T] =
-    val limit = node.options.ioTimeout
-    val deadline = limit.fromNow
-    val timeout = node.client.after(limit).flatMap(_ => Future.failed(new IOException(s"timed out after $limit")))
+  private def bounded[T](node: AspenNode, clusterName: String, what: String, limit: FiniteDuration)
+                        (f: Deadline => Future[T])(using ExecutionContext): Future[T] =
+    val bound = limit.min(node.options.ioTimeout)
+    val deadline = bound.fromNow
+    val timeout = node.client.after(bound).flatMap(_ => Future.failed(new IOException(s"timed out after $bound")))
     Future.firstCompletedOf(List(Future.unit.flatMap(_ => f(deadline)), timeout)).recoverWith:
       case e: (TermSuperseded | ClusterStateMissing) => Future.failed(e)
       case e => Future.failed(new IOException(s"$what of cluster $clusterName failed: $e", e))

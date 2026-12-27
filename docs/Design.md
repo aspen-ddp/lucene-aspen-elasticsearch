@@ -1152,11 +1152,11 @@ indexing, and each side scales and fails on its own. Spec:
 
 The limits are listed under "Key trade-offs".
 
-## Cluster state in Aspen (planned; the term record is implemented)
+## Cluster state in Aspen (planned; the term record and elections are implemented)
 
 An opt-in mode that will keep the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
-by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The election strategy, the
-heartbeats, the persisted state and the settings are **planned**: nothing in the plugin uses the term record yet.
+by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The persisted state,
+the settings and the wiring are **planned**: nothing in the plugin uses the parts below yet.
 
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
   It holds the highest term granted, the node it was granted to and the last heartbeat, in this plugin's own format
@@ -1174,6 +1174,26 @@ heartbeats, the persisted state and the settings are **planned**: nothing in the
   any other failure creates nothing. Nodes racing to create end with the same two, and an index left without a record by
   a crash is completed by the next call. A record without its index is damage (`ClusterStateMissing`), never a new
   cluster. A record removed by hand while its index holds a state is not detected: terms would start again from 1.
+- **Elections (implemented, `AspenElectionStrategy`, named `aspen`).** A candidate claims a term and stands at the term
+  granted; without a grant there is no election. Its own vote then elects it, whatever voting configuration the state
+  carries, and its own acceptance commits a state, as each master makes itself the only voter. Voting exclusions do not
+  count. Before a commit the record is read, and the commit fails if the term is another or the read fails: that stops a
+  deposed master early, while `write.lock` is what keeps its writes out. A claim is given up after 30 s (Aspen reports
+  an unknown outcome after about 22 s), the check after 8 s, which with the 20 s of a state write stays within
+  Elasticsearch's 30 s publication timeout.
+- **Heartbeats (implemented, `AspenHeartbeatStore`).** For Elasticsearch's `StoreHeartbeatService`, which stands down
+  after a failed write. So a write is tried again for one heartbeat interval; an attempt is given up after a third of it
+  and overlapped by the next. A late one does no harm, as it requires a revision that is gone once a newer heartbeat
+  or a claim is written. A superseded term ends the retries. The service first reads the current term, and while that fails
+  it only asks again: an idle master outlasts an Aspen outage, unless another node claims a term, and one with a state
+  to write stands down.
+- **Before the first heartbeat** of a new term other candidates may still stand and depose the claimant, as in
+  Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this; an election that takes
+  longer than `cluster.election.duration` (500 ms) needs more rounds.
+- **Threads.** The coordinator calls with its mutex held, so a call only starts work on the plugin's executor. Listeners
+  complete on Elasticsearch's generic pool, in the caller's thread context: they may wait for that mutex, and must send
+  requests in the system context. A call's limit includes the wait for a connection to Aspen, so node startup never
+  waits.
 
 ## Constraints
 
