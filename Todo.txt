@@ -35,3 +35,16 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    - A larger cluster: about 10 small indices, a few hundred documents and seven clients.
    - A rolling upgrade; TLS on HTTP; Kibana, Fleet, machine learning jobs and transforms.
    - A master lost while other nodes stay, and an old node that comes back: tested in process only.
+
+5. A master-eligible node without a state can win an election over one that is up to date
+   With the cluster state in Aspen, a node that has just started stands as soon as the last heartbeat has expired. If it
+   wins, every shard of a healthy cluster is allocated afresh (docs/Design.md, "What the mode costs"). A restarted
+   master is usually back in time to stand.
+   Possible mitigation, not decided: a pre-vote collector of the plugin's own in place of Elasticsearch's
+   AtomicRegisterPreVoteCollector. After the heartbeat check, a node that has accepted no state (version 0) and has
+   discovered other master-eligible nodes in the mode waits one more heartbeat interval before it stands.
+   PreVoteCollector.start is given both the state and the discovered nodes. The others then stand first, and the node
+   still stands afterwards; but where no node has a state, in a new cluster and in one recovered after losing every
+   node, the first election comes later by that interval. It does not help against a node with a clock far ahead that
+   stands before it has discovered any other.
+   Test: three nodes, restart the master, and the allocation IDs of the other nodes' shards are unchanged.

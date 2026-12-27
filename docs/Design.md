@@ -1379,6 +1379,9 @@ configure their own security at their first start each make their own certificat
 ones. And Aspen's own data must have survived: if its hosts shared machines with Elasticsearch, its redundancy has to
 outlive the machines lost.
 
+**Protect Aspen, and the client config that reaches it, as you would a master's disk:** they now hold the security
+indices, the cluster state and the term record, and whoever can write that record can depose the master.
+
 **Then:**
 
 1. Check that Aspen is up. Old nodes that still run need not be stopped: they are fenced once replaced.
@@ -1428,6 +1431,24 @@ heartbeats and leases. From the `kill -9` of the old nodes, in 8 runs:
   one machine (the spec has the measurements), where a local disk took 64 to 81 ms.
 - **Replacing a lost master waits for its heartbeat to expire,** 30 s after the last one by default, in a crash or a
   clean stop. Without the mode the other nodes notice a closed connection at once.
+- **Replacing a master can restart every shard of a healthy cluster.** A candidate needs only an expired heartbeat and
+  its own vote, whatever state it has, and nothing prefers one that is up to date. A master-eligible node that has just
+  started has no state. If it wins, it loads the stored one, which has no routing table, and the cluster goes through
+  gateway recovery (see "Loading"): every primary is allocated afresh and opened again from Aspen, though its node never
+  stopped. No data is lost, but until its primary is back each shard serves nothing: about 1 s for one with nothing to
+  replay, 9 to 27 s for one with operations to replay, and four at a time on each node. A node that followed the old
+  master and has its last state goes on from that if it wins, and the shards stay. When a master is restarted either can
+  happen, as it is usually back before its last heartbeat expires and then stands with the others; if it is the only
+  master-eligible node, it always does. Without the mode, voters with a newer state refuse such a node. `Todo.txt` has a
+  possible mitigation.
+- **The clocks of master-eligible nodes must agree.** A heartbeat carries the time of the master's clock, and a
+  candidate compares it with its own. The heartbeat has expired for it once its clock is `heartbeat_frequency` times
+  `max_missed_heartbeats` past that time, 30 s by default. So a node whose clock is ahead of the master's by that much
+  finds every heartbeat expired, and one ahead by more than the expiry less one `heartbeat_frequency`, 15 s by default,
+  finds those expired that are old enough. Such a node deposes a healthy master if it stands while it has none itself:
+  when it starts, before it has found the master, or when it has lost touch with it. In the first case it has no state
+  either, with the cost above. A master whose clock is ahead is replaced later by as much. Keep the clocks within a
+  small fraction of the expiry, a second or so, as NTP does.
 - **The state has one logical copy,** protected by Aspen's redundancy, instead of one on each master-eligible node.
   Snapshots remain the protection against logical damage.
 - **The restrictions of "Every index in Aspen",** below, and of rolling upgrades, above.

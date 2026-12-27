@@ -86,8 +86,9 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
    service that writes it and the election strategy, which is how stateless mode keeps cluster state in an object
    store. But a plugin can select its strategy only through a setting the voting-only plugin also sets, a failed
    commit stops the node, the incremental write is closed to other packages, a state the plugin loads itself skips
-   the version check and the metadata upgrade, and a candidate that needs no votes but its own still asks every node it
-   discovers to join it. Sections 17 to 22 lift these. The plugin's side is its opt-in
+   the version check and the metadata upgrade, a candidate that needs no votes but its own still asks every node it
+   discovers to join it, and when a node's elections overlap, the failed load of the state for the earlier one makes it
+   stand down from the later one, which it has won. Sections 17 to 22 and 24 lift these. The plugin's side is its opt-in
    mode `aspen.cluster_state.enabled` (Design.md, "Cluster state in Aspen").
 6. **A failure store has a fixed list of settings.** A plugin chooses an index's store through an index setting
    provider, but on a data stream's failure index Elasticsearch drops the provider's settings unless they are in that

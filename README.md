@@ -107,7 +107,11 @@ aspen.cluster_state.enabled: true
 
 `cluster.initial_master_nodes` is not needed, and any one master-eligible node can run the cluster. Back up what is not
 in Aspen, the whole config directory of a node: `elasticsearch.yml`, the keystore, the certificates, the Aspen client
-config, file-realm users and roles, and the word lists and dictionaries that analyzers read from files.
+config, file-realm users and roles, and the word lists and dictionaries that analyzers read from files. Note the other
+plugins the cluster uses too, with their versions: new nodes need every one of them installed again.
+
+Aspen, and the client config that reaches it, now hold the security indices, the cluster state and the record that
+elects the master, so protect them as you would a master node's disk.
 
 What it costs:
 
@@ -115,6 +119,12 @@ What it costs:
   anyway.
 - **Each change of the cluster state waits for Aspen**: about 0.12 s at the median, measured on one machine.
 - **A lost master is replaced more slowly**, once its last heartbeat is 30 s old by default.
+- **Restarting or losing the master can restart every shard**, though the data nodes never stopped: nothing keeps a
+  master-eligible node that has just started, and has no state yet, from being elected. No data is lost, but each shard
+  is away while it opens again from Aspen: about 1 s if idle, 9 to 27 s with operations to replay, four at a time on
+  each node.
+- **The clocks of master-eligible nodes must agree**, to a second or so. One that is ahead by 30 s by default (the
+  heartbeat's expiry), or by more than half of that at a bad moment, can depose a healthy master when it starts.
 - **No index can be on local disks.** Restores of snapshots of other indices, searchable snapshots and followers in
   cross-cluster replication are refused, and `auto_expand_replicas` is always false.
 - **The state has one logical copy**, protected by Aspen's redundancy. That must outlive the machines you may lose, if
