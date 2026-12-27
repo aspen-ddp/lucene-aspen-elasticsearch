@@ -230,6 +230,35 @@ Not covered: several Aspen hosts, host failures, files over 4 MiB, readers on ot
 Kibana: its main branch's saved-object migrations don't clone indices (read from the source, not run; other Kibana
 callers of clone were not searched), so refusing clone stands.
 
+### Results of the built feature (2026-12-26)
+
+lucene-aspen `7a06896`, same machine, small files on, 50 incremental commits a run. Both limits hold.
+
+| Indices | Commit, median / p99 (ms) | Whole load by a new master, median (s) |
+|---|---|---|
+| 10 | 116 / 171 | 0.7 |
+| 1,000 | 117 / 191 (limit 500) | 1.1 (limit 2) |
+| 5,000 | 117 / 165 | 1.7 |
+
+A load excludes connecting to Aspen and opening the directory, about 1 s together in a fresh process.
+
+- **Kills:** after 21 `kill -9` of the writer, 20 of them mid-commit, every load was correct. A reader in a second process
+  opened 2,044 times during 400 commits without an error or a wrong state.
+- **Commits in a row** first filled the Aspen host's heap (2 GB after about 600 commits, 6 GB after 800), as did two of three
+  hosts failing while files were being freed. Aspen ran the removals of deleted objects from a pool's allocation tree
+  without a limit, each reading the whole node. Fixed in Aspen (`2c9a8ebb`). Since then 1,076 commits in a row leave the
+  heap level below 300 MB and the files waiting to be freed level at about 1,450. Commits slow from about 120 to 270 ms
+  while files are being freed. Aspen's `Todo.txt` lists how to make removals cheaper.
+- **One of three hosts down:** no commit failed, the longest took 12 s. After a host returns, Aspen repairs what it
+  missed, which took from 4 to 13 minutes. A second host failing in that time can stop commits and loads.
+- **Two of three hosts down:** commits fail or wait, and work again within seconds of the hosts' return. The state loaded
+  afterwards was the last acknowledged one.
+- **A failed commit** blocked for up to 450 s at the default 60 s `ioTimeout`, because closing the writer waits again at each
+  step. The 20 s limit of section 4 therefore needs a deadline over the whole write and a shorter `ioTimeout`.
+
+Not covered: machines with their own disks and network, files over 4 MiB, an old commit held open while its files are
+freed.
+
 ## Testing
 
 - **Coordination, in the in-memory system:** two candidates racing for a term; an old master writing after a new one
