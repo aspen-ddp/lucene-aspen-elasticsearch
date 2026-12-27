@@ -525,6 +525,34 @@ class AspenElectionSuite extends AspenElasticsearchSuite:
       List(again, early, late) should be (List(false, false, true))
       state.heartbeatTerm should be (2)
 
+  atest("a node without a state waits a heartbeat interval longer than one with a state, but not in a new cluster"):
+    val withState = ClusterState.builder(new ClusterName("cluster-a")).version(1).build()
+    for
+      r <- openRecord()
+      _ = pool.advanceTo(1.hour.toMillis)
+      store = heartbeats(() => Future.successful(r))
+      collectors = AspenPreVoteCollector.factory(store, pool, TimeValue.timeValueMillis(Frequency.toMillis), 2)
+      stands = (state: ClusterState) =>
+        var started = false
+        collectors.create(null, () => started = true, _ => (), null, null, null).start(state, java.util.List.of())
+        settle().map(_ => started)
+      newCluster <- stands(ClusterState.EMPTY_STATE)
+      _ <- r.claim(1, "node-a")
+      _ <- r.heartbeat(1, pool.absoluteTimeInMillis())
+      _ <- advance(Frequency * 2 - 1.second)
+      early <- stands(withState)
+      _ <- advance(1.second)
+      expired <- stands(withState)
+      without <- stands(ClusterState.EMPTY_STATE)
+      _ <- advance(Frequency - 1.second)
+      still <- stands(ClusterState.EMPTY_STATE)
+      _ <- advance(1.second)
+      last <- stands(ClusterState.EMPTY_STATE)
+    yield
+      newCluster should be (true)
+      List(early, expired) should be (List(false, true))
+      List(without, still, last) should be (List(false, false, true))
+
   atest("an idle master outlasts an Aspen outage, and goes on at its term"):
     for
       r <- openRecord()

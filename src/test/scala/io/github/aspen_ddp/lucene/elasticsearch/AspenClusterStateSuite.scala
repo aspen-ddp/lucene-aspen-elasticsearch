@@ -146,6 +146,26 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       cluster.nodeId(lost) should not be old
       assertFormed(cluster, 3)
 
+  atest("a master that restarts is not elected again without its state, and the other nodes' shards stay"):
+    withAspenCluster(3, settings = inMode): cluster =>
+      create(cluster, "docs", aspenIndex(6))
+      cluster.waitForGreen("docs")
+      indexDocs(cluster, "docs", 0 until 20)
+      val old = cluster.master
+      val oldId = cluster.nodeId(old)
+      val before = shardsOf(cluster, "docs").filter(_.currentNodeId != oldId).map(_.allocationId.getId).toSet
+      before should not be empty
+      cluster.stopNode(old, await = false)
+      // Back before its last heartbeat expires
+      cluster.startNode(old)
+      cluster.awaitCluster()
+      cluster.master should not be old
+      assertFormed(cluster, 3)
+      cluster.waitForGreen("docs")
+      // The restarted node's shards have moved to the others, whose own are the same copies as before
+      before.diff(shardsOf(cluster, "docs").map(_.allocationId.getId).toSet) shouldBe empty
+      count(cluster, "docs") shouldBe 20
+
   atest("a full restart keeps the cluster and the node IDs"):
     withAspenCluster(3, settings = inMode): cluster =>
       create(cluster, "docs", aspenIndex(2))

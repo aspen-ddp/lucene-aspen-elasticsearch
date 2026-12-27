@@ -118,13 +118,16 @@ What it costs:
 - **While Aspen is unreachable the cluster can lose its master**, and changes to it fail. Its indices are all in Aspen
   anyway.
 - **Each change of the cluster state waits for Aspen**: about 0.12 s at the median, measured on one machine.
-- **A lost master is replaced more slowly**, once its last heartbeat is 30 s old by default.
-- **Restarting or losing the master can restart every shard**, though the data nodes never stopped: nothing keeps a
-  master-eligible node that has just started, and has no state yet, from being elected. No data is lost, but each shard
-  is away while it opens again from Aspen: about 1 s if idle, 9 to 27 s with operations to replay, four at a time on
-  each node.
-- **The clocks of master-eligible nodes must agree**, to a second or so. One that is ahead by 30 s by default (the
-  heartbeat's expiry), or by more than half of that at a bad moment, can depose a healthy master when it starts.
+- **A lost master is replaced more slowly**, once its last heartbeat is 30 s old by default, or 45 s if every
+  node that could replace it has just started.
+- **A new master without the cluster state restarts every shard**, though the data nodes never stopped. No data is lost,
+  but each shard is away while it opens again from Aspen: about 1 s if idle, 9 to 27 s with operations to replay, four
+  at a time on each node. A node that has just started has no state, so it waits 15 s longer by default before it stands
+  for election, and a node that has the state normally wins. Run three master-eligible nodes: if the only one restarts,
+  every shard does.
+- **The clocks of master-eligible nodes must agree**, to a second or so. One that is ahead by more than half the
+  heartbeat's expiry (30 s by default) can depose a healthy master when it loses touch with it, and one ahead by more
+  than the whole of it when it starts.
 - **No index can be on local disks.** Restores of snapshots of other indices, searchable snapshots and followers in
   cross-cluster replication are refused, and `auto_expand_replicas` is always false.
 - **The state has one logical copy**, protected by Aspen's redundancy. That must outlive the machines you may lose, if

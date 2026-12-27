@@ -1220,13 +1220,13 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
   and `aspen.cluster_state.max_missed_heartbeats` (2). A cluster is found by its `cluster.name`, so clusters sharing an
   Aspen system need different ones, and the name is never changed: a node given another one on its old data path does
   not start (see "Guards"). `cluster.initial_master_nodes` is not needed, and has no effect. A cluster
-  that loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election.
+  that loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election;
+  one more frequency if no master-eligible node that is left has a state (see "Elections without a state").
 - **Wiring (implemented, `AspenCoordination`).** `AspenPlugin` is a `ClusterCoordinationPlugin`, and in the mode gives
-  Elasticsearch's coordinator the parts below, with its own `AtomicRegisterPreVoteCollector`, `StoreHeartbeatService`
-  and `SingleNodeReconfigurator`. They share one term record, opened or created when the first election asks for it,
-  over the node's one connection: an attempt under way is shared, a success kept, and a failure tried again by the next
-  call. So nodes start while Aspen is unreachable and elect a master once it answers. Without the mode only the
-  validator of joins is there.
+  Elasticsearch's coordinator the parts below, with its own `StoreHeartbeatService` and `SingleNodeReconfigurator`. They
+  share one term record, opened or created when the first election asks for it, over the node's one connection: an
+  attempt under way is shared, a success kept, and a failure tried again by the next call. So nodes start while Aspen is
+  unreachable and elect a master once it answers. Without the mode only the validator of joins is there.
 - **Guards (implemented, `AspenClusterStateGuards`).** Each names the setting at fault and what to do, and changes
   nothing.
   - In the mode a node does not start without `aspen.client.config` and both allocators, with the role `voting_only`
@@ -1296,6 +1296,14 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
   or a claim is written. Each attempt records its own time. A superseded term ends the retries. The service first reads
   the current term, and while that fails it only asks again: an idle master outlasts an Aspen outage, unless another
   node claims a term, and one with a state to write stands down.
+- **Elections without a state (implemented, `AspenPreVoteCollector`).** A candidate stands once the last heartbeat has
+  expired, by Elasticsearch's `AtomicRegisterPreVoteCollector`. One that has accepted no state since it started
+  (version 0) waits one heartbeat interval more, 45 s after the last heartbeat instead of 30 s by default, so that nodes
+  which still have the state stand first: if it won, every shard would be allocated afresh (see "What the mode costs").
+  It only judges the heartbeat's age differently, so nothing is timed or remembered between pre-vote rounds. In a new
+  cluster there is no heartbeat, and nobody waits. It waits whether or not it has discovered other nodes, as it may
+  only not have found them yet. So a cluster whose only master-eligible node restarts, or that lost every node, is
+  without a master for that interval longer.
 - **Before the first heartbeat** of a new term other candidates may still stand and depose the claimant, as in
   Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this. `cluster.election.duration`
   keeps its default (500 ms), as 5 s made no election faster and many slower. Measured in process with three candidates,
@@ -1404,16 +1412,18 @@ data or that something deleted it. No new cluster is started over it, and nothin
 
 **How long it takes,** measured by `scripts/check-plugin-cluster-state.sh` on one machine: one Aspen host with three
 replicas on one NVMe drive, two new nodes installed beforehand and started at once, about 10 small indices, default
-heartbeats and leases. From the `kill -9` of the old nodes, in 8 runs:
+heartbeats and leases. From the `kill -9` of the old nodes, in 8 runs before nodes without a state waited one heartbeat
+interval longer (see "Elections without a state"), and in one run since:
 
-| Until | Time |
-|---|---|
-| a new master is elected | 20 to 31 s |
-| the user can log in | 33 to 50 s |
-| every index is green | 40 to 61 s |
+| Until | 8 runs before | One run since |
+|---|---|---|
+| a new master is elected | 20 to 31 s | 38 s |
+| the user can log in | 33 to 50 s | 47 s |
+| every index is green | 40 to 61 s | 48 s |
 
-- **The master.** The wait is for the last heartbeat to be 30 s old. It was up to 15 s old at the kill, so this is 15 to
-  30 s and an election. Starting a node took about 18 s, which passed during that wait.
+- **The master.** The new nodes have no state, so the wait is for the last heartbeat to be 45 s old. It was up to 15 s
+  old at the kill, so this is 30 to 45 s and an election. Starting a node took about 18 s, which passed during that
+  wait.
 - **The shards.** They need not wait for the old nodes' leases, as each primary has a higher term. A primary with
   nothing to replay took about 1 s. One with operations to replay, 1 or 250 of them, took 9 to 27 s, as Elasticsearch
   flushes them first and each small file of that commit takes several Aspen transactions (`Backlog.txt` item 15). More
@@ -1430,25 +1440,26 @@ heartbeats and leases. From the `kill -9` of the old nodes, in 8 runs:
 - **Each cluster state update waits for Aspen:** about 117 ms at the median for one commit with 10 to 5,000 indices, on
   one machine (the spec has the measurements), where a local disk took 64 to 81 ms.
 - **Replacing a lost master waits for its heartbeat to expire,** 30 s after the last one by default, in a crash or a
-  clean stop. Without the mode the other nodes notice a closed connection at once.
-- **Replacing a master can restart every shard of a healthy cluster.** A candidate needs only an expired heartbeat and
-  its own vote, whatever state it has, and nothing prefers one that is up to date. A master-eligible node that has just
-  started has no state. If it wins, it loads the stored one, which has no routing table, and the cluster goes through
-  gateway recovery (see "Loading"): every primary is allocated afresh and opened again from Aspen, though its node never
-  stopped. No data is lost, but until its primary is back each shard serves nothing: about 1 s for one with nothing to
-  replay, 9 to 27 s for one with operations to replay, and four at a time on each node. A node that followed the old
-  master and has its last state goes on from that if it wins, and the shards stay. When a master is restarted either can
-  happen, as it is usually back before its last heartbeat expires and then stands with the others; if it is the only
-  master-eligible node, it always does. Without the mode, voters with a newer state refuse such a node. `Todo.txt` has a
-  possible mitigation.
+  clean stop, and 45 s if no master-eligible node that is left has a state. Without the mode the other nodes notice a
+  closed connection at once.
+- **Replacing a master can still restart every shard of a healthy cluster,** if the new one has no state. It then loads
+  the stored one, which has no routing table, and the cluster goes through gateway recovery (see "Loading"): every
+  primary is allocated afresh and opened again from Aspen, though its node never stopped. No data is lost, but until its
+  primary is back each shard serves nothing: about 1 s for one with nothing to replay, 9 to 27 s for one with operations
+  to replay, and four at a time on each node. A node that followed the old master and has its last state goes on from
+  that, and the shards stay. A node without a state waits one heartbeat interval longer to let such a node win (see
+  "Elections without a state"), so this happens only where no other master-eligible node has a state, always when the
+  only one restarts, or where none that has one wins within that interval: while Aspen is slow, with a
+  `heartbeat_frequency` of a few seconds or less, or with clocks that differ. Run three master-eligible nodes.
 - **The clocks of master-eligible nodes must agree.** A heartbeat carries the time of the master's clock, and a
   candidate compares it with its own. The heartbeat has expired for it once its clock is `heartbeat_frequency` times
   `max_missed_heartbeats` past that time, 30 s by default. So a node whose clock is ahead of the master's by that much
   finds every heartbeat expired, and one ahead by more than the expiry less one `heartbeat_frequency`, 15 s by default,
-  finds those expired that are old enough. Such a node deposes a healthy master if it stands while it has none itself:
-  when it starts, before it has found the master, or when it has lost touch with it. In the first case it has no state
-  either, with the cost above. A master whose clock is ahead is replaced later by as much. Keep the clocks within a
-  small fraction of the expiry, a second or so, as NTP does.
+  finds those expired that are old enough. For a node without a state both limits are one `heartbeat_frequency` higher,
+  45 s and 30 s. Such a node deposes a healthy master if it stands while it has none itself: when it starts, before it
+  has found the master, or when it has lost touch with it. In the first case it has no state either, with the cost
+  above. A master whose clock is ahead is replaced later by as much. Keep the clocks within a small fraction of the
+  expiry, a second or so, as NTP does.
 - **The state has one logical copy,** protected by Aspen's redundancy, instead of one on each master-eligible node.
   Snapshots remain the protection against logical damage.
 - **The restrictions of "Every index in Aspen",** below, and of rolling upgrades, above.

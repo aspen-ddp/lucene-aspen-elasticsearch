@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.elasticsearch.cluster.ClusterName
 import org.elasticsearch.cluster.coordination.PreVoteCollector
-import org.elasticsearch.cluster.coordination.stateless.{AtomicRegisterPreVoteCollector, StoreHeartbeatService}
+import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService
 import org.elasticsearch.cluster.metadata.Metadata
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.core.TimeValue
@@ -41,16 +41,18 @@ private[elasticsearch] final class AspenCoordination(settings: Settings, node: (
 
   val electionStrategy: AspenElectionStrategy = AspenElectionStrategy(() => record(), threadPool)
 
-  /** Writes this node's heartbeats while it is the master, and tells it, as a candidate, whether there is one */
+  private val frequency = AspenNodeSettings.HeartbeatFrequency.get(settings)
+  private val missed = AspenNodeSettings.MaxMissedHeartbeats.get(settings).intValue
+  private val heartbeats = AspenHeartbeatStore(() => record(), frequency.millis.millis, threadPool)
+
+  /** Writes this node's heartbeats while it is the master */
   val heartbeatService: StoreHeartbeatService =
-    val frequency = AspenNodeSettings.HeartbeatFrequency.get(settings)
-    val expiry = TimeValue.timeValueMillis(frequency.millis * AspenNodeSettings.MaxMissedHeartbeats.get(settings))
-    val store = AspenHeartbeatStore(() => record(), frequency.millis.millis, threadPool)
-    new StoreHeartbeatService(store, threadPool, frequency, expiry, store.currentTerm)
+    new StoreHeartbeatService(heartbeats, threadPool, frequency, TimeValue.timeValueMillis(frequency.millis * missed),
+      heartbeats.currentTerm)
 
   /** Pre-voting that asks the heartbeats, not the other nodes */
   def preVoteCollectorFactory: PreVoteCollector.Factory =
-    (_, startElection, _, _, _, _) => new AtomicRegisterPreVoteCollector(heartbeatService, startElection)
+    AspenPreVoteCollector.factory(heartbeats, threadPool, frequency, missed)
 
   /** The node's term and accepted state. The data paths are marked first: from here on the node takes part in a cluster
     * in the mode
