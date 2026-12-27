@@ -683,7 +683,7 @@ counted empty ones.
 
 ## 17. An election strategy named by a plugin
 
-**Commit:** `Let a plugin name the election strategy`.
+**Commits:** `Let a plugin name the election strategy`, `Note voting-only nodes in strategy name javadoc`.
 
 ### The problem
 
@@ -710,9 +710,13 @@ the node from starting.
 
 ### Compatibility
 
-With no plugin naming a strategy, the setting selects it as before, with the same error for an unknown one. When one
-does, the voting-only strategy is not used, so that plugin's voting-only nodes lose its extra quorum rule: a plugin
-that names a strategy takes responsibility for the whole election.
+With no plugin naming a strategy, the setting selects it as before, with the same error for an unknown one.
+
+With one, the voting-only plugin's strategy is not used, and that strategy is the only thing that keeps a voting-only
+node from winning an election. The rest of that support stays in place: its transport interceptor, and
+`PublicationTransportHandler` for the node itself, fail every response to a voting-only node's publications. So such a
+node could be elected and then never commit a state. Voting-only nodes should not be used with a plugin-named strategy
+unless it handles them; the javadoc says so.
 
 ### Tests
 
@@ -722,7 +726,7 @@ setting, a known one and an unknown one), `testRejectsMultipleElectionStrategyNa
 
 ## 18. How a failed cluster state commit surfaces
 
-**Commit:** `Let a service choose how a failed commit surfaces`.
+**Commits:** `Let a service choose how a failed commit surfaces`, `Test the writer is closed before the hook`.
 
 ### The problem
 
@@ -760,12 +764,12 @@ A service that does not override the method behaves as before, `IOError` and its
 ### Tests
 
 `PersistedClusterStateServiceTests.testThrowsExceptionFromCommitFailureHook`: for each kind of write, with and without
-a failure to close, an override's exception is the one thrown, the closing failure is suppressed in its cause and the
-writer is closed. The existing `testCrashesWithIOErrorOnCommitFailure` checks the default.
+a failure to close, an override's exception is the one thrown, the closing failure is suppressed in its cause, and the
+writer is already closed when the hook runs. The existing `testCrashesWithIOErrorOnCommitFailure` checks the default.
 
 ## 19. Cluster state writes open to plugins
 
-**Commit:** `Open cluster state writes to plugin services`.
+**Commits:** `Open cluster state writes to plugin services`, `Document incremental writes after a failure`.
 
 ### The problem
 
@@ -779,8 +783,13 @@ metadata file from which a node keeps its ID when its data path holds no cluster
 `Writer.writeIncrementalStateAndCommit` and `PersistedClusterStateService.writeLegacyNodeMetadata` are public. No code
 changes; their javadoc now states what callers inside the package knew:
 
-- An incremental write needs a full one by the same writer first, and the previous state passed must be the one that
-  writer last committed, in the same term.
+- An incremental write needs a full one by the same writer first. The previous state passed must be the one that writer
+  last committed, and its `term()` must equal the new state's.
+- After any write that failed, the caller writes a full state or closes the writer; it never writes incrementally, not
+  even the term alone. A write can fail before its commit and leave the writer open with some of its changes, which the
+  next commit would include. For example, if Lucene cannot write a deletes file while flushing, an incremental write
+  from the last committed state then stores the index the failed state added and loses the one it removed.
+  `LucenePersistedState` guards against this with its `writeNextStateFully` flag.
 - The node metadata file is written only once the node's coordination state is durable. Otherwise a crash in between
   could bring the node back under its old ID having forgotten the term it had accepted.
 
