@@ -20,7 +20,7 @@ object AspenStoreSettings:
   val AllocatorName = "aspen"
 
   private val StoreTypeKey = IndexModule.INDEX_STORE_TYPE_SETTING.getKey
-  private val AllocatorKey = ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.getKey
+  private[elasticsearch] val AllocatorKey = ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.getKey
   private val ReplicasKey = IndexMetadata.SETTING_NUMBER_OF_REPLICAS
   private val AutoExpandKey = IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS
   private val WaitForActiveShardsKey = IndexMetadata.SETTING_WAIT_FOR_ACTIVE_SHARDS.getKey
@@ -82,6 +82,17 @@ object AspenStoreSettings:
 
   /** Whether an index of these settings, its final ones, is a complete Aspen index */
   def isAspen(settings: Settings): Boolean = marks(settings).forall(identity)
+
+  /** The settings, with the values they must have, that an index with `index.aspen.enabled` has lost: none for a
+    * complete Aspen index, nor for one that is not in Aspen
+    */
+  def lostMarks(settings: Settings): Seq[(String, String)] =
+    val Seq(enabled, store, allocator) = marks(settings): @unchecked
+    if enabled then
+      Seq(Option.when(!store)(StoreTypeKey -> AspenPlugin.StoreType),
+        Option.when(!allocator)(AllocatorKey -> AllocatorName)).flatten
+    else
+      Seq.empty
 
   /** Refuses, on an Aspen index, the settings update that would remove or change its store type or its allocator: its
     * data would stay in Aspen, where nothing would look for it, or a new shard's would be written to a node's disk.

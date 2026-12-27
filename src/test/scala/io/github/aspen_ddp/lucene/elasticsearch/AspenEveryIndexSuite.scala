@@ -316,7 +316,8 @@ class AspenEveryIndexSuite extends AspenElasticsearchSuite:
         admin(cluster).prepareCreate("more").get()
         val warnings = logged().filter(_.contains("left-on-disk"))
         warnings should have size 1
-        warnings.head should include(Mode)
+        warnings.head should (include(Mode) and include("is not in Aspen") and
+          include("Reindex it into a new index, which will be in Aspen, and delete it") and not include "do NOT")
         logged().filter(m => m.contains("docs") || m.contains("more")) shouldBe empty
 
   // ---- Without a cluster ----

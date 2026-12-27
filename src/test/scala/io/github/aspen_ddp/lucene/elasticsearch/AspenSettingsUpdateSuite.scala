@@ -2,10 +2,12 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.*
 import org.apache.logging.log4j.{Level, LogManager}
+import org.elasticsearch.action.admin.cluster.reroute.{ClusterRerouteRequest, TransportClusterRerouteAction}
 import org.elasticsearch.action.admin.indices.settings.put.{TransportUpdateSettingsAction, UpdateSettingsRequest}
 import org.elasticsearch.cluster.health.ClusterHealthStatus
 import org.elasticsearch.cluster.metadata.{IndexMetadata, ProjectId, ProjectMetadata}
 import org.elasticsearch.cluster.routing.UnassignedInfo.AllocationStatus
+import org.elasticsearch.cluster.routing.allocation.command.AllocateStalePrimaryAllocationCommand
 import org.elasticsearch.cluster.{ClusterState, ClusterStateUpdateTask}
 import org.elasticsearch.common.logging.Loggers
 import org.elasticsearch.common.settings.{IndexScopedSettings, Settings}
@@ -163,21 +165,32 @@ class AspenSettingsUpdateSuite extends AspenElasticsearchSuite:
       override def clusterStateProcessed(before: ClusterState, after: ClusterState): Unit = done.complete(()): Unit)
     done.get(30, TimeUnit.SECONDS)
 
-  atest("an index that has lost a mark stops no node from starting, and gets its store type back by an update"):
+  atest("an index that lost a mark stops no node from starting, and the remedy in the warning brings it back whole"):
     withAspenCluster(1, settings = inMode): cluster =>
-      for name <- Seq("whole", "no-store", "no-allocator") do
+      for name <- Seq("whole", "no-store", "no-allocator", "neither") do
         create(cluster, name, aspenIndex(1))
         indexDocs(cluster, name, 0 until 5)
       // Off the node while the mark goes, as they are when a node loads a state written earlier
-      for (name, key) <- Seq("no-store" -> Store, "no-allocator" -> Allocator) do
+      for (name, keys) <- Seq("no-store" -> Seq(Store), "no-allocator" -> Seq(Allocator),
+          "neither" -> Seq(Store, Allocator)) do
         update(cluster, name, reopen = true, static, Filter -> "nobody")
         shardsOf(cluster, name).exists(_.assignedToNode) shouldBe false
-        drop(cluster, name, key)
+        keys.foreach(drop(cluster, name, _))
       cluster.stopNode(0, await = false)
       LogCapture(classOf[AspenPlainIndexWarning]): logged =>
         cluster.startNode(0)
         cluster.waitForGreen("whole")
-        logged().filter(_.contains("lacks the store type or the existing-shards allocator")) should have size 2
+        def warning(index: String): String =
+          val Seq(only) = logged().filter(_.contains(s"[$index/")): @unchecked
+          only should (include("Its data is in Aspen") and include("do NOT delete it or reindex it"))
+          only should not include "Reindex it into"
+          only
+        warning("no-store") should (include(s"lacks $Store: aspen.") and include("reopen=true") and
+          not include Allocator)
+        warning("no-allocator") should (include(s"lacks $Allocator: aspen.") and include("allocate_stale_primary") and
+          include("index_settings") and not include Store)
+        warning("neither") should (include(s"lacks $Store: aspen and $Allocator: aspen.") and include("reopen=true") and
+          include("allocate_stale_primary") and include("index_settings"))
       count(cluster, "whole") shouldBe 5
       metadata(cluster, "no-store").getSettings.get(Store) shouldBe null
       metadata(cluster, "no-allocator").getSettings.get(Allocator) shouldBe null
@@ -197,4 +210,39 @@ class AspenSettingsUpdateSuite extends AspenElasticsearchSuite:
       eventually(30.seconds)(shardsOf(cluster, "no-allocator").head.unassignedInfo.lastAllocationStatus ==
         AllocationStatus.NO_VALID_SHARD_COPY) shouldBe true
       cluster.waitForStatus("no-allocator", ClusterHealthStatus.RED)
-      count(cluster, "whole") shouldBe 5
+
+      // The remedy for a lost allocator: the primary by force, then a snapshot, restored with the allocator
+      update(cluster, "neither", reopen = false, Filter -> null)
+      // Without reopen
+      admin(cluster).prepareClose("neither").get()
+      update(cluster, "neither", reopen = false, Store -> "aspen")
+      admin(cluster).prepareOpen("neither").setWaitForActiveShards(0).get()
+      val snapshots = cluster.client().admin().cluster()
+      snapshots.preparePutRepository(timeout, timeout, "repo").setType("fs")
+        .setSettings(settings("location" -> cluster.repoPath.resolve("aspen"))).get()
+      for name <- Seq("no-allocator", "neither") do
+        val stale = new ClusterRerouteRequest(timeout, timeout).add(
+          new AllocateStalePrimaryAllocationCommand(name, 0, cluster.nodeName(0), true, ProjectId.DEFAULT))
+        cluster.client().execute(TransportClusterRerouteAction.TYPE, stale).actionGet(timeout)
+        cluster.waitForGreen(name)
+        snapshots.prepareCreateSnapshot(timeout, "repo", s"snap-$name").setIndices(name).setWaitForCompletion(true)
+          .get().getSnapshotInfo.failedShards shouldBe 0
+        val restored = s"restored-$name"
+        snapshots.prepareRestoreSnapshot(timeout, "repo", s"snap-$name").setIndices(name)
+          .setRenamePattern("(.+)").setRenameReplacement("restored-$1")
+          .setIndexSettings(settings(Allocator -> "aspen")).setWaitForCompletion(true).get()
+          .getRestoreInfo.failedShards shouldBe 0
+        cluster.waitForGreen(restored)
+        AspenStoreSettings.isAspen(metadata(cluster, restored).getSettings) shouldBe true
+        count(cluster, restored) shouldBe 5
+        assertNoLocalData(cluster, restored)
+        admin(cluster).prepareDelete(name).get().isAcknowledged shouldBe true
+
+      // Each comes back by itself now, the machine lost, as every Aspen index does
+      cluster.stopNode(0, await = false)
+      cluster.wipeNode(0)
+      cluster.startNode(0)
+      for name <- Seq("whole", "no-store", "restored-no-allocator", "restored-neither") do
+        cluster.waitForGreen(name)
+        withClue(s"$name: ")(count(cluster, name) shouldBe 5)
+      succeed

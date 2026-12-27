@@ -1468,8 +1468,19 @@ the mode none of this is there.
 - **Split and clone** are refused as for any Aspen index, and a shrink gives an Aspen index.
 - **An index that is there already.** Should the state loaded hold an index that is not in Aspen, from before these
   checks or past them, the elected master warns of it (`AspenPlainIndexWarning`), once per index for as long as its
-  process runs, and it goes on working from the local disks. It warns too of one that has `index.aspen.enabled` but has
-  lost its store type or allocator.
+  process runs, and it goes on working from the local disks. The warning says to reindex it and delete it.
+- **An index that lost its store type or its allocator** but has `index.aspen.enabled` gets another warning. Its data is
+  in Aspen, though its shards are not recovered from there, so it must not be deleted, which deletes the data, nor
+  reindexed, which copies nothing from shards that are not active. The remedies are tested:
+  - The store type: `PUT <index>/_settings?reopen=true` with `index.store.type: aspen`, or without `reopen` while the
+    index is closed.
+  - The allocator is a private setting, which no update can set. If a primary is not active, `POST _cluster/reroute`
+    with `allocate_stale_primary` and `accept_data_loss: true` opens it from Aspen with every document, on a node that
+    had it (Elasticsearch asks for the shard's local metadata, so after losing every disk no node will do, and only an
+    earlier snapshot helps). Never `allocate_empty_primary`, which empties it. Then snapshot the index, and restore it
+    under another name with `index.allocation.existing_shards_allocator: aspen` in `index_settings`. The old index can
+    be deleted once the restored one is green and has every document.
+  - Both: the store type first.
 - `cluster.system_indices.auto_expand_replicas` wins over every provider. A node with it does not start (see "Guards");
   set in a running cluster, it makes the creation of system indices fail, naming `index.auto_expand_replicas`.
 
