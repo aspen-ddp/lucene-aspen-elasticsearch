@@ -82,8 +82,9 @@ final class AspenClusterStateService(dataPaths: Array[Path], nodeId: String, reg
     finally reader.close()
 
   /** Checks the checksums of the index `name` in `directory`: `ClusterStateDamaged` if they are wrong, and what the
-    * read failed with if the index cannot be read. `CheckIndex` would take `write.lock` itself, and release it
-    * when closed: it is given `lock`, held by the caller, and is not closed
+    * read failed with if the index cannot be read. If `lock` was taken over meanwhile it fails `WriterFenced` instead,
+    * as the next master deletes files of the commit being checked. `CheckIndex` would take `write.lock` itself, and
+    * release it when closed: it is given `lock`, held by the caller, and is not closed
     */
   private[elasticsearch] def check(directory: Directory, lock: Lock, name: String): Unit =
     val report = new ByteArrayOutputStream
@@ -97,6 +98,7 @@ final class AspenClusterStateService(dataPaths: Array[Path], nodeId: String, reg
       try check.checkIndex().clean
       catch case e: Exception if isCorruption(e) => false
     if !clean then
+      lock.ensureValid()
       report.toString(UTF_8).linesIterator.foreach(line => log.error(s"checkIndex: $line"))
       throw new ClusterStateDamaged(s"The cluster state index $name is corrupt")
 

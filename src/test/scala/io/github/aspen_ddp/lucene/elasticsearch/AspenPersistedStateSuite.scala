@@ -5,7 +5,8 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, Objec
 import io.github.aspen_ddp.aspen.common.network.TxPrepare
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
-import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, WriterFenced}
+import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.eventually
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos}
 import org.apache.lucene.store.{FilterDirectory, IOContext, IndexInput}
@@ -540,6 +541,24 @@ class AspenPersistedStateSuite extends AspenElasticsearchSuite:
               if name.endsWith(suffix) then throw new NoSuchFileException(name) else super.openInput(name, context)
           a [ClusterStateDamaged] should be thrownBy service.check(missing, lock, "incomplete")
         succeed
+
+  stest("a master that takes over during the check, and deletes files of it, is not taken for corruption"):
+    storeOne()
+    withDirectory: d =>
+      d.setLockToken(await(record.claim(1, "test")))
+      Using.resource(d.obtainLock(AspenDirectory.WriteLock)): lock =>
+        var deleted = false
+        val overtaken = new FilterDirectory(d):
+          override def openInput(name: String, context: IOContext): IndexInput =
+            if !deleted && name.endsWith(".cfs") then
+              val b = Node("b")
+              b.publishFrom(b.elect())(add("two"))
+              // Sent a moment after the commit
+              deleted = eventually(30.seconds)(!withDirectory(_.listAll()).contains(name))
+            super.openInput(name, context)
+        a [WriterFenced] should be thrownBy newService("a").check(overtaken, lock, "taken over")
+        deleted should be (true)
+    stored()._2 should be (Set("one", "two"))
 
   stest("a state written by a newer version is refused, also by a node that has it in memory"):
     val a = Node("a")

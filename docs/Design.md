@@ -1318,7 +1318,8 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
 - **Loading.** A new master takes the index's `write.lock` with its term as the lock token, then reads: from then on no
   earlier master can commit, so what it reads is the last state stored: lucene-aspen's reads under the lock are settled,
   where ordinary ones can miss a commit that some stores have not applied yet. It checks the index with `CheckIndex` (a
-  read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the state as a node's
+  read that fails there is reported as such, not as a corrupt index, and so is a takeover during the check, after which
+  the next master deletes files of the commit being checked), and upgrades and prepares the state as a node's
   start does (unknown settings are archived). It keeps the state it accepted itself if that is as new or newer, by term,
   then version. Otherwise it takes the stored one, which then goes through Elasticsearch's gateway recovery as after a
   full restart, with every shard allocated afresh, even if the data nodes kept running. It takes it at the higher of the
