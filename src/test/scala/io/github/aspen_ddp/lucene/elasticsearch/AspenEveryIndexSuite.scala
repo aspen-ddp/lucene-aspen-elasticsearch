@@ -9,12 +9,14 @@ import org.elasticsearch.action.admin.indices.dangling.import_index.{ImportDangl
   TransportImportDanglingIndexAction}
 import org.elasticsearch.action.admin.indices.rollover.RolloverRequest
 import org.elasticsearch.action.admin.indices.shrink.{ResizeRequest, ResizeType, TransportResizeAction}
-import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction
+import org.elasticsearch.action.admin.indices.template.put.{PutComponentTemplateAction,
+  TransportPutComposableIndexTemplateAction}
 import org.elasticsearch.action.index.IndexRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.block.{ClusterBlockLevel, ClusterBlocks}
-import org.elasticsearch.cluster.metadata.{ComposableIndexTemplate, DataStream, DataStreamFailureStore,
-  DataStreamOptions, IndexMetadata, MetadataIndexTemplateService, ProjectId, ProjectMetadata, Template}
+import org.elasticsearch.cluster.metadata.{ComponentTemplate, ComposableIndexTemplate, DataStream,
+  DataStreamFailureStore, DataStreamOptions, IndexMetadata, MetadataIndexTemplateService, ProjectId, ProjectMetadata,
+  Template}
 import org.elasticsearch.cluster.routing.RoutingTable
 import org.elasticsearch.cluster.routing.allocation.AllocationService
 import org.elasticsearch.cluster.{ClusterState, ClusterStateUpdateTask}
@@ -206,6 +208,33 @@ class AspenEveryIndexSuite extends AspenElasticsearchSuite:
       refusal(admin(cluster).prepareCreate("legacy-1").get()) should (include(Mode) and include("index.aspen.enabled"))
       refusal(index(cluster, "legacy-2", "{}")) should include(Mode)
       indexNames(cluster) shouldBe empty
+
+  atest("a component template that asks for another store is refused through the composable templates that use it"):
+    withAspenCluster(1, settings = inMode): cluster =>
+      def putComponent(name: String, s: Settings): Unit =
+        val request = PutComponentTemplateAction.Request(name)
+        request.componentTemplate(new ComponentTemplate(Template.builder().settings(s).build(), null, null))
+        cluster.client().execute(PutComponentTemplateAction.INSTANCE, request).actionGet(timeout)
+          .isAcknowledged shouldBe true: Unit
+      def putUsing(name: String, component: String): Unit =
+        val template = ComposableIndexTemplate.builder().indexPatterns(java.util.List.of(s"$name-*")).priority(1000L)
+          .componentTemplates(java.util.List.of(component)).build()
+        cluster.client().execute(TransportPutComposableIndexTemplateAction.TYPE,
+          new TransportPutComposableIndexTemplateAction.Request(name).indexTemplate(template)).actionGet(timeout)
+          .isAcknowledged shouldBe true: Unit
+      val elsewhere = settings("index.aspen.enabled" -> false)
+      // By itself Elasticsearch asks no provider about it
+      putComponent("elsewhere", elsewhere)
+      refusal(putUsing("first", "elsewhere")) should (include(Mode) and include("index.aspen.enabled"))
+      project(cluster).templatesV2.containsKey("first") shouldBe false
+
+      putComponent("fine", settings("index.refresh_interval" -> "7s"))
+      putUsing("second", "fine")
+      refusal(putComponent("fine", elsewhere)) should (include(Mode) and include("index.aspen.enabled"))
+      project(cluster).componentTemplates.get("fine").template.settings.keySet.asScala shouldBe
+        Set("index.refresh_interval")
+      admin(cluster).prepareCreate("second-1").get()
+      assertInAspen(cluster, "second-1")
 
   atest("a dangling index is not imported"):
     withAspenCluster(1, settings = inMode): cluster =>
