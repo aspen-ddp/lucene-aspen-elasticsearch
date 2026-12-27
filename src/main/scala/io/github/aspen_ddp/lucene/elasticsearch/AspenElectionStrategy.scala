@@ -94,8 +94,10 @@ object AspenElectionStrategy:
   /** The name it is registered under */
   val Name = "aspen"
 
-  /** Long enough to settle a claim whose outcome Aspen reports as unknown, which takes about 22 s. A claim still
-    * retrying long after its election was given up could only depose the master elected meanwhile
+  /** Long enough to settle a claim whose outcome Aspen reports as unknown, which takes 22 s: Aspen's
+    * `TransactionHorizon.clientGiveUp(TransactionHorizon.Horizon)`, 20 s and a start lead of 2 s. It must stay above
+    * that: were Aspen's horizon longer, every such claim would be a failed election. A claim still retrying long after
+    * its election was given up could only depose the master elected meanwhile
     */
   private[elasticsearch] val ClaimLimit: FiniteDuration = 30.seconds
 

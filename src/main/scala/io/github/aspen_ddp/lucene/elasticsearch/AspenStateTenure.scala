@@ -81,7 +81,8 @@ private[elasticsearch] final class AspenStateTenure private (
           s"in cluster $uuid")
       case (_, Some(state)) if state.currentTerm >= term =>
         throw new ClusterStateDamaged(s"The state index $name holds a state of term ${state.currentTerm}, but the " +
-          s"cluster's term record has only granted term $term: the record was replaced")
+          s"cluster's term record has only granted term $term: the record was replaced, or, if the terms are equal, " +
+          "this node was elected again at a term it had before it restarted, which the next election puts right")
       case _ => ()
 
   /** Writes `state`, of this term, and returns once it is durable: the whole state the first time, then what changed.
@@ -158,7 +159,10 @@ private[elasticsearch] object AspenStateTenure:
   val WriteLimit: FiniteDuration = 20.seconds
 
   /** The most a single Aspen call may take. With one host of three down a commit took 12 s in all. It does not bound a
-    * write or a load, which make many calls, but how long one given up keeps its thread
+    * write or a load, which make many calls, but how long one given up keeps its thread. Nor does it bound a
+    * transaction that the stores leave undecided, whose outcome Aspen reports as unknown after 22 s
+    * (`TransactionHorizon.clientGiveUp(TransactionHorizon.Horizon)`). As this and `WriteLimit` are below that, one such
+    * transaction fails the write and ends the term: look at both again if Aspen's horizon changes
     */
   private val IoTimeout: FiniteDuration = 15.seconds
 
