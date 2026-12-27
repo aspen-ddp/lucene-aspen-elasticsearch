@@ -1206,7 +1206,9 @@ by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-desig
   earlier master can commit, so what it reads is the last state stored. It finds the newest commit with settled reads,
   since ordinary ones can miss one that some stores have not applied yet, checks the index with `CheckIndex`, and
   upgrades and prepares the state as a node's start does (unknown settings are archived). It keeps the state it accepted
-  itself if that is as new or newer. It replaces the voters stored, the last master's, with its own. Loading has 30 s.
+  itself if that is as new or newer, by term, then version. Otherwise it takes the stored one, at the higher of the two
+  versions: a master may only publish versions above the one it last accepted, which a state that was never stored can
+  have raised. It replaces the voters stored, the last master's, with its own. Loading has 30 s.
   Any failure fails the election, and none passes for the absence of a state: only an index proven to have no commit is
   a new cluster, and not for a node that is already in one.
 - **Writing.** A term's first write stores the whole state, later ones what changed, each a Lucene commit, so a reader

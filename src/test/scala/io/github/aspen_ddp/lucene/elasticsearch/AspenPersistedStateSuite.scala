@@ -15,7 +15,7 @@ import org.elasticsearch.action.support.PlainActionFuture
 import org.elasticsearch.cluster.block.ClusterBlock
 import org.elasticsearch.cluster.coordination.CoordinationMetadata.VotingConfiguration
 import org.elasticsearch.cluster.coordination.{ApplyCommitRequest, CoordinationMetadata, CoordinationState,
-  CoordinationStateRejectedException, StartJoinRequest}
+  CoordinationStateRejectedException, PublishRequest, StartJoinRequest}
 import org.elasticsearch.cluster.metadata.{IndexMetadata, Metadata, ProjectId}
 import org.elasticsearch.cluster.node.{DiscoveryNode, DiscoveryNodeRole, DiscoveryNodes, VersionInformation}
 import org.elasticsearch.cluster.version.CompatibilityVersions
@@ -712,7 +712,7 @@ class AspenPersistedStateSuite extends AspenElasticsearchSuite:
     val request = ca.handleClientValue(a.next(from)(add("one")))
     val commit: ApplyCommitRequest = ca.handlePublishResponse(a.self, ca.handlePublishRequest(request)).get
     val sent = request.getAcceptedState
-    cf.handlePublishRequest(new org.elasticsearch.cluster.coordination.PublishRequest(ClusterState.builder(sent)
+    cf.handlePublishRequest(new PublishRequest(ClusterState.builder(sent)
       .nodes(DiscoveryNodes.builder(sent.nodes).add(f.self).localNodeId("f")).build()))
     cf.handleCommit(commit)
     ca.handleCommit(commit)
@@ -726,6 +726,37 @@ class AspenPersistedStateSuite extends AspenElasticsearchSuite:
     stored() should be ((2, Set("one", "two")))
     a.state.setCurrentTerm(2)
     a.failsToPublish().getMessage should include ("has not loaded")
+
+  /** `to` accepts what `from`, the master, publishes. `from` itself does not store it, as if its write had failed */
+  private def acceptUnstored(from: Node, cf: CoordinationState, to: Node, ct: CoordinationState, state: ClusterState)
+      : Unit =
+    ct.handleStartJoin(new StartJoinRequest(from.self, cf.getCurrentTerm))
+    val sent = cf.handleClientValue(state).getAcceptedState
+    ct.handlePublishRequest(new PublishRequest(ClusterState.builder(sent)
+      .nodes(DiscoveryNodes.builder(sent.nodes).add(to.self).localNodeId(to.id)).build()))
+
+  stest("a node behind the stored state in term but not in version is elected, and publishes above its own version"):
+    val List(a, b, c, d) = List("a", "b", "c", "d").map(Node(_)): @unchecked
+    val List(ca, cb, cc, cd) = List(a, b, c, d).map(coordinated): @unchecked
+    // As term/version, 1/1 is stored, b alone accepts 1/2, and d alone 2/3
+    val first = publishAndCommit(a, ca, win(a, ca))(add("one"))
+    acceptUnstored(a, ca, b, cb, a.next(first)(add("lost-a")))
+    acceptUnstored(b, cb, d, cd, b.next(win(b, cb))(add("lost-b")))
+    // 3/2 is stored, by a node that knows of neither
+    publishAndCommit(c, cc, win(c, cc))(add("two"))
+    stored() should be ((2, Set("one", "two")))
+    (cd.getLastAcceptedTerm, cd.getLastAcceptedVersion) should be ((2, 3))
+    val taken = publishAndCommit(d, cd, win(d, cd))(add("three"))
+    (taken.term, taken.version) should be ((4, 4))
+    stored() should be ((4, Set("one", "two", "three")))
+    // What it stored is the newest for the next master, and for itself
+    val e = Node("e")
+    val ce = coordinated(e)
+    val last = publishAndCommit(e, ce, win(e, ce))(add("four"))
+    (last.term, last.version) should be ((5, 5))
+    val again = publishAndCommit(d, cd, win(d, cd))(add("five"))
+    (again.term, again.version) should be ((6, 6))
+    stored() should be ((6, Set("one", "two", "three", "four", "five")))
 
   test("without a voting configuration no join is accepted, which is why the initial state has one"):
     val self = discoveryNode("a")

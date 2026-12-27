@@ -42,10 +42,15 @@ private[elasticsearch] final class AspenStateTenure private (
   private var writer: Option[Writer] = None
   private var written: Option[ClusterState] = None
 
-  /** The state in Aspen, prepared for use, if it is newer than `local`, the one this node last accepted. Otherwise
-    * `None`: the node goes on from `local`. Its peers may have accepted a state that the last master then failed to
-    * write, and going on from an older one would reuse its version, which Elasticsearch refuses. A node that is up to
-    * date also keeps the routing table, which is not stored.
+  /** The state in Aspen, prepared for use, if it is newer than `local`, the one this node last accepted: of a higher
+    * term, or of the same term and a higher version. Otherwise `None`: the node goes on from `local`, which can be a
+    * state that the last master sent out and then failed to write. So a node that is up to date keeps the routing
+    * table, which is not stored.
+    *
+    * `local`, if such an unwritten state, can be of a lower term and yet a higher version than the one in Aspen. The
+    * state returned then has the version of `local`: `CoordinationState` publishes only versions above that, and would
+    * refuse every publication of this node. No two states get to look the same, as this one is only what the first
+    * state of this term, which is above both, is made from.
     *
     * `upgrade` is Elasticsearch's upgrade of loaded metadata
     */
@@ -63,8 +68,8 @@ private[elasticsearch] final class AspenStateTenure private (
         .lastCommittedConfiguration(local.getLastCommittedConfiguration)
         .lastAcceptedConfiguration(VotingConfiguration.of(localNode))
         .build()
-      service.prepare(local.getClusterName, state.lastAcceptedVersion, upgraded.withCoordinationMetadata(coordination),
-        localNode)
+      val version = state.lastAcceptedVersion.max(local.version)
+      service.prepare(local.getClusterName, version, upgraded.withCoordinationMetadata(coordination), localNode)
 
   private def checkIdentity(local: ClusterState, stored: Option[OnDiskStateMetadata]): Unit =
     val name = directory.index.name
