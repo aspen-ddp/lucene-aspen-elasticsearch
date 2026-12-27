@@ -217,8 +217,11 @@ object AspenClusterOps:
     val failures = ConcurrentLinkedQueue[Throwable]()
     /** How many writes were sent so far, acknowledged or not */
     val sent = AtomicLong()
+    /** The number of the write being sent and not yet answered, -1 between writes */
+    private val current = AtomicLong(-1)
     @volatile private var running = true
-    private val thread = new Thread((() =>
+
+    private def write(): Unit =
       var i = 0
       while running && (!stopOnFailure || failures.isEmpty) do
         val id = s"w$i"
@@ -232,19 +235,23 @@ object AspenClusterOps:
         finally current.set(-1)
         i += 1
         // Paced, so that it does not starve the rest of the test run's parallel suites of CPU
-        Thread.sleep(10)): Runnable, s"indexer-$index")
-    thread.start()
+        Thread.sleep(10)
 
-    /** Waits until at least `n` more documents are acknowledged; on timeout, fails with what became of the writes */
+    // What ends the thread fails the test that waits for its writes
+    private val thread = new Thread((() => try write() catch case e: Throwable => failures.add(e): Unit): Runnable,
+      s"indexer-$index")
+
+    /** Waits until at least `n` more documents are acknowledged; on timeout, or at once if the thread has ended, fails
+      * with what became of the writes
+      */
     def await(n: Int): Unit =
       val (sentBefore, ackedBefore) = (sent.get, acked.size)
-      if !eventually(TestCluster.Timeout)(acked.size >= ackedBefore + n || (stopOnFailure && !failures.isEmpty)) then
-        fail(s"$n more writes to $index were not acknowledged within ${TestCluster.Timeout}: " +
+      def acknowledged: Boolean = acked.size >= ackedBefore + n
+      eventually(TestCluster.Timeout)(acknowledged || !thread.isAlive)
+      if !acknowledged then
+        fail(s"$n more writes to $index were not acknowledged within ${TestCluster.Timeout}, or the indexer ended: " +
           s"${sent.get - sentBefore} were sent and ${acked.size - ackedBefore} acknowledged meanwhile, " +
           s"${sent.get} and ${acked.size} in all; ${failures.size} failed${failures.asScala.map(e => s"\n  $e").mkString}")
-
-    /** The number of the write being sent and not yet answered, -1 between writes */
-    private val current = AtomicLong(-1)
 
     /** Waits until one write stays unanswered for 100 ms from now on: in flight all that time, whatever holds it.
       * `current` is set just before the send and cleared just after the answer, so a write seen once may already be
@@ -276,6 +283,9 @@ object AspenClusterOps:
       if stopOnFailure then
         cluster.client(cluster.master).prepareSearch(index).setSize(0).setTrackTotalHits(true).get()
           .getHits.getTotalHits.value() shouldBe acked.size + others
+
+    // Last, as it uses the fields above
+    thread.start()
 
   /** The bound on a primary relocation run while an `Indexer` writes. The source's pre-flush then runs alongside the
     * indexer's writes, each of which syncs the translog to Aspen; the in-memory Aspen system runs on its suite's

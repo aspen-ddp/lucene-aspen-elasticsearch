@@ -20,9 +20,10 @@ import java.net.{InetAddress, ServerSocket}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
+import scala.util.{Random, Try}
 
 /** A cluster of Elasticsearch nodes in this JVM. `ESIntegTestCase`'s `InternalTestCluster` cannot run outside
   * Elasticsearch's randomized runner, so this starts `MockNode`s itself. Every node is master-eligible and a data node,
@@ -246,11 +247,16 @@ object TestCluster:
 
   def timeValue(d: FiniteDuration): TimeValue = TimeValue.timeValueMillis(d.toMillis)
 
-  /** Ports free now, all distinct: the sockets stay open until all are chosen */
+  // Below the ports the system gives to outgoing connections, which could take one before its node binds it. From a
+  // random one on, for the clusters of other processes
+  private val PortRange = 10000 until 32000
+  private val nextPort = AtomicInteger(Random.nextInt(PortRange.size))
+
+  /** Ports free now, that no other cluster in this JVM is given */
   private def freePorts(n: Int): IndexedSeq[Int] =
-    val sockets = (0 until n).map(_ => new ServerSocket(0, 1, InetAddress.getByName(Host)))
-    try sockets.map(_.getLocalPort)
-    finally sockets.foreach(s => Try(s.close()))
+    def free(port: Int): Boolean = Try(new ServerSocket(port, 1, InetAddress.getByName(Host)).close()).isSuccess
+    Iterator.continually(PortRange(Math.floorMod(nextPort.getAndIncrement(), PortRange.size))).filter(free).take(n)
+      .toIndexedSeq
 
   private def closeNode(n: MockNode): Unit =
     n.close()
