@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** nineteen changes are implemented (sections 4 to 22), and all five stages of
+**Status:** twenty changes are implemented (sections 4 to 23), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -51,9 +51,10 @@ and warm tiers", "Local size").
 20. [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data)
 21. [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state)
 22. [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join)
-23. [New public API at a glance](#23-new-public-api-at-a-glance)
-24. [Compatibility](#24-compatibility)
-25. [Reviewing tips](#25-reviewing-tips)
+23. [Provider settings kept on failure indices](#23-provider-settings-kept-on-failure-indices)
+24. [New public API at a glance](#24-new-public-api-at-a-glance)
+25. [Compatibility](#25-compatibility)
+26. [Reviewing tips](#26-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -87,6 +88,10 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
    the version check and the metadata upgrade, and a candidate that needs no votes but its own still asks every node it
    discovers to join it. Sections 17 to 22 lift these. The plugin's side is its opt-in
    mode `aspen.cluster_state.enabled` (Design.md, "Cluster state in Aspen").
+6. **A failure store has a fixed list of settings.** A plugin chooses an index's store through an index setting
+   provider, but on a data stream's failure index Elasticsearch drops the provider's settings unless they are in that
+   list, so the index silently stays on local disk.
+   [Section 23](#23-provider-settings-kept-on-failure-indices) is the change that lifts this.
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
 extension points.
@@ -128,6 +133,7 @@ extension points.
 | [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data) | implemented (`Read node metadata from commit user data`) | `PersistedClusterStateService` |
 | [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state) | implemented (`Let plugins upgrade the metadata they load`) | `ClusterCoordinationPlugin`, `GatewayMetaState`, `Plugin` (javadoc) |
 | [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join) | implemented (`Let election strategies choose whom to ask`) | `ElectionStrategy`, `Coordinator` |
+| [Provider settings kept on failure indices](#23-provider-settings-kept-on-failure-indices) | implemented (`Let providers keep failure index settings`) | `IndexSettingProvider`, `IndexSettingProviders`, `MetadataCreateIndexService`, `DataStreamFailureStoreDefinition` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -950,7 +956,72 @@ cluster keeps its master and term; its strategy refuses every node, so the test 
 asked. A second test shows that an abdicating master consults its strategy. The existing coordinator tests cover the
 default.
 
-## 23. New public API at a glance
+## 23. Provider settings kept on failure indices
+
+**Commit:** `Let providers keep failure index settings`.
+
+### The problem
+
+A failure index takes only a fixed list of settings from its data stream's template
+(`DataStreamFailureStoreDefinition.SUPPORTED_USER_SETTINGS`), since most template settings are meant for the backing
+indices' documents. `MetadataCreateIndexService.aggregateIndexSettings` filters by that list twice: the template and
+request settings before the index setting providers run, and the merged settings after. The second pass drops what the
+providers added, overruling ones included. That is right for a provider that sets `index.mode`. It is wrong for one that
+decides where every index is stored: the failure index is created on local disk, with nothing refused or logged.
+
+### The change
+
+`IndexSettingProvider` gains `keepsSettingsOnFailureIndices()`, `false` by default, next to
+`overrulesTemplateAndRequestSettings()`. `IndexSettingProviders.AdditionalSettings` carries the keys that such providers
+added, and the second filter leaves those keys alone.
+
+Which value wins follows the existing rules. For a setting outside the fixed list:
+
+| Set, or set to null, by | Ordinary provider | Overruling provider |
+|---|---|---|
+| The template | the provider's value | the provider's value |
+| The create request | the request's value, or none if null | the provider's value |
+
+The template never matters there, because the first filter has already removed its value or null. For a setting in the
+list, a template's value or null does beat an ordinary provider, as on any index. The request is not filtered: it
+carries the failure store's own settings, among them `index.auto_expand_replicas: 0-1`. A provider that wants another
+value there must overrule. The settings a provider is shown have been through the first filter, so it does not see that
+value.
+
+### Why it is built this way
+
+- **Declared by the provider.** Keeping every overruling provider's settings would put logsdb's `index.mode` on failure
+  indices. Adding keys to the fixed list would also let templates set them.
+- **A flag, not a set of keys.** It has the shape of the method next to it, and "which of my settings suit every index"
+  is a property of what the provider is for. A plugin with both kinds can register two providers.
+- **The second filter stays.** After the first filter, everything it can remove comes from a provider, so leaving out
+  the declared keys cannot let a template or request setting through.
+
+### What other code does with such settings
+
+- **First use, rollover and lazy rollover** of a failure store, and a data stream created with one, all go through
+  `createFailureStoreIndex` and so `aggregateIndexSettings`.
+- **Template validation and simulation, and the data stream API's effective settings,** describe an ordinary or backing
+  index. They never apply the failure store's filter, before or after this change.
+- **A data stream's own settings** count as template settings when its failure store rolls over, so they are filtered
+  too. Changing them updates existing backing indices, not failure indices.
+- **An existing index moved into a failure store** (the modify data stream API) and **a restored one** keep their
+  settings. No provider runs, and nothing is filtered.
+- **A mapping update** adds what `onUpdateMappings` returns to any index, unfiltered, before and after this change.
+
+### Compatibility
+
+No existing provider overrides the method, so each failure index gets the settings it got before. The record
+`AdditionalSettings` has a new component; only `IndexSettingProviders` constructs it.
+
+### Tests
+
+`MetadataCreateIndexServiceTests`: a declared setting is kept on a failure index while an overruling provider's
+`index.mode`, an ordinary provider's setting and a template's setting are dropped; the precedence above for the template
+and for the request, values and nulls, with both kinds of provider. `IndexSettingProvidersTests` and
+`DataStreamFailureStoreDefinitionTests` cover the collected keys and the filter.
+
+## 24. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -975,10 +1046,11 @@ default.
 | `PersistedClusterStateService#nodeMetadata(Map<String, String>)` | Which node and version wrote a cluster state commit, from its user data |
 | `ClusterCoordinationPlugin#getPersistedStateFactory(UnaryOperator<Metadata>)` | A plugin's persisted state, given the upgrade to apply to metadata it loads |
 | `ElectionStrategy#shouldSendStartJoinRequest(DiscoveryNode, DiscoveryNode)` | Which discovered nodes a candidate asks to join it |
+| `IndexSettingProvider#keepsSettingsOnFailureIndices()`, `IndexSettingProviders.AdditionalSettings#failureIndexSettings()` | Whether a provider's settings are kept on failure indices, and the keys of those that are |
 | (none) | Sections 13, 15 and 16 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 24. Compatibility
+## 25. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -1006,8 +1078,9 @@ For clusters that do not use these extension points, nothing changes:
 - **Node metadata from a commit's user data:** the same result for valid commits; damaged ones fail more clearly.
 - **The metadata upgrade for a plugin's persisted state:** the new method calls the old one unless overridden.
 - **Which nodes a candidate asks to join:** every discovered node, unless a strategy overrides the new method.
+- **Provider settings kept on failure indices:** filtered as before, unless a provider overrides the new method.
 
-## 25. Reviewing tips
+## 26. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

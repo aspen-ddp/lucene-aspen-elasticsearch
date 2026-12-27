@@ -144,6 +144,9 @@ explains each in full.
 - **Which nodes a candidate asks to join (implemented).** `ElectionStrategy.shouldSendStartJoinRequest` chooses, among
   the discovered nodes, those a candidate or an abdicating master asks to join; the candidate is always asked. A node
   elected by its own vote alone can so leave out nodes of another cluster, whose master the request would depose.
+- **Provider settings kept on failure indices (implemented).** `IndexSettingProvider.keepsSettingsOnFailureIndices`: a
+  provider may declare that its settings stay on a data stream's failure index, where Elasticsearch otherwise drops all
+  but a fixed list. It is for keeping every index in Aspen; the plugin's providers do not declare it yet (planned).
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 
