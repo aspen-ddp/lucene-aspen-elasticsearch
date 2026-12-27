@@ -626,10 +626,14 @@ section differ, this section is current.
   lower the threshold, so an Aspen shard flushes more often there, never less. No fork change is needed.
 - **Durability.** An append joins the log's open batch; `ensureSynced` waits until a global-checkpoint record after
   the location is durable in Aspen, so under `index.translog.durability: request` a write is acknowledged only once
-  its batch is. `close` syncs first, as `Translog.close` does. A write can find that the log broke before it asked for
-  its sync (another write, or the sync of the global checkpoint, met the failure). `ensureSynced` then fails with an
-  `IOException`, not the `AlreadyClosedException` every other call on a broken translog gets: `InternalEngine` takes
-  that one for a translog that synced everything as it closed, and would acknowledge a write that is lost.
+  its batch is. `close` syncs first what was added before it. A write can ask for its sync when the translog has
+  already ended: the log broke under another write or the sync of the global checkpoint; or the engine failed, which
+  closes the translog without waiting for running operations, and the write was added after the last record `close`
+  waited for, or that wait was interrupted. `InternalEngine` takes `AlreadyClosedException`, which every other call
+  then gets, for "everything was synced as it closed" and acknowledges the write. So `ensureSynced` decides by the
+  write, not by how the translog ended: one not known to be durable fails with an `IOException` (its batch may still
+  commit, as with any failed write), a durable one is acknowledged. A sync of only a newer global checkpoint still
+  gets `AlreadyClosedException`, as no write depends on it.
 - **Fencing.** `AspenEngineFactory` sets the directory's lock token to the config's primary term and takes and
   releases `write.lock` before `InternalEngine`'s constructor, which reads the last commit and opens the translog before
   its `IndexWriter` takes `write.lock`: a live older writer could otherwise commit and trim the log after that read,

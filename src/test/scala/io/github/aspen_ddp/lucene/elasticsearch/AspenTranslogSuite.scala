@@ -1,18 +1,22 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
-import io.github.aspen_ddp.lucene.{AspenDirectory, LogOptions}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, LogOptions}
 import org.apache.lucene.store.AlreadyClosedException
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.index.IndexSettings
+import org.elasticsearch.index.seqno.SequenceNumbers
 import org.elasticsearch.index.translog.Translog
 
 import java.io.IOException
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Try
 
 class AspenTranslogSuite extends AspenTranslogSuiteBase:
   override def holder: String = "aspen-translog"
 
+  import AspenClusterOps.eventually
   import Batches.{indexed, noOp, preflightError}
 
   atest("an operation synced is durable in Aspen and reported persisted"):
@@ -291,6 +295,101 @@ class AspenTranslogSuite extends AspenTranslogSuiteBase:
           Try(dir.close())
           Try(other.close())
     yield res
+
+  /** The batches of the translog that `onHeldBatches` runs on, which wait to be sent once `hold` is called */
+  private final class HeldBatches(link: NodeLink):
+    private val sent = new LinkedBlockingQueue[Promise[Unit]]()
+
+    def hold(): Unit = link.beforeTransaction = () =>
+      // Leases go on being renewed
+      if Thread.currentThread.getStackTrace.exists(_.getMethodName.contains("commitBatch")) then
+        val go = Promise[Unit]()
+        sent.add(go)
+        go.future
+      else
+        Future.unit
+
+    /** Waits for the next batch to be about to be sent: completing the promise sends it, failing it breaks the log */
+    def next(): Promise[Unit] =
+      Option(sent.poll(30, TimeUnit.SECONDS)).getOrElse(fail("no batch was sent"))
+
+  /** Runs `body` on a translog with one durable operation, whose location it is given, and its batches */
+  private def onHeldBatches(body: (TranslogFixture, AspenTranslog, Translog.Location, HeldBatches) => Unit) =
+    for
+      _ <- newIndex()
+      link = NodeLink(client)(using executionContext)
+      index <- AspenIndex.open(link.client, testName)(using executionContext)
+      _ <- blockingly:
+        val dir = open(index)
+        val fixture = TranslogFixture(dir)
+        try
+          fixture.bootstrap()
+          val translog = fixture.open()
+          val durable = translog.add(op("doc-0", 0))
+          translog.sync()
+          body(fixture, translog, durable, HeldBatches(link))
+        finally
+          link.cut()
+          Try(fixture.close())
+          Try(dir.close())
+    yield succeed
+
+  /** Runs `body` on a thread of its own, and gives what it threw, if anything */
+  private def onThread(body: => Unit): Future[Option[Throwable]] =
+    val done = Promise[Option[Throwable]]()
+    val run: Runnable = () =>
+      try
+        body
+        done.success(None)
+      catch case e: Throwable => done.success(Some(e))
+    new Thread(run).start()
+    done.future
+
+  /** `location` is not synced, and says so, until its batch `held` commits. The durable ones are, all along */
+  private def assertUnsyncedUntil(held: Promise[Unit], fixture: TranslogFixture, translog: AspenTranslog,
+                                  durable: Translog.Location, location: Translog.Location): Unit =
+    val gcp = fixture.globalCheckpoint.get
+    translog.isOpen shouldBe false
+    translog.getTragicException shouldBe null
+    // Not AlreadyClosedException, which the engine takes for "synced when it was closed", and acknowledges
+    intercept[IOException](translog.ensureSynced(location, gcp))
+    // A write that is durable is acknowledged: by false, or, asked for with a newer global checkpoint, which a closed
+    // translog does not write, by the exception that the engine takes for it. So is that checkpoint alone
+    translog.ensureSynced(durable, SequenceNumbers.NO_OPS_PERFORMED) shouldBe false
+    intercept[AlreadyClosedException](translog.ensureSynced(durable, gcp + 1))
+    intercept[AlreadyClosedException](translog.ensureSynced(Translog.Location.EMPTY, gcp + 1))
+    held.success(())
+    eventually(30.seconds)(Try(translog.ensureSynced(location, SequenceNumbers.NO_OPS_PERFORMED)).isSuccess) shouldBe
+      true
+
+  atest("a write added while close waits for its sync is not synced by it"):
+    onHeldBatches: (fixture, translog, durable, batches) =>
+      batches.hold()
+      // Gives `close` a record to write, alone in its batch
+      fixture.globalCheckpoint.set(0)
+      val closed = onThread(translog.close())
+      val last = batches.next()
+      val location = translog.add(op("doc-1", 1))
+      last.success(())
+      Await.result(closed, 30.seconds) shouldBe None
+      assertUnsyncedUntil(batches.next(), fixture, translog, durable, location)
+
+  atest("a write whose translog's close was interrupted is not synced by it"):
+    onHeldBatches: (fixture, translog, durable, batches) =>
+      batches.hold()
+      val location = translog.add(op("doc-1", 1))
+      val held = batches.next()
+      val closed = onThread:
+        Thread.currentThread.interrupt()
+        translog.close()
+      Await.result(closed, 30.seconds).get shouldBe an[InterruptedException]
+      assertUnsyncedUntil(held, fixture, translog, durable, location)
+
+  atest("a write that close synced is acknowledged"):
+    onTranslog(): (fixture, translog) =>
+      val location = translog.add(op("doc-0", 0))
+      translog.close()
+      translog.ensureSynced(location, fixture.globalCheckpoint.get) shouldBe false
 
   atest("close syncs, and a closed translog refuses operations"):
     onTranslog(): (fixture, translog) =>

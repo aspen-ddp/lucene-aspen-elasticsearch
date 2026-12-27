@@ -75,8 +75,8 @@ import scala.util.{Failure, Success, Try}
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it, and the translog is no longer open; every later call
   * throws `AlreadyClosedException` with it as the cause, and the engine fails the shard, as with `Translog`; but
-  * `ensureSynced` throws an `IOException`, so that no write waiting for it is acknowledged. A failed or timed-out trim
-  * of the log does not break it (the records stay), but is thrown to the engine.
+  * `ensureSynced` throws an `IOException` for a write not known to be durable, so that it is not acknowledged. A failed
+  * or timed-out trim of the log does not break it (the records stay), but is thrown to the engine.
   *
   * @param readWindowBytes how many bytes of the most recently added records are kept for `readOperation`
   */
@@ -233,31 +233,36 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
     * and the last synced global checkpoint is at least `globalCheckpointToPersist`. A location from an earlier
     * translog on the history syncs through its position. True if this call synced.
     *
-    * A broken translog fails with an `IOException` here, never `AlreadyClosedException`: the engine takes that one for
-    * a translog that synced everything as it closed, and acknowledges the writes waiting. What was synced before the
-    * translog broke still is
+    * On a translog that broke or was closed, what counts is whether the write at `location` is durable, never how the
+    * translog ended: the engine takes `AlreadyClosedException` for "everything was synced as it closed", and
+    * acknowledges the writes waiting. `close` alone does not make that true. An engine that fails closes its translog
+    * with operations still running, and one can add its record after the last one `close` waits for; and that wait can
+    * be interrupted. So a write not known to be durable fails with an `IOException`, though its batch may still commit.
+    * A durable one succeeds, or gets the `AlreadyClosedException` if only `globalCheckpointToPersist` was not
+    * persisted, as does a sync of nothing but a global checkpoint: no write depends on it
     */
   override def ensureSynced(location: Translog.Location, globalCheckpointToPersist: Long): Boolean =
-    try syncThrough(TranslogRecords.position(location), globalCheckpointToPersist)
+    val p = TranslogRecords.position(location)
+    try syncThrough(p, globalCheckpointToPersist)
     catch
-      case e: AlreadyClosedException if tragic != null =>
-        val covered = state.synchronized(coveredLocked(TranslogRecords.position(location), globalCheckpointToPersist))
-        if covered then
-          false
+      case e: AlreadyClosedException =>
+        val durable = location == Translog.Location.EMPTY ||
+          state.synchronized(durableThrough.exists(Ordering[LogPosition].gteq(_, p)))
+        if !durable then
+          throw new IOException(s"The translog of $shardId ended before location $location was known to be synced",
+            Option(tragic).getOrElse(e))
+        else if lastSyncedGlobalCheckpoint < globalCheckpointToPersist then
+          throw e
         else
-          throw new IOException(s"The translog of $shardId broke before location $location was synced", tragic)
-
-  /** Under `state`: a durable global-checkpoint record follows `p`, or is at it (a reopened translog's last write),
-    * and the last synced global checkpoint is at least `gcp`
-    */
-  private def coveredLocked(p: LogPosition, gcp: Long): Boolean =
-    syncedThrough.exists(s => Ordering[LogPosition].gteq(s, p)) && lastSyncedGlobalCheckpoint >= gcp
+          false
 
   private def syncThrough(p: LogPosition, globalCheckpointToPersist: Long): Boolean =
     ensureOpen()
     val waitFor = state.synchronized:
       loaded()
-      if coveredLocked(p, globalCheckpointToPersist) then
+      // A location at the durable checkpoint record itself (a reopened translog's last write) is that record
+      val covered = syncedThrough.exists(s => Ordering[LogPosition].gteq(s, p))
+      if covered && lastSyncedGlobalCheckpoint >= globalCheckpointToPersist then
         None
       else
         openSync match
@@ -573,8 +578,9 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
           Some(inFlight.getOrElse(enqueueSync(newestValue)))
       Some(Trim(target, keepAbove, heldBack, checkpointed))
 
-  /** As `Translog.close`: syncs what was added, then refuses every later call. Crash-only: nothing else is released,
-    * and batches in flight complete or fail on their own
+  /** Syncs what was added before this call, then refuses every later call. Unlike `Translog.close` it does not keep
+    * operations out meanwhile: one added during the sync is not covered by it, which `ensureSynced` tells its writer.
+    * Crash-only: nothing else is released, and batches in flight complete or fail on their own
     */
   override def close(): Unit =
     if !closed then
