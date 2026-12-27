@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** twenty changes are implemented (sections 4 to 23), and all five stages of
+**Status:** twenty-one changes are implemented (sections 4 to 24), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -52,9 +52,10 @@ and warm tiers", "Local size").
 21. [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state)
 22. [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join)
 23. [Provider settings kept on failure indices](#23-provider-settings-kept-on-failure-indices)
-24. [New public API at a glance](#24-new-public-api-at-a-glance)
-25. [Compatibility](#25-compatibility)
-26. [Reviewing tips](#26-reviewing-tips)
+24. [A failed load of the state after a later election](#24-a-failed-load-of-the-state-after-a-later-election)
+25. [New public API at a glance](#25-new-public-api-at-a-glance)
+26. [Compatibility](#26-compatibility)
+27. [Reviewing tips](#27-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -134,6 +135,7 @@ extension points.
 | [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state) | implemented (`Let plugins upgrade the metadata they load`) | `ClusterCoordinationPlugin`, `GatewayMetaState`, `Plugin` (javadoc) |
 | [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join) | implemented (`Let election strategies choose whom to ask`) | `ElectionStrategy`, `Coordinator` |
 | [Provider settings kept on failure indices](#23-provider-settings-kept-on-failure-indices) | implemented (`Let providers keep failure index settings`) | `IndexSettingProvider`, `IndexSettingProviders`, `MetadataCreateIndexService`, `DataStreamFailureStoreDefinition` |
+| [A failed load of the state after a later election](#24-a-failed-load-of-the-state-after-a-later-election) | implemented (`Keep a master whose earlier load fails`) | `Coordinator` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -1022,7 +1024,53 @@ No existing provider overrides the method, so each failure index gets the settin
 and for the request, values and nulls, with both kinds of provider. `IndexSettingProvidersTests` and
 `DataStreamFailureStoreDefinitionTests` cover the collected keys and the filter.
 
-## 24. New public API at a glance
+## 24. A failed load of the state after a later election
+
+**Commit:** `Keep a master whose earlier load fails`.
+
+### The problem
+
+A node that wins an election first asks its persisted state for the latest stored state
+(`PersistedState.getLatestStoredState(term, listener)`). In stateful mode the answer is there at once. When the state is
+in a shared store the load takes time, and in that time the node can win another election, in a later term. The load for
+the earlier term can then fail, and may have to: a store that finds a later term granted must not answer for the
+earlier one. `Coordinator.getLatestStoredStateAfterWinningAnElection` made the node a candidate after any such failure,
+whatever term it was in by then. So the master of the later term stood down, with nothing wrong in that term. Its last
+heartbeat was fresh, so no node stood for election until that expired, 30 s by default.
+
+Two nodes that form a new cluster together meet this: each one's claims disturb the other's. On a real Aspen system, 4
+of 12 such clusters took 50 to 51 s to form, the others 21 to 25 s. With the change, 16 formed in 20 to 22 s each, and
+in 6 of them a load failed for an earlier term than the one the node had won.
+
+### The change
+
+The failure makes the node a candidate only if its current term is still the one the load was for. The listener is
+failed in both cases.
+
+### Why it is built this way
+
+- **As for a failed heartbeat.** In the same class, the failure of a leader's heartbeat makes the node a candidate only
+  in the term of that heartbeat, by the same comparison.
+- **Under one lock.** The term is compared and the node made a candidate under `Coordinator`'s mutex, which every change
+  of term holds, so no election can come between the two.
+- **The listener still fails.** It belongs to the earlier term: it fails the joins that won that election, whose senders
+  try again. The joins of the later term are in another `JoinHelper.CandidateJoinAccumulator`, with a load of their own.
+- **A late success needs no change.** It submits the earlier election's task to the master service. `NodeJoinExecutor`
+  refuses it if a later term's task or state is there already, and `Coordinator.publish` refuses a state of any term
+  but the current one, before anything that makes the node stand down.
+
+### Compatibility
+
+A persisted state that answers at once, the default, completes the load before any other election, so nothing changes.
+Otherwise only a failure for an earlier term is handled differently.
+
+### Tests
+
+`CoordinatorLatestStoredStateTests` holds the loads of a one-node cluster. A load that fails after the node has won a
+later term does not depose it, before or after its first publication in that term (this test fails without the change);
+nor does one that succeeds then. A load that fails in the current term makes the node stand for election again.
+
+## 25. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -1048,10 +1096,10 @@ and for the request, values and nulls, with both kinds of provider. `IndexSettin
 | `ClusterCoordinationPlugin#getPersistedStateFactory(UnaryOperator<Metadata>)` | A plugin's persisted state, given the upgrade to apply to metadata it loads |
 | `ElectionStrategy#shouldSendStartJoinRequest(DiscoveryNode, DiscoveryNode)` | Which discovered nodes a candidate asks to join it |
 | `IndexSettingProvider#keepsSettingsOnFailureIndices()`, `IndexSettingProviders.AdditionalSettings#failureIndexSettings()` | Whether a provider's settings are kept on failure indices, and the keys of those that are |
-| (none) | Sections 13, 15 and 16 add behaviour only |
+| (none) | Sections 13, 15, 16 and 24 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 25. Compatibility
+## 26. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -1080,8 +1128,10 @@ For clusters that do not use these extension points, nothing changes:
 - **The metadata upgrade for a plugin's persisted state:** the new method calls the old one unless overridden.
 - **Which nodes a candidate asks to join:** every discovered node, unless a strategy overrides the new method.
 - **Provider settings kept on failure indices:** filtered as before, unless a provider overrides the new method.
+- **A failed load of the state after a later election:** only a load that completes later, for a term already past,
+  differs.
 
-## 26. Reviewing tips
+## 27. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

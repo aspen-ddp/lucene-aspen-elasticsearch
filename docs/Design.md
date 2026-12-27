@@ -36,7 +36,7 @@ distribution with entitlements enforced, and an in-process test cluster. Stage 1
 and the engine factory, tested at the engine level. Stage 2 (`docs/superpowers/specs/2026-12-18-store-design.md`): the
 `aspen` store, its settings and interim refusals, the allocator, deletion, snapshots and restores, tested in process and
 against a real Aspen system. After the stages, a cluster can keep its state in Aspen and come back after losing every
-node (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`, fork changes 17 to 23, see "Cluster state in
+node (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`, fork changes 17 to 24, see "Cluster state in
 Aspen"). Nothing more is scheduled; known gaps are in `Todo.txt` and ideas for later in `Backlog.txt`.
 
 ## What it is
@@ -133,7 +133,7 @@ explains each in full.
   on indexing nodes only in stateless mode; a separated index's primary needs it left out too.
 - **An election strategy named by a plugin (implemented).** `ClusterCoordinationPlugin.getElectionStrategyName()` wins
   over `cluster.election.strategy`, which the voting-only node plugin already sets and two plugins may not both set.
-  This and the next five are for cluster state in Aspen (see "Cluster state in Aspen").
+  This and the next seven are for cluster state in Aspen (see "Cluster state in Aspen").
 - **How a failed cluster state commit surfaces (implemented).** `PersistedClusterStateService.onCommitFailure` lets a
   service throw an ordinary exception where the default `IOError` stops the node.
 - **Cluster state writes open to plugins (implemented).** `Writer.writeIncrementalStateAndCommit` and
@@ -150,6 +150,9 @@ explains each in full.
   provider may declare that its settings stay on a data stream's failure index, where Elasticsearch otherwise drops all
   but a fixed list. The plugin's providers declare it when the cluster state is in Aspen, to keep every index there (see
   "Every index in Aspen").
+- **A failed load of the state after a later election (implemented).** A new master whose load of the stored state
+  fails stands down only if it is still in the term the load was for. A candidate can win a second term while it loads
+  the state for the first, and that first load then fails, as it must.
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 
@@ -1392,7 +1395,7 @@ data or that something deleted it. No new cluster is started over it, and nothin
 
 **How long it takes,** measured by `scripts/check-plugin-cluster-state.sh` on one machine: one Aspen host with three
 replicas on one NVMe drive, two new nodes installed beforehand and started at once, about 10 small indices, default
-heartbeats and leases. From the `kill -9` of the old nodes, in 7 runs:
+heartbeats and leases. From the `kill -9` of the old nodes, in 8 runs:
 
 | Until | Time |
 |---|---|
@@ -1406,11 +1409,10 @@ heartbeats and leases. From the `kill -9` of the old nodes, in 7 runs:
   nothing to replay took about 1 s. One with operations to replay, 1 or 250 of them, took 9 to 27 s, as Elasticsearch
   flushes them first and each small file of that commit takes several Aspen transactions (`Backlog.txt` item 15). More
   or larger shards take longer: a node recovers four primaries at a time by default.
-- **Sometimes 30 s more.** A candidate can win a second term while it still loads the state for the first. When that
-  first load fails, Elasticsearch makes the node a candidate even though it is the master of the newer term by then. Its
-  heartbeat is fresh, so nobody stands until it expires. 4 of 12 new clusters formed by two nodes started together took
-  50 to 51 s for this, the others 21 to 25 s. None of the recoveries timed here met it, but nothing rules it out there.
-  It loses nothing. `Todo.txt` has the change it needs in the fork.
+- **Elections that overlap cost no more.** Two candidates can disturb each other, and one can win a second term while it
+  still loads the state for the first. That first load then fails, as it must, and the node stays the master of the
+  newer term (a fork change). Of 16 new clusters formed by two nodes started together, 6 met this, and all 16 formed in
+  20 to 22 s from the nodes' start. Before the change such a failure cost another 30 s.
 
 ### What the mode costs
 
