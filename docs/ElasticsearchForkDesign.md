@@ -13,7 +13,7 @@ choices that are not obvious from the code and the trade-offs they involve.
 Every commit message on the branch is written to stand on its own: it states the problem, the change, what stays the
 same for everything else, and what the tests cover.
 
-**Status:** eighteen changes are implemented (sections 4 to 21), and all five stages of
+**Status:** nineteen changes are implemented (sections 4 to 22), and all five stages of
 `docs/superpowers/specs/2026-12-17-lucene-aspen-elasticsearch-design.md` are built. Two changes that spec planned for
 stage 3 were not built (the last two rows of the map in section 3): one dropped, one not needed. Stage 4 (caches and
 warming) needed no change: the primary's warming hooks into `InternalEngine`'s reference managers through
@@ -50,9 +50,10 @@ and warm tiers", "Local size").
 19. [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins)
 20. [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data)
 21. [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state)
-22. [New public API at a glance](#22-new-public-api-at-a-glance)
-23. [Compatibility](#23-compatibility)
-24. [Reviewing tips](#24-reviewing-tips)
+22. [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join)
+23. [New public API at a glance](#23-new-public-api-at-a-glance)
+24. [Compatibility](#24-compatibility)
+25. [Reviewing tips](#25-reviewing-tips)
 
 ## 1. Background: what the plugin needs from Elasticsearch
 
@@ -82,9 +83,10 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
 5. **Cluster state is stored on local disks.** Elasticsearch already lets a plugin supply the persisted state, the
    service that writes it and the election strategy, which is how stateless mode keeps cluster state in an object
    store. But a plugin can select its strategy only through a setting the voting-only plugin also sets, a failed
-   commit stops the node, the incremental write is closed to other packages, and a state the plugin loads itself skips
-   the version check and the metadata upgrade. Sections 17 to 21 lift these. The plugin's side is
-   its opt-in mode `aspen.cluster_state.enabled` (Design.md, "Cluster state in Aspen").
+   commit stops the node, the incremental write is closed to other packages, a state the plugin loads itself skips
+   the version check and the metadata upgrade, and a candidate that needs no votes but its own still asks every node it
+   discovers to join it. Sections 17 to 22 lift these. The plugin's side is its opt-in
+   mode `aspen.cluster_state.enabled` (Design.md, "Cluster state in Aspen").
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
 extension points.
@@ -125,6 +127,7 @@ extension points.
 | [Cluster state writes open to plugins](#19-cluster-state-writes-open-to-plugins) | implemented (`Open cluster state writes to plugin services`) | `PersistedClusterStateService` |
 | [Node metadata from a commit's user data](#20-node-metadata-from-a-commits-user-data) | implemented (`Read node metadata from commit user data`) | `PersistedClusterStateService` |
 | [The metadata upgrade for a plugin's persisted state](#21-the-metadata-upgrade-for-a-plugins-persisted-state) | implemented (`Let plugins upgrade the metadata they load`) | `ClusterCoordinationPlugin`, `GatewayMetaState`, `Plugin` (javadoc) |
+| [Which nodes a candidate asks to join](#22-which-nodes-a-candidate-asks-to-join) | implemented (`Let election strategies choose whom to ask`) | `ElectionStrategy`, `Coordinator` |
 | Search replicas kept serving during primary loss | not built: dropped (Design.md, "Failures with replicas"; `Backlog.txt` item 1) | `RoutingNodes` |
 | Non-blocking engine reset | not built: not needed (an aborted hand-off fails the shard) | `IndexShard` |
 
@@ -896,7 +899,58 @@ before. Without a plugin's factory nothing changes.
 still works after startup and returns upgraded metadata as it is, and an index the verifier refuses stops the start. The
 existing `testPluggablePersistedStateValidation` covers a plugin with only the old method.
 
-## 22. New public API at a glance
+## 22. Which nodes a candidate asks to join
+
+**Commit:** `Let election strategies choose whom to ask`.
+
+### The problem
+
+A candidate sends a start-join request to every node it has discovered. A node that receives one raises its term to the
+election's, and stands down if it is the master, before anything checks whether it could join the candidate's cluster.
+With voting configurations that is needed: the candidate wins only with other nodes' votes. A strategy that grants each
+term through a shared register, as stateless mode's does, elects a node by its own vote alone. Suppose such a node is
+started by mistake with the name and seed hosts of another, healthy cluster. That cluster refuses its joins, so it
+stands for election in a term above the one it found there, and deposes a master it could never replace; and again at
+each later election.
+
+### The change
+
+`ElectionStrategy` gains `shouldSendStartJoinRequest(candidateMasterNode, discoveredNode)`, next to `onNewElection` and
+`true` by default. `Coordinator.broadcastStartJoinRequest` asks it for each node before sending the request. It always
+sends the request to the candidate itself, without asking.
+
+### Why it is built this way
+
+- **A predicate per node, not a filter of the list.** The strategy answers one question and cannot add, repeat or
+  reorder nodes. `Coordinator` can keep the candidate in without checking what a filter returned.
+- **The candidate is not up to the strategy.** No election can be won without the candidate's own vote, so a strategy
+  has no use for leaving it out.
+- **Asked after the strategy allows the election.** Nothing is asked for an election that never starts. The call is on
+  the thread that completes `onNewElection`'s listener: with the default strategy that thread holds `Coordinator`'s
+  mutex, with one that reads a register it usually does not. The javadoc therefore asks for a cheap method that neither
+  blocks nor throws.
+- **It covers abdication too.** The abdicating master asks its own strategy which members to ask on behalf of the new
+  one. A member that cannot vote for a candidate is no more useful there, and one rule for both is simpler.
+
+It covers start-join requests only. Other messages still carry terms between two such clusters. A node without a master
+that discovers the other cluster's master raises its term to that master's before it asks to join. If it then joins its
+own cluster, its join request makes its own master stand for election again in the higher term. And a master that is
+not yet established cannot validate joins, so a join request from a foreign node raises its term.
+
+### Compatibility
+
+Every existing strategy inherits the default, stateless mode's and the voting-only plugin's included, and asks the nodes
+it asked before. A strategy that leaves nodes out must leave enough for an election quorum. A node that is not asked can
+still join the elected master once it discovers it.
+
+### Tests
+
+`CoordinatorStartJoinTests`: a node that discovers a stable cluster which refuses its joins elects itself, while that
+cluster keeps its master and term; its strategy refuses every node, so the test also shows that the candidate is always
+asked. A second test shows that an abdicating master consults its strategy. The existing coordinator tests cover the
+default.
+
+## 23. New public API at a glance
 
 | API | Purpose |
 |---|---|
@@ -920,10 +974,11 @@ existing `testPluggablePersistedStateValidation` covers a plugin with only the o
 | `PersistedClusterStateService.Writer#writeIncrementalStateAndCommit`, `PersistedClusterStateService#writeLegacyNodeMetadata` | Now public, for a plugin's persisted state |
 | `PersistedClusterStateService#nodeMetadata(Map<String, String>)` | Which node and version wrote a cluster state commit, from its user data |
 | `ClusterCoordinationPlugin#getPersistedStateFactory(UnaryOperator<Metadata>)` | A plugin's persisted state, given the upgrade to apply to metadata it loads |
+| `ElectionStrategy#shouldSendStartJoinRequest(DiscoveryNode, DiscoveryNode)` | Which discovered nodes a candidate asks to join it |
 | (none) | Sections 13, 15 and 16 add behaviour only |
 | `IndexStorePlugin.DirectoryFactory#sharesStoreAcrossCopies()`, `Store#sharesStoreAcrossCopies()`, a `Store` constructor taking it | A store type whose copies share one store, so a primary relocation copies nothing |
 
-## 23. Compatibility
+## 24. Compatibility
 
 For clusters that do not use these extension points, nothing changes:
 - **MockNode:** the change is in the test framework, and every existing test's settings stay identical.
@@ -950,8 +1005,9 @@ For clusters that do not use these extension points, nothing changes:
 - **Cluster state writes open to plugins:** visibility only.
 - **Node metadata from a commit's user data:** the same result for valid commits; damaged ones fail more clearly.
 - **The metadata upgrade for a plugin's persisted state:** the new method calls the old one unless overridden.
+- **Which nodes a candidate asks to join:** every discovered node, unless a strategy overrides the new method.
 
-## 24. Reviewing tips
+## 25. Reviewing tips
 
 - **Read in commit order.** Each commit is one coherent change with its tests.
 - **Look for the key.** Almost every change outside new types is a branch on something only a plugin enables; the

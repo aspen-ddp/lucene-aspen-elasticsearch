@@ -131,7 +131,7 @@ explains each in full.
   on indexing nodes only in stateless mode; a separated index's primary needs it left out too.
 - **An election strategy named by a plugin (implemented).** `ClusterCoordinationPlugin.getElectionStrategyName()` wins
   over `cluster.election.strategy`, which the voting-only node plugin already sets and two plugins may not both set.
-  This and the next four are for cluster state in Aspen (see "Cluster state in Aspen").
+  This and the next five are for cluster state in Aspen (see "Cluster state in Aspen").
 - **How a failed cluster state commit surfaces (implemented).** `PersistedClusterStateService.onCommitFailure` lets a
   service throw an ordinary exception where the default `IOError` stops the node.
 - **Cluster state writes open to plugins (implemented).** `Writer.writeIncrementalStateAndCommit` and
@@ -141,6 +141,9 @@ explains each in full.
 - **The metadata upgrade for a plugin's persisted state (implemented).** `ClusterCoordinationPlugin` has a
   `getPersistedStateFactory` overload that receives the upgrade Elasticsearch runs on metadata it loads itself, for the
   plugin to apply to every state it loads.
+- **Which nodes a candidate asks to join (implemented).** `ElectionStrategy.shouldSendStartJoinRequest` chooses, among
+  the discovered nodes, those a candidate or an abdicating master asks to join; the candidate is always asked. A node
+  elected by its own vote alone can so leave out nodes of another cluster, whose master the request would depose.
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 
