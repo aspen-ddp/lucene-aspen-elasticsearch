@@ -16,7 +16,6 @@ import org.scalatest.Assertion
 
 import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.duration.*
-import scala.concurrent.{Await, Future}
 
 /** Whole clusters that keep their state in Aspen (`aspen.cluster_state.enabled`): real nodes, with Elasticsearch's
   * `Coordinator`, and no `cluster.initial_master_nodes`
@@ -67,12 +66,6 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
     net.dropClientResponse = _ => false
     net.dropClientRequest = _ => false
 
-  private def record(cluster: TestCluster): TermState =
-    val node = AspenNode(client, TestAspenSystems.get(cluster.systemId.get).config, clusterOptions())(
-      using executionContext)
-    Await.result(AspenTermRecord.openOrCreate(node, cluster.clusterName).flatMap(_.read())(using executionContext),
-      30.seconds)
-
   /** Stores `value` in the cluster state, as a setting nothing depends on */
   private def put(cluster: TestCluster, value: String): Unit =
     val timeout = TestCluster.timeValue(TestCluster.Timeout)
@@ -90,7 +83,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
     state.nodes.size shouldBe nodes
     cluster.running.map(cluster.state(_).nodes.getMasterNodeId).toSet shouldBe Set(master)
     state.getLastCommittedConfiguration.getNodeIds should contain only master
-    val r = record(cluster)
+    val r = termRecord(cluster)
     (r.term, r.owner) shouldBe (state.term, master)
     cluster.fatalErrors shouldBe empty
 
@@ -99,7 +92,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       val start = System.nanoTime
       withAspenCluster(nodes, settings = inMode): cluster =>
         val took = (System.nanoTime - start).nanos
-        info(s"formed after ${took.toMillis} ms, at term ${record(cluster).term}")
+        info(s"formed after ${took.toMillis} ms, at term ${termRecord(cluster).term}")
         assertFormed(cluster, nodes)
         cluster.state().metadata.clusterUUIDCommitted shouldBe true
         put(cluster, "kept")
@@ -115,7 +108,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       indexDocs(cluster, "docs", 0 until 20)
       put(cluster, "kept")
       val uuid = cluster.state().metadata.clusterUUID
-      val term = record(cluster).term
+      val term = termRecord(cluster).term
       val old = cluster.master
       val survivor = (0 until 3).find(_ != old).get
       val start = System.nanoTime
@@ -124,9 +117,9 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       eventually(60.seconds)(cluster.state().nodes.getMasterNodeId == cluster.nodeId(survivor)) shouldBe true
       val took = (System.nanoTime - start).nanos
       cluster.awaitCluster()
-      info(s"taken over after ${took.toMillis} ms, terms $term to ${record(cluster).term}")
+      info(s"taken over after ${took.toMillis} ms, terms $term to ${termRecord(cluster).term}")
       assertFormed(cluster, 1)
-      record(cluster).term should be > term
+      termRecord(cluster).term should be > term
       cluster.state().metadata.clusterUUID shouldBe uuid
       noted(cluster, survivor) shouldBe "kept"
       cluster.waitForGreen("docs")
@@ -134,7 +127,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
 
   atest("two survivors of three agree on the next master, and a new machine takes the third's place"):
     withAspenCluster(3, settings = inMode): cluster =>
-      val term = record(cluster).term
+      val term = termRecord(cluster).term
       val lost = cluster.master
       val old = cluster.nodeId(lost)
       val start = System.nanoTime
@@ -144,7 +137,8 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
           case Seq(id) => id != null && id != old
           case _ => false
       .shouldBe(true)
-      info(s"taken over after ${(System.nanoTime - start).nanos.toMillis} ms, terms $term to ${record(cluster).term}")
+      val took = (System.nanoTime - start).nanos
+      info(s"taken over after ${took.toMillis} ms, terms $term to ${termRecord(cluster).term}")
       cluster.awaitCluster()
       assertFormed(cluster, 2)
       cluster.wipeNode(lost)
@@ -159,7 +153,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       put(cluster, "kept")
       val uuid = cluster.state().metadata.clusterUUID
       val ids = cluster.running.map(cluster.nodeId)
-      val term = record(cluster).term
+      val term = termRecord(cluster).term
       val index = cluster.indexUUID("docs")
       cluster.running.foreach(cluster.stopNode(_, await = false))
       cluster.startNodes(0 until 3)
@@ -167,7 +161,7 @@ class AspenClusterStateSuite extends AspenElasticsearchSuite:
       assertFormed(cluster, 3)
       cluster.state().metadata.clusterUUID shouldBe uuid
       cluster.running.map(cluster.nodeId) shouldBe ids
-      record(cluster).term should be > term
+      termRecord(cluster).term should be > term
       cluster.running.foreach(noted(cluster, _) shouldBe "kept")
       cluster.indexUUID("docs") shouldBe index
       cluster.waitForGreen("docs")

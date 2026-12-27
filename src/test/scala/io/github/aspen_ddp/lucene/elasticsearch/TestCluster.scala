@@ -50,12 +50,14 @@ import scala.util.{Random, Try}
   *                 Aspen client
   * @param firstNodes how many nodes the constructor starts, the first ones; `startNode` starts the others
   * @param await whether the constructor waits for a cluster of them (`awaitCluster`)
+  * @param seeds the nodes whose addresses are node `i`'s `discovery.seed_hosts`
   */
 final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY,
                         nodeSettings: Int => Settings = _ => Settings.EMPTY,
                         plugins: Seq[Class[? <: Plugin]] = Seq.empty,
                         val systemId: Option[String] = None,
-                        firstNodes: Option[Int] = None, await: Boolean = true)
+                        firstNodes: Option[Int] = None, await: Boolean = true,
+                        seeds: Option[Int => Seq[Int]] = None)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
@@ -78,6 +80,9 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
       throw e
 
   def nodeName(i: Int): String = s"node-$i"
+
+  /** Node `i`'s transport address, whether it is running or not */
+  def address(i: Int): String = s"${TestCluster.Host}:${ports(i)}"
 
   /** Node `i`, which must be running */
   def node(i: Int): MockNode = nodes(i).getOrElse(throw new IllegalStateException(s"${nodeName(i)} is not running"))
@@ -126,9 +131,9 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
     val shardId = new ShardId(state().metadata.getProject(ProjectId.DEFAULT).index(index).getIndex, shard)
     node(i).getNodeEnvironment.availableShardPaths(shardId).toSeq
 
-  /** Node `i` dies, as a crashed process would: its Aspen directories stop renewing their leases, write nothing more
-    * and release nothing (see `TestAspenSystems.crash`), so its shards' `write.lock` fences stay held until their
-    * leases expire; then the node is closed and, with `await`, dropped by the rest of the cluster. A dead process
+  /** Node `i` dies, as a crashed process would: nothing of it reaches Aspen any more, so it writes, renews and releases
+    * nothing there (see `TestAspenSystems.crash`), and its shards' `write.lock` fences stay held until their leases
+    * expire; then the node is closed and, with `await`, dropped by the rest of the cluster. A dead process
     * also holds no local file: once the node is closed, its directories' mirrors are closed as its exit would
     * (`TestAspenSystems.CrashableDirectory.exit`), so the node can start again on its data path. Unlike a real crash,
     * that close deletes the mirrors' in-flight partial downloads; lucene-aspen's tests and the real-system restart
@@ -138,6 +143,17 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
     node(i)
     val crashed = systemId.toSeq.flatMap(id => TestAspenSystems.crash(id, nodeName(i)))
     try stopNode(i, await)
+    finally crashed.foreach(_.exit())
+
+  /** Every running node dies at once, as `crashNode` has one die: none reaches Aspen any more before the first is
+    * closed
+    */
+  def crashAll(): Unit =
+    val all = running
+    for id <- systemId; i <- all do
+      TestAspenSystems.link(id, nodeName(i)).foreach(_.cut())
+    val crashed = all.flatMap(i => systemId.toSeq.flatMap(id => TestAspenSystems.crash(id, nodeName(i))))
+    try close()
     finally crashed.foreach(_.exit())
 
   /** Waits until `index` is green, failing after `timeout` */
@@ -215,7 +231,7 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
       .put("path.data", home.resolve("data").toString)
       .put("network.host", TestCluster.Host)
       .put("transport.port", ports(i))
-      .putList("discovery.seed_hosts", ports.map(p => s"${TestCluster.Host}:$p")*)
+      .putList("discovery.seed_hosts", seeds.fold(ports.indices: Seq[Int])(_(i)).map(address)*)
       .putList("cluster.initial_master_nodes",
         (if bootstraps then first.map(nodeName) else Seq.empty).asJava)
       .put("discovery.find_peers_interval", "100ms")

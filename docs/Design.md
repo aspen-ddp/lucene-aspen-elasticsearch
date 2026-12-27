@@ -1199,8 +1199,8 @@ The limits are listed under "Key trade-offs".
 
 An opt-in mode that keeps the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
 by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. In the mode every index is an
-Aspen index, system indices included (see "Every index in Aspen"). **Planned:** the tests that lose every node, on the
-in-memory system and on a real one.
+Aspen index, system indices included (see "Every index in Aspen"). Losing every node is tested on the in-memory Aspen
+system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the same on a real one.
 
 - **Settings (implemented, `AspenNodeSettings`).** `aspen.cluster_state.enabled` (false), chosen when a cluster is
   created and the same on every node, whatever its roles; `aspen.cluster_state.heartbeat_frequency` (15 s, at least 1 s)
@@ -1310,6 +1310,23 @@ in-memory system and on a real one.
   complete on Elasticsearch's generic pool, in the caller's thread context: they may wait for that mutex, and must send
   requests in the system context. Only the write of a state blocks the caller, as the coordinator needs its outcome. A
   call's limit includes the wait for a connection to Aspen, so node startup never waits.
+
+### What comes back
+
+Start new nodes with the cluster's name, the Aspen client config and the mode's settings. They need no old disk, name
+or address, and no `cluster.initial_master_nodes`; they take over once the last heartbeat and leases have expired.
+
+- **Back:** the cluster UUID; every acknowledged document of an index with `index.translog.durability: request`
+  (flushed or not, updates, deletes and failure stores included) with its version, sequence number and term; and all
+  stored metadata: persistent settings, templates, pipelines, scripts, data streams, aliases, mappings, tombstones and
+  the Aspen deletions still to do, which the new master carries out. Terms only rise, so an old node that is still
+  running can write neither a state nor a document once it is replaced, and rejoins as a follower.
+- **A write under way** when the cluster was lost, not acknowledged, may be there or not, whole either way.
+- **Not back,** as it is not stored, or belonged to the nodes: node IDs, transient settings, the routing table (each
+  shard is allocated afresh, its primary to any node allowed to have it), tasks in flight, scrolls and points in time.
+  Persistent tasks are kept and assigned to new nodes.
+- **An index deleted just before,** with its deletion stored but not yet its entry, leaves its Aspen index behind: the
+  first of the "Known gaps" in deleting Aspen indexes, which losing every node hits as losing the master does.
 
 ### Every index in Aspen
 
@@ -1562,6 +1579,15 @@ Every index in Aspen: `AspenEveryIndexSuite` brings indices into a cluster in th
 allows, a failure store with a failed document among them, and checks that they are in Aspen and not on disk, or
 refused. It puts a plain index into the cluster state past the checks, to try the net, a restore and the warning. Enrich
 and cross-cluster replication are not on that classpath: their requests are imitated.
+
+Losing everything: `AspenClusterRecoverySuite` loses every node, with its disk, of clusters of three and of one, twice
+over, and compares what new nodes have with what was acknowledged: each document by get and by search, and all stored
+metadata as a whole, but for a list of expected differences. It also loses all under load, and the only node at each
+Aspen transaction of a cluster state write and of a document's. A lost node's client is cut off first (`NodeLink`), so
+its close leaves nothing in Aspen that a killed process would not. An old master is kept running, unreachable for the
+new nodes: its states and documents are refused once it is replaced, what it acknowledged is kept, and it rejoins as a
+follower. One test has it store a state between the new master's claim of its term and its lock on the state index,
+which fails if the state is read before the lock is taken.
 
 Shrink: `AspenShrinkSuite` shrinks indices whose documents are in no commit: updates and deletes kept, the target
 intact once its source is deleted and the node restarted; on a node holding only the source's replicas, hot or not;

@@ -35,7 +35,8 @@ class TestAspenPlugin(nodeSettings: Settings) extends AspenPlugin(nodeSettings):
     TestAspenSystems.beforeConnect(systemId, Node.NODE_NAME_SETTING.get(settings))
     val system = TestAspenSystems.get(systemId)
     val node = nodeDirectoryOptions(nodeId)
-    Some(new AspenNode(system.client, system.config,
+    val link = TestAspenSystems.connect(systemId, Node.NODE_NAME_SETTING.get(settings))
+    Some(new AspenNode(link.client, system.config,
       system.options.copy(holder = nodeId, blockCache = node.blockCache, prewarm = node.prewarm),
       mirror = nodeMirrorOptions)(using system.executionContext))
 
@@ -98,6 +99,8 @@ object TestAspenSystems:
     outputFailures.remove(id)
     nodeOpenFailures.keySet.removeIf(_._1 == id)
     unreachable.remove(id)
+    links.keySet.removeIf(_._1 == id)
+    transactionGates.keySet.removeIf(_._1 == id)
     refusedConnections.keySet.removeIf(_._1 == id)
 
   /** The systems nodes cannot connect to now */
@@ -122,6 +125,26 @@ object TestAspenSystems:
       refusedConnections.computeIfAbsent((systemId, nodeName), _ => new java.util.concurrent.atomic.AtomicInteger())
         .incrementAndGet()
       throw new IOException("simulated: Aspen is unreachable")
+
+  /** The nodes' links to Aspen, each the node's last, by system id and node name */
+  private val links = new ConcurrentHashMap[(String, String), NodeLink]()
+
+  /** What each transaction of a node waits for (`NodeLink.beforeTransaction`), by system id and node name */
+  private val transactionGates = new ConcurrentHashMap[(String, String), () => Future[Unit]]()
+
+  /** Has every transaction of node `nodeName` of system `systemId` wait for `gate`, once the node starts */
+  def beforeTransactions(systemId: String, nodeName: String)(gate: () => Future[Unit]): Unit =
+    transactionGates.put((systemId, nodeName), gate): Unit
+
+  private[elasticsearch] def connect(systemId: String, nodeName: String): NodeLink =
+    val system = get(systemId)
+    val link = NodeLink(system.client)(using system.executionContext)
+    Option(transactionGates.get((systemId, nodeName))).foreach(link.beforeTransaction = _)
+    links.put((systemId, nodeName), link)
+    link
+
+  /** The link to Aspen of node `nodeName` of system `systemId`, if it has connected */
+  def link(systemId: String, nodeName: String): Option[NodeLink] = Option(links.get((systemId, nodeName)))
 
   /** What reached Aspen on a cluster applier thread, by system id: each a description and the thread's name */
   private val applierCalls = new ConcurrentHashMap[String, ConcurrentLinkedQueue[String]]()
@@ -217,14 +240,16 @@ object TestAspenSystems:
     directories.computeIfAbsent((systemId, nodeName), _ => new ConcurrentLinkedQueue()).add(wrapped)
     wrapped
 
-  /** Makes node `nodeName` of system `systemId` behave, from now on, as a process that has died: each of its open
-    * directories stops renewing its leases, fails every write (so closing the node commits nothing; deletes are dropped
-    * silently), and no longer releases anything on close (neither the directory nor a lock obtained through it). The
-    * `AspenDirectory`s are left open, their `write.lock` fences held under leases that expire `leaseExpiry` after their
-    * last renewal. The node's translog reaches the same `AspenDirectory` unwrapped, so it too keeps the fence.
-    * Directories the node opens later (after a restart) are not affected. Returns the crashed directories
+  /** Makes node `nodeName` of system `systemId` behave, from now on, as a process that has died. Its link to Aspen is
+    * cut (`NodeLink`), which also stops what does not go through its shards' directories: its translogs, and in the
+    * cluster state mode the state's writer and lock and the heartbeats. And each of its open directories stops renewing
+    * its leases, fails every write (so closing the node commits nothing; deletes are dropped silently), and no longer
+    * releases anything on close (neither the directory nor a lock obtained through it). The `AspenDirectory`s are left
+    * open, their `write.lock` fences held under leases that expire `leaseExpiry` after their last renewal. Directories
+    * the node opens later (after a restart) are not affected. Returns the crashed directories
     */
   def crash(systemId: String, nodeName: String): Seq[CrashableDirectory] =
+    link(systemId, nodeName).foreach(_.cut())
     val open = directories.remove((systemId, nodeName))
     if open == null then
       Seq.empty

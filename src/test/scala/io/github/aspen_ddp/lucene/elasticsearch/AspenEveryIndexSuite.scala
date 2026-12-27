@@ -366,8 +366,8 @@ class AspenEveryIndexSuite extends AspenElasticsearchSuite:
     m should (include(Mode) and include("cross-cluster replication"))
 
 object AspenEveryIndexSuite:
-  private val ManagedIndex = ".aspen-managed-1"
-  private val SystemStream = ".aspen-stream"
+  private[elasticsearch] val ManagedIndex = ".aspen-managed-1"
+  private[elasticsearch] val SystemStream = ".aspen-stream"
 
   /** What a failure store needs of modules that are not on the test classpath: the field type of its error messages,
     * and the cluster feature that turns failure stores on (`FailureStoreFeature`)
