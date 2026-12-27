@@ -1157,11 +1157,11 @@ indexing, and each side scales and fails on its own. Spec:
 
 The limits are listed under "Key trade-offs".
 
-## Cluster state in Aspen (planned; the term record and elections are implemented)
+## Cluster state in Aspen (planned; all but its settings and wiring is implemented)
 
 An opt-in mode that will keep the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
-by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The persisted state,
-the settings and the wiring are **planned**: nothing in the plugin uses the parts below yet.
+by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The settings and the wiring are
+**planned**: nothing in the plugin uses the parts below yet.
 
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
   It holds the highest term granted, the node it was granted to and the last heartbeat, in this plugin's own format
@@ -1178,7 +1178,8 @@ the settings and the wiring are **planned**: nothing in the plugin uses the part
 - **Creation.** The state index first, then the record, each only once the registry has proved it absent; a timeout or
   any other failure creates nothing. Nodes racing to create end with the same two, and an index left without a record by
   a crash is completed by the next call. A record without its index is damage (`ClusterStateMissing`), never a new
-  cluster. A record removed by hand while its index holds a state is not detected: terms would start again from 1.
+  cluster. So is an index with files but no record (`ClusterStateDamaged`), as only a master writes them, at a term of
+  the record: with a new record terms would start again from 1.
 - **Elections (implemented, `AspenElectionStrategy`, named `aspen`).** A candidate claims a term and stands at the term
   granted; without a grant there is no election. Its own vote then elects it, whatever voting configuration the state
   carries, and its own acceptance commits a state, as each master makes itself the only voter. Voting exclusions do not
@@ -1195,10 +1196,31 @@ the settings and the wiring are **planned**: nothing in the plugin uses the part
 - **Before the first heartbeat** of a new term other candidates may still stand and depose the claimant, as in
   Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this; an election that takes
   longer than `cluster.election.duration` (500 ms) needs more rounds.
+- **The persisted state (implemented: `AspenPersistedState`, `AspenStateTenure`, `AspenClusterStateService`).** Only the
+  elected master stores states, in the state index, in Elasticsearch's own format. Every other node keeps its term and
+  its accepted state in memory and restarts at term 0 with no state, which is safe as terms are granted by the record.
+  A master-eligible node starts with itself as the voting configuration, as Elasticsearch refuses joins without one, and
+  with an uncommitted cluster UUID, which becomes the cluster's if it starts one. Data paths get the node metadata file
+  only, for the node's ID.
+- **Loading.** A new master takes the index's `write.lock` with its term as the lock token, then reads: from then on no
+  earlier master can commit, so what it reads is the last state stored. It finds the newest commit with settled reads,
+  since ordinary ones can miss one that some stores have not applied yet, checks the index with `CheckIndex`, and
+  upgrades and prepares the state as a node's start does (unknown settings are archived). It keeps the state it accepted
+  itself if that is as new or newer. It replaces the voters stored, the last master's, with its own. Loading has 30 s.
+  Any failure fails the election, and none passes for the absence of a state: only an index proven to have no commit is
+  a new cluster, and not for a node that is already in one.
+- **Writing.** A term's first write stores the whole state, later ones what changed, each a Lucene commit, so a reader
+  sees the old state or the new one. The coordinator waits at most 20 s. A write that failed or was given up ends the
+  term's writes: the master stands down, and the writer is closed in the background. It may still commit, and the
+  next master, which takes the lock from it without waiting, on the same node or another, then goes on from that state.
+  No failure of Aspen ends the process, as Elasticsearch's own handling of a failed commit does.
+- **Rolling upgrades.** A state written by a newer version is refused, as Elasticsearch refuses a newer data path. So
+  once an upgraded node has been master, the older ones can no longer be elected: during a rolling upgrade, an upgraded
+  master-eligible node must stay up. There is no way back to the older version.
 - **Threads.** The coordinator calls with its mutex held, so a call only starts work on the plugin's executor. Listeners
   complete on Elasticsearch's generic pool, in the caller's thread context: they may wait for that mutex, and must send
-  requests in the system context. A call's limit includes the wait for a connection to Aspen, so node startup never
-  waits.
+  requests in the system context. Only the write of a state blocks the caller, as the coordinator needs its outcome. A
+  call's limit includes the wait for a connection to Aspen, so node startup never waits.
 
 ## Constraints
 

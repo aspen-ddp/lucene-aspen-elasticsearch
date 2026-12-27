@@ -24,6 +24,9 @@ final class TermSuperseded(message: String) extends IOException(message)
 /** A cluster's term record exists but its state index does not: damage, never a new cluster */
 final class ClusterStateMissing(message: String) extends IOException(message)
 
+/** The cluster's state index and what else is known of the cluster contradict each other, or the index is corrupt */
+final class ClusterStateDamaged(message: String) extends IOException(message)
+
 /** A cluster's term record: one Aspen key-value object, registered by name, that elects the master. Each claim is
   * granted a term nobody else ever gets, which is what makes it safe for nodes to forget their votes. See "Cluster
   * state in Aspen" in docs/Design.md
@@ -46,6 +49,9 @@ final class AspenTermRecord private (val node: AspenNode, clusterName: String,
 
   /** The name of the lucene-aspen index that holds the cluster's state */
   val stateIndexName: String = AspenTermRecord.stateIndexName(clusterName)
+
+  /** The failure of whoever finds the state index gone: this record exists, so it is damage */
+  private[elasticsearch] def stateIndexMissing: ClusterStateMissing = AspenTermRecord.stateIndexMissing(clusterName)
 
   def read(limit: FiniteDuration = node.options.ioTimeout): Future[TermState] =
     bounded(node, clusterName, "Reading the term record", limit): deadline =>
@@ -112,7 +118,9 @@ object AspenTermRecord:
 
   /** Opens the term record of the cluster `clusterName`, creating what is missing: the state index first, then the
     * record, so a crash between the two leaves an index without a record, which the next call completes. A record
-    * without its index is therefore damage: `ClusterStateMissing`, and nothing is created.
+    * without its index is therefore damage: `ClusterStateMissing`, and nothing is created. So is an index with files
+    * but no record (`ClusterStateDamaged`), since only a master writes them, at a term of the record: a new record
+    * would grant that cluster's terms again.
     *
     * Something is created only once the registry has proved it absent, never because a read failed. Any number of nodes
     * may call this at once: names are registered once, so all end with the same index and record. The loser of a race,
@@ -135,8 +143,7 @@ object AspenTermRecord:
         pointer <- client.getRegisteredKeyValueObject(id)
         _ <- openIndex().recoverWith:
           case _: NoSuchIndex =>
-            Future.failed(new ClusterStateMissing(s"The state of cluster $clusterName is damaged: its term record " +
-              s"exists in Aspen but its state index $name does not. Nothing was created"))
+            Future.failed(stateIndexMissing(clusterName))
       yield new AspenTermRecord(node, clusterName, pointer)
 
     def ensureIndex(deadline: Deadline): Future[AspenIndex] =
@@ -147,6 +154,19 @@ object AspenTermRecord:
             case _: IndexNameInUse => openIndex()
             // Not registered when it looked. Another create is safe, as only one can register the name
             case e: IOException if e.getCause.isInstanceOf[TransactionOutcomeUnknown] => Future.failed(e.getCause)
+
+    /** Fails if `index` has files. If they are those of a master whose record was created since it was looked for, the
+      * record is there now
+      */
+    def requireUnused(index: AspenIndex, deadline: Deadline): Future[Unit] =
+      AspenClusterStateService.listFiles(index, deadline).flatMap: files =>
+        if files.isEmpty then
+          Future.unit
+        else
+          registeredId().map: id =>
+            if id.isEmpty then
+              throw new ClusterStateDamaged(s"The state of cluster $clusterName is damaged: its state index $name " +
+                "is in use but its term record does not exist in Aspen. Nothing was created")
 
     def createRecord(deadline: Deadline): Future[AspenTermRecord] =
       client.getAllocator(node.config.metadataAllocator).flatMap: allocator =>
@@ -166,11 +186,15 @@ object AspenTermRecord:
       registeredId().flatMap:
         case Some(id) => openRecord(id)
         case None =>
-          ensureIndex(deadline).flatMap(_ => createRecord(deadline)).recoverWith:
+          ensureIndex(deadline).flatMap(requireUnused(_, deadline)).flatMap(_ => createRecord(deadline)).recoverWith:
             case _: KeyAlreadyExists => attempt(deadline)
 
     bounded(node, clusterName, "Opening the term record", node.options.ioTimeout): deadline =>
       retrying(node, deadline)(attempt(deadline))
+
+  private def stateIndexMissing(clusterName: String): ClusterStateMissing =
+    new ClusterStateMissing(s"The state of cluster $clusterName is damaged: its term record exists in Aspen but its " +
+      s"state index ${stateIndexName(clusterName)} does not. Nothing was created")
 
   // ---- Encoding: two keys, each value a format byte and its fields, big-endian ----
 
@@ -208,7 +232,7 @@ object AspenTermRecord:
     val deadline = bound.fromNow
     val timeout = node.client.after(bound).flatMap(_ => Future.failed(new IOException(s"timed out after $bound")))
     Future.firstCompletedOf(List(Future.unit.flatMap(_ => f(deadline)), timeout)).recoverWith:
-      case e: (TermSuperseded | ClusterStateMissing) => Future.failed(e)
+      case e: (TermSuperseded | ClusterStateMissing | ClusterStateDamaged) => Future.failed(e)
       case e => Future.failed(new IOException(s"$what of cluster $clusterName failed: $e", e))
 
   /** Retries an attempt that collided or whose outcome is unknown, with the client's backoff, until `deadline`: it must

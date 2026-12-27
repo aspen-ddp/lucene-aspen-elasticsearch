@@ -5,11 +5,13 @@ import io.github.aspen_ddp.aspen.client.TransactionOutcomeUnknown
 import io.github.aspen_ddp.aspen.common.network.{TxMessage, TxPrepare}
 import io.github.aspen_ddp.aspen.common.objects.ObjectId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionDescription
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexConfig}
+import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig}
+import org.apache.lucene.store.IOContext
 
 import java.io.IOException
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.Using
 
 class AspenTermRecordSuite extends AspenElasticsearchSuite:
   import AspenTermRecord.{RegistryNamespace, openOrCreate, stateIndexName}
@@ -271,6 +273,20 @@ class AspenTermRecordSuite extends AspenElasticsearchSuite:
     yield
       opened.id should be (index.id)
       granted should be (1)
+
+  atest("an index with files but no record fails ClusterStateDamaged and creates nothing"):
+    for
+      index <- newIndex(IndexName)
+      _ <- blockingly:
+        val d = AspenDirectory.open(index)(using executionContext)
+        try Using.resource(d.createOutput("segments_1", IOContext.DEFAULT))(_.writeByte(1))
+        finally d.close()
+      e <- record().failed
+      found <- registered()
+    yield
+      e.getClass should be (classOf[ClusterStateDamaged])
+      e.getMessage should include (Cluster)
+      found should be ((true, false))
 
   atest("a record without its state index fails ClusterStateMissing and creates nothing"):
     for
