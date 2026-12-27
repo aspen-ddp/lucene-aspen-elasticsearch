@@ -102,7 +102,7 @@ explains each in full.
 - **Restored index metadata validators (implemented, stage 3).** `ClusterPlugin.getRestoredIndexMetadataValidators`:
   a plugin checks each index a restore is about to create or replace, against its snapshot, after `index_settings` and
   `ignore_index_settings` apply and before the cluster state changes; a refusal fails the whole restore. The plugin
-  refuses an Aspen index restored with another store type.
+  refuses an Aspen index restored with another store type or allocator.
 - **Per-index shard roles (implemented, stage 3).** `ShardRoutingRoleStrategy` gains `newEmptyRole(int,
   IndexMetadata)`, `newReplicaRole(IndexMetadata)` and `newRestoredRole(int, IndexMetadata)`, defaulting to the
   methods without the index, and every copy created for a known index (new, recovered, restored, replicas added by a
@@ -658,7 +658,7 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   announced to it, the fallback for a lost announcement (see "Pushed refreshes"); in practice the poll runs at the first
   scheduled refresh after it has passed. A setting rather than a constant, so tests can shorten it and operators can
   trade Aspen load against the cost of a lost announcement.
-- **Refusals.** Refused at creation, and where they apply on settings updates and on closed indices:
+- **Refusals.** Refused at creation, and on settings updates of open and closed indices as said below:
   `index.store.type` other than `aspen` (or an explicit empty one) with Aspen enabled, `aspen` without it; an
   existing-shards allocator other than `aspen`; `auto_expand_replicas` (a non-goal: set `index.number_of_replicas`);
   a split or clone whose source or target is an Aspen index, and a shrink between an Aspen index and a plain one (see
@@ -668,6 +668,23 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   providers run, so the auto-expand check cannot be a dependent validator on `index.aspen.enabled`; it runs in
   `onIndexModule` (creation, closed-index updates) and as an update-consumer validator on the setting (open-index
   updates). The resize checks run first, so a resize target that inherits Aspen settings is refused as a resize.
+- **An Aspen index keeps its store type and allocator.** `onIndexModule` accepts an index with `index.aspen.enabled` and
+  no store type or allocator, since Elasticsearch validates templates with such temporary indices. A settings update
+  could unset both: neither setting is dynamic, but a closed index and `reopen=true` take such settings, and a wildcard
+  (`index.allocation.*: null`) takes private ones. The index's data would stay in Aspen with nothing to look for it
+  there, and a shard never yet assigned would keep its documents on a node's disk. So an update that removes or changes
+  either is refused, naming the setting, with the cluster state in Aspen or not
+  (`AspenStoreSettings.refuseMarkChanges`). The validator is a grouped update consumer on the index's scoped settings,
+  as one setting's consumer must be on a dynamic setting. It runs only for a change, on the master before it accepts
+  the update, so templates are not affected. `index.aspen.enabled` and `index.aspen.primary_searchable` are final, which
+  wildcards respect. `index.unassigned.node_left.delayed_timeout` may be changed or removed: failover then waits for it
+  (1 minute by default), and nothing is lost.
+- **An index that lost one before this was refused** stops no node from starting and no state from being applied, and
+  its other settings can be updated. Without the store type its shards fail to open, being looked for on local disk,
+  until an update with `reopen=true` (or on the closed index) sets `index.store.type: aspen` again, which brings back
+  every document in Aspen. Without the allocator an assigned shard goes on working in Aspen, but once unassigned it
+  is red after a restart of its node or the loss of it (`no_valid_shard_copy`). An update cannot set that setting, as
+  it is private: reindex the index while it works, or restore a snapshot of it with the allocator in `index_settings`.
 - **One Aspen client per node.** Node settings `aspen.client.config` (a path under the config directory; one outside
   fails startup), `aspen.index.metadata_allocator` and `aspen.index.content_allocator` (`pool:<uuid>` or
   `group:<uuid>`, required with a client), `aspen.index.chunk_size` (8 MB). `createComponents` validates them and
@@ -768,9 +785,10 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   `index.aspen.enabled` is refused by Elasticsearch before any index is made (the fork's `UnmodifiableOnRestore`). One
   that changes `index.store.type` of an Aspen snapshot's index, or removes it (`ignore_index_settings`), is refused
   before any index is made by the plugin's restore validator (`AspenStoreSettings.checkRestore`, through the fork's
-  `RestoredIndexMetadataValidator`), naming the index and the store type. So is a plain index's snapshot restored with
-  store type `aspen` (only an index's creation sets `index.aspen.enabled`); any other store type change of a plain
-  index is accepted. Tested in `AspenSnapshotSuite` and against a real Aspen system.
+  `RestoredIndexMetadataValidator`), naming the index and the store type; likewise its existing-shards
+  allocator. So is a plain index's snapshot restored with store type `aspen` (only an index's creation sets
+  `index.aspen.enabled`); any other store type change of a plain index is accepted. Tested in `AspenSnapshotSuite` and
+  against a real Aspen system.
 
 Known gaps, left open (the remedy for the first two is an orphan sweep by the master, deleting any
 `elasticsearch/<uuid>/*` Aspen index whose UUID is neither an index nor pending; it needs lucene-aspen's registry
@@ -786,8 +804,7 @@ listed by prefix):
   abandon comes too late for a create in flight), when the cleaner probes before that create registers.
 - **A restore setting `index.auto_expand_replicas`** on an Aspen snapshot's index (through `index_settings`) gives a
   red index rather than a refusal: the settings check first runs when each shard is created and fails it. A restore
-  changing `index.number_of_replicas` is accepted. A restore may also change or drop the existing-shards allocator, and
-  the index then cannot recover as an Aspen index does. With the cluster state in Aspen all of these are refused.
+  changing `index.number_of_replicas` is accepted. With the cluster state in Aspen the first is refused.
 - **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
   open (up to the 30 s connection wait, then the open's outer bound) instead of failing within 10 s as before.
   Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
@@ -1323,11 +1340,13 @@ the mode none of this is there.
   clones an index that has replicas, which is refused too.) Following another cluster's index is a restore as well. If
   the leader is not in Aspen it is refused for that. If it is, the follower would be an Aspen index, but both plugins
   would supply its engine and no shard could start, so it is refused by name.
+- **Settings updates** cannot take the store type or the allocator from an index, as for any Aspen index (see "The
+  store").
 - **Dangling indices** are not imported: a `MappedActionFilter` refuses the request.
 - **Split and clone** are refused as for any Aspen index, and a shrink gives an Aspen index.
 - **An index that is there already.** Should the state loaded hold an index that is not in Aspen, from before these
   checks or past them, the elected master warns of it, once per index (`AspenPlainIndexWarning`), and it goes on working
-  from the local disks.
+  from the local disks. It warns too of one that has `index.aspen.enabled` but has lost its store type or allocator.
 - `cluster.system_indices.auto_expand_replicas` wins over every provider. A node with it does not start (see "Guards");
   set in a running cluster, it makes the creation of system indices fail, naming `index.auto_expand_replicas`.
 

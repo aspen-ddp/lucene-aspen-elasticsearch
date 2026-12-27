@@ -4,7 +4,7 @@ import org.elasticsearch.cluster.metadata.{AutoExpandReplicas, IndexMetadata, Pr
 import org.elasticsearch.cluster.routing.UnassignedInfo
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.common.compress.CompressedXContent
-import org.elasticsearch.common.settings.{Setting, Settings}
+import org.elasticsearch.common.settings.{IndexScopedSettings, Setting, Settings}
 import org.elasticsearch.core.TimeValue
 import org.elasticsearch.index.{IndexMode, IndexModule, IndexSettingProvider, IndexVersion}
 
@@ -34,6 +34,12 @@ object AspenStoreSettings:
     s"index.aspen.enabled requires $AllocatorKey = $AllocatorName (or unset), not %s"
   val AutoExpandMessage: String = s"index.aspen.enabled indices cannot have $AutoExpandKey (%s): " +
     s"set $ReplicasKey instead"
+
+  /** Why a settings update that takes a mark from an Aspen index is refused; the `%s` are the setting, the value it
+    * must keep and the one it would have
+    */
+  val MarkChangeMessage: String = "%s must stay [%s] on an index.aspen.enabled index, not become [%s]: the index's " +
+    "data is in Aspen, and its shards would no longer be recovered from there"
 
   val SplitOrCloneMessage: String = "index.aspen.enabled indices cannot be split or cloned, nor be the target of one"
   val ShrinkAcrossStoresMessage: String = "a shrink cannot move an index into or out of Aspen: its target must keep " +
@@ -76,6 +82,23 @@ object AspenStoreSettings:
 
   /** Whether an index of these settings, its final ones, is a complete Aspen index */
   def isAspen(settings: Settings): Boolean = marks(settings).forall(identity)
+
+  /** Refuses, on an Aspen index, the settings update that would remove or change its store type or its allocator: its
+    * data would stay in Aspen, where nothing would look for it, or a new shard's would be written to a node's disk.
+    * `check` lets an unset one pass, for templates, and an update can unset both (the allocator, a private setting,
+    * through a wildcard). `index.aspen.enabled` is final, which holds against wildcards too.
+    *
+    * Neither setting is dynamic, so neither can have an update consumer of its own, but a group can. Its validator runs
+    * only when the setting changes, on the master before it accepts an update. So an index that has already lost one is
+    * applied as it is, other updates of it pass, and so does one that sets the store type back
+    */
+  def refuseMarkChanges(updates: IndexScopedSettings): Unit =
+    for (setting, needed) <- Seq(IndexModule.INDEX_STORE_TYPE_SETTING -> AspenPlugin.StoreType,
+        ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING -> AllocatorName) do
+      updates.addSettingsUpdateConsumer((_: Settings) => (), java.util.List.of(setting), (updated: Settings) =>
+        val value = updated.get(setting.getKey)
+        if value != needed then
+          throw new IllegalArgumentException(MarkChangeMessage.format(setting.getKey, needed, value)))
 
   /** Refuses a replica count that leaves a separated index with no copy to search */
   def checkReplicas(replicas: Int): Unit =
@@ -172,9 +195,10 @@ object AspenStoreSettings:
         if isSeparated(input) && !input.keySet.contains(WaitForActiveShardsKey) then
           additionalSettings.put(WaitForActiveShardsKey, "0")
 
-  /** Throws if a restore would give an Aspen index's snapshot a store type other than `aspen` (through `index_settings`
-    * or `ignore_index_settings`), or a plain index's store type `aspen` (an index is made an Aspen index only with
-    * `index.aspen.enabled` at creation): either index would be created, then fail every shard. Run by the plugin's
+  /** Throws if a restore would give an Aspen index's snapshot a store type or an existing-shards allocator other than
+    * `aspen` (through `index_settings` or `ignore_index_settings`, which take the allocator though it is private), or a
+    * plain index's store type `aspen` (an index is made an Aspen index only with `index.aspen.enabled` at creation):
+    * the index would be created, then fail its shards or not recover them. Run by the plugin's
     * `RestoredIndexMetadataValidator` (a fork hook) before the restore changes anything. `index.aspen.enabled` itself
     * cannot change on a restore (`UnmodifiableOnRestore`). Throws too if the restored index would be separated without
     * being an Aspen index, or without a replica
@@ -190,6 +214,9 @@ object AspenStoreSettings:
       val storeType = IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings)
       if storeType != AspenPlugin.StoreType then
         throw new IllegalArgumentException(RestoreWithOtherStoreMessage.format(storeType))
+      val allocator = restored.getSettings.get(AllocatorKey)
+      if allocator != AllocatorName then
+        throw new IllegalArgumentException(RestoreWithOtherAllocatorMessage.format(allocator))
     else if IndexModule.INDEX_STORE_TYPE_SETTING.get(restored.getSettings) == AspenPlugin.StoreType then
       throw new IllegalArgumentException(RestoreIntoAspenMessage)
 
@@ -201,12 +228,17 @@ object AspenStoreSettings:
   val RestoreWithOtherStoreMessage: String = s"$StoreTypeKey [%s] is not [${AspenPlugin.StoreType}]: an " +
     s"${Enabled.getKey} index keeps $StoreTypeKey [${AspenPlugin.StoreType}] on restore"
 
+  /** Why a restore changing an Aspen index's allocator is refused; `%s` is the restored allocator */
+  val RestoreWithOtherAllocatorMessage: String = s"$AllocatorKey [%s] is not [$AllocatorName]: an " +
+    s"${Enabled.getKey} index keeps $AllocatorKey [$AllocatorName] on restore"
+
   /** Throws unless an index's settings agree with `index.aspen.enabled`, and refuses auto-expanded replicas on an
     * Aspen index. For a new index those are its final settings, with the provider's values; an index template's
     * validation may build a temporary index without the provider's values, so an unset store type and allocator are
-    * accepted (the provider fills them in when an index is created from the template), while an explicitly empty store
-    * type is refused, as it would override the provider's. What a separated index requires is not checked here, for the
-    * same reason, but by the provider, the replica count's update validator and `checkRestore`
+    * accepted (the provider fills them in when an index is created from the template, and `refuseMarkChanges` keeps an
+    * update from removing them), while an explicitly empty store type is refused, as it would override the provider's.
+    * What a separated index requires is not checked here, for the same reason, but by the provider, the replica count's
+    * update validator and `checkRestore`
     */
   def check(settings: Settings): Unit =
     val enabled = Enabled.get(settings)

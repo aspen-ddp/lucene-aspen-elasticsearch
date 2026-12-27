@@ -13,7 +13,6 @@ import org.elasticsearch.action.admin.indices.template.put.TransportPutComposabl
 import org.elasticsearch.action.index.IndexRequest
 import org.elasticsearch.action.support.WriteRequest
 import org.elasticsearch.cluster.block.{ClusterBlockLevel, ClusterBlocks}
-import org.elasticsearch.cluster.health.ClusterHealthStatus
 import org.elasticsearch.cluster.metadata.{ComposableIndexTemplate, DataStream, DataStreamFailureStore,
   DataStreamOptions, IndexMetadata, MetadataIndexTemplateService, ProjectId, ProjectMetadata, Template}
 import org.elasticsearch.cluster.routing.RoutingTable
@@ -86,7 +85,8 @@ class AspenEveryIndexSuite extends AspenElasticsearchSuite:
       s.get("index.allocation.existing_shards_allocator") shouldBe "aspen"
       s.get(Expand) shouldBe "false"
       s.get(Replicas) shouldBe replicas.toString
-      cluster.waitForStatus(index, ClusterHealthStatus.YELLOW)
+      // Not by the health: it is yellow already while a new index's primary is yet to start, and make the Aspen index
+      eventually(30.seconds)(shardsOf(cluster, index).filter(_.primary).forall(_.active)) shouldBe true
       val name = AspenDirectoryFactory.indexName(cluster.indexUUID(index), 0)
       Await.result(AspenIndex.open(client, name)(using executionContext), 30.seconds).name shouldBe name
       for

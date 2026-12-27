@@ -107,7 +107,7 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen", "plain")
 
-  atest("a restore changing or removing an Aspen index's store type is refused and creates nothing"):
+  atest("a restore changing or removing an Aspen index's store type or allocator is refused and creates nothing"):
     withAspenCluster(2): cluster =>
       repository(cluster)
       create(cluster, "aspen", aspenIndex(1))
@@ -119,6 +119,14 @@ class AspenSnapshotSuite extends AspenElasticsearchSuite:
         .setIndices("aspen").setRenamePattern("aspen").setRenameReplacement("aspen-no-store")
         .setIgnoreIndexSettings("index.store.type").setWaitForCompletion(true).get()) should
         include("index.store.type")
+      messages(restore(cluster, "snap", Settings.builder()
+        .put("index.allocation.existing_shards_allocator", "gateway_allocator").build(),
+        rename = Some("aspen" -> "aspen-gateway"), indices = Seq("aspen"))) should
+        include("index.allocation.existing_shards_allocator [gateway_allocator]")
+      messages(cluster.client(cluster.master).admin().cluster().prepareRestoreSnapshot(timeout, "repo", "snap")
+        .setIndices("aspen").setRenamePattern("aspen").setRenameReplacement("aspen-no-allocator")
+        .setIgnoreIndexSettings("index.allocation.*").setWaitForCompletion(true).get()) should
+        include("index.allocation.existing_shards_allocator")
       cluster.waitForGreen("aspen")
       cluster.client(cluster.master).admin().indices().prepareGetIndex(timeout).get().indices().toSet shouldBe
         Set("aspen")

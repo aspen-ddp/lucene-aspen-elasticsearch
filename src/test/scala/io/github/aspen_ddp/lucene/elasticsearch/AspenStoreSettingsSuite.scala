@@ -135,19 +135,28 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
       .build()
 
   private val aspenStore = store -> "aspen"
+  private val aspenAllocator = allocator -> "aspen"
+  private val whole = metadata(enabled, aspenStore, aspenAllocator)
 
   test("checkRestore accepts an Aspen index restored with its store type"):
-    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, aspenStore))
+    AspenStoreSettings.checkRestore(whole, whole)
 
   test("checkRestore refuses an Aspen index restored with another store type, naming it"):
     val e = intercept[IllegalArgumentException](
-      AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, store -> "fs")))
+      AspenStoreSettings.checkRestore(whole, metadata(enabled, store -> "fs", aspenAllocator)))
     e.getMessage should (include("index.store.type") and include("[fs]") and include("aspen"))
 
   test("checkRestore refuses an Aspen index restored without its store type"):
     val e = intercept[IllegalArgumentException](
-      AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled)))
+      AspenStoreSettings.checkRestore(whole, metadata(enabled, aspenAllocator)))
     e.getMessage should include("index.store.type")
+
+  test("checkRestore refuses an Aspen index restored with another allocator or none, and accepts getting it back"):
+    val other = metadata(enabled, aspenStore, allocator -> "gateway_allocator")
+    for restored <- Seq(metadata(enabled, aspenStore), other) do
+      val e = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(whole, restored))
+      e.getMessage should include(allocator)
+    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), whole)
 
   test("checkRestore accepts any store type change on a plain index but aspen"):
     AspenStoreSettings.checkRestore(metadata(store -> "fs"), metadata(store -> "niofs"))
@@ -159,10 +168,11 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
 
   test("checkRestore accepts separating an index with a replica and joining it again, and refuses 0 replicas"):
     val one = "index.number_of_replicas" -> 1
-    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore), metadata(enabled, aspenStore, separated, one))
-    AspenStoreSettings.checkRestore(metadata(enabled, aspenStore, separated, one), metadata(enabled, aspenStore))
-    val m = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(metadata(enabled, aspenStore),
-      metadata(enabled, aspenStore, separated))).getMessage
+    val apart = metadata(enabled, aspenStore, aspenAllocator, separated, one)
+    AspenStoreSettings.checkRestore(whole, apart)
+    AspenStoreSettings.checkRestore(apart, whole)
+    val m = intercept[IllegalArgumentException](AspenStoreSettings.checkRestore(whole,
+      metadata(enabled, aspenStore, aspenAllocator, separated))).getMessage
     assert(m == AspenStoreSettings.SeparatedWithoutReplicasMessage)
 
   test("checkRestore refuses separating a plain index"):
@@ -173,8 +183,8 @@ class AspenStoreSettingsSuite extends AnyFunSuite with Matchers:
   test("the plugin registers a restore validator that runs checkRestore"):
     val validators = AspenPlugin().getRestoredIndexMetadataValidators.asScala.toSeq
     validators should have size 1
-    intercept[IllegalArgumentException](validators.head.validate(null, metadata(enabled, aspenStore),
-      metadata(enabled, store -> "fs")))
+    intercept[IllegalArgumentException](validators.head.validate(null, whole,
+      metadata(enabled, store -> "fs", aspenAllocator)))
 
   test("the replica fallback poll interval defaults to 30s and is a dynamic index setting"):
     val setting = AspenStoreSettings.ReplicaFallbackPollInterval

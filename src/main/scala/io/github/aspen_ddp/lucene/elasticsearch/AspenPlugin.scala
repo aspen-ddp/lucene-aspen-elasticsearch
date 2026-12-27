@@ -193,6 +193,8 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
       // index)
       indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING,
         (_: AutoExpandReplicas) => (), (a: AutoExpandReplicas) => AspenStoreSettings.checkAutoExpand(a))
+      // An update must not take from it what makes it an Aspen index, on an open or a closed index
+      AspenStoreSettings.refuseMarkChanges(indexModule.indexSettings().getScopedSettings)
       // Likewise a separated index's last replica is not taken away
       if AspenStoreSettings.isSeparated(settings) then
         indexModule.addSettingsUpdateConsumer(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING,
