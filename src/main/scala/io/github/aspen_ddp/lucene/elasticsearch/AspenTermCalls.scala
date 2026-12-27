@@ -25,12 +25,20 @@ private[elasticsearch] final class AspenTermCalls(record: () => Future[AspenTerm
                                                  (using ExecutionContext):
 
   /** Runs `call` on the term record, with the time it has left, and completes `listener` exactly once: with its result,
-    * its failure (always an `Exception`), or a timeout after `limit`. A record that comes only after that is not used
+    * its failure (always an `Exception`), or a timeout after `limit`, at once if that is not positive. A record that
+    * comes only after that is not used
     */
   def apply[T](limit: FiniteDuration, listener: ActionListener[T])
               (call: (AspenTermRecord, FiniteDuration) => Future[T]): Unit =
     val result = new SubscribableListener[T]
     result.addListener(listener, threadPool.generic(), threadPool.getThreadContext)
+    if limit <= Duration.Zero then
+      result.onFailure(new IOException("no time left for a call to the term record"))
+    else
+      start(limit, result)(call)
+
+  private def start[T](limit: FiniteDuration, result: SubscribableListener[T])
+                      (call: (AspenTermRecord, FiniteDuration) => Future[T]): Unit =
     result.addTimeout(TimeValue.timeValueMillis(limit.toMillis), threadPool, threadPool.generic())
     val deadline = limit.fromNow
     Future.unit.flatMap(_ => record()).flatMap: r =>
@@ -41,6 +49,10 @@ private[elasticsearch] final class AspenTermCalls(record: () => Future[AspenTerm
         call(r, left)
     .onComplete:
       case Success(value) => result.onResponse(value)
-      case Failure(e: Exception) => result.onFailure(e)
-      // Elasticsearch ends the process on an Error
-      case Failure(e) => result.onFailure(new IOException(s"a call to the term record failed: $e", e))
+      case Failure(e) => result.onFailure(AspenTermCalls.asException(e))
+
+private[elasticsearch] object AspenTermCalls:
+  /** What a listener is given for `e`: Elasticsearch ends the process on an Error */
+  def asException(e: Throwable): Exception = e match
+    case e: Exception => e
+    case _ => new IOException(s"a call to the term record failed: $e", e)

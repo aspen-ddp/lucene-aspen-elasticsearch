@@ -16,6 +16,7 @@ import org.elasticsearch.cluster.node.{DiscoveryNode, DiscoveryNodeRole, Version
 import org.elasticsearch.cluster.{ClusterName, ClusterState}
 import org.elasticsearch.common.logging.Loggers
 import org.elasticsearch.common.transport.TransportAddress
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException
 import org.elasticsearch.core.TimeValue
 import org.elasticsearch.threadpool.TestThreadPool
 
@@ -327,7 +328,8 @@ class AspenElectionSuite extends AspenElasticsearchSuite:
     yield
       beat.result should be (Success(null))
       flaky.requests should be (4)
-      state should be (TermState(1, "node-a", 1, 1000))
+      // The time of the attempt that succeeded, 3 s after the first: the heartbeat must not be recorded as old already
+      state should be (TermState(1, "node-a", 1, 4000))
 
   atest("a heartbeat that keeps failing is retried until the interval ends, then fails once"):
     for
@@ -345,6 +347,95 @@ class AspenElectionSuite extends AspenElasticsearchSuite:
       requests should be > 5
       flaky.requests should be (requests)
       beat.completions should have size 1
+
+  /** Starts a heartbeat whose attempts all fail, and lets the first one do so: its retry is then scheduled */
+  private def failing(record: Flaky): Future[Answer[Void]] =
+    val beat = start[Void](heartbeats(record).writeHeartbeat(new Heartbeat(1, 1000), _))
+    settle().map: _ =>
+      beat.completions should be (empty)
+      record.requests should be (1)
+      beat
+
+  atest("a retry that starts after the interval has ended fails the heartbeat with its last failure"):
+    for
+      r <- openRecord()
+      flaky = Flaky(r, failures = Int.MaxValue)
+      beat <- failing(flaky)
+      _ = pool.pause((Frequency * 2).toMillis)
+      _ <- settle()
+    yield
+      beat.failure should have message "no Aspen"
+      flaky.requests should be (1)
+
+  atest("a retry that throws fails the heartbeat"):
+    for
+      r <- openRecord()
+      beat <- failing(Flaky(r, failures = Int.MaxValue))
+      _ = pool.onGeneric = () => throw new AssertionError("thrown")
+      _ = pool.advanceTo(pool.relativeTimeInMillis() + 2000)
+      _ = pool.onGeneric = () => ()
+      _ <- settle()
+    yield
+      beat.failure.getCause shouldBe an [AssertionError]
+
+  atest("a call without time left fails its listener, and asks for no record"):
+    for
+      r <- openRecord()
+      counted = Flaky(r, failures = 0)
+      calls = AspenTermCalls(counted, pool)
+      answers = List(Duration.Zero, -1.nano, -5.seconds).map(limit =>
+        start[TermState](calls(limit, _)((record, left) => record.read(left))))
+      _ <- settle()
+    yield
+      all (answers.map(_.failure)) shouldBe an [IOException]
+      counted.requests should be (0)
+
+  // ---- A node shutting down ----
+
+  /** One of each call, and that of the current term, which answers empty where the others fail */
+  private def oneOfEach(r: AspenTermRecord): (List[Answer[?]], Answer[OptionalLong]) =
+    val s = strategy(() => Future.successful(r))
+    val h = heartbeats(() => Future.successful(r))
+    (List(start[StartJoinRequest](s.onNewElection(nodeA, 1, _)), start[Void](s.beforeCommit(0, 1, _)),
+      start[Void](h.writeHeartbeat(new Heartbeat(0, 1), _)), start[Heartbeat](h.readLatestHeartbeat)),
+      start[OptionalLong](h.currentTerm))
+
+  atest("each call ends once when the scheduler rejects its timeout, and claims nothing"):
+    for
+      r <- openRecord()
+      _ = pool.rejectsSchedules = true
+      (others, term) = oneOfEach(r)
+      _ <- settle()
+      state <- r.read()
+    yield
+      all (others.map(_.failure)) shouldBe an [EsRejectedExecutionException]
+      term.result should be (Success(OptionalLong.empty()))
+      state.term should be (0)
+
+  atest("each call ends once when the pool that completes it rejects"):
+    for
+      r <- openRecord()
+      (others, term) = oneOfEach(r)
+      _ = pool.rejectsTasks = true
+      // The heartbeat is tried again once, and that is rejected when due
+      _ <- advance(Frequency)
+    yield
+      all (others.map(_.failure)) shouldBe an [EsRejectedExecutionException]
+      term.result should be (Success(OptionalLong.empty()))
+
+  atest("a heartbeat ends once when its retry is rejected, as it is scheduled or when it is due"):
+    for
+      r <- openRecord()
+      due <- failing(Flaky(r, failures = Int.MaxValue))
+      _ = pool.rejectsTasks = true
+      _ <- advance(Frequency)
+      _ = pool.rejectsTasks = false
+      scheduled = start[Void](heartbeats(Flaky(r, Int.MaxValue)).writeHeartbeat(new Heartbeat(1, 1000), _))
+      _ = pool.rejectsSchedules = true
+      _ <- advance(Frequency)
+    yield
+      due.failure shouldBe an [EsRejectedExecutionException]
+      scheduled.failure shouldBe an [EsRejectedExecutionException]
 
   atest("a heartbeat at a superseded term fails at once, without a retry, and is recorded for no term"):
     for
@@ -386,9 +477,9 @@ class AspenElectionSuite extends AspenElasticsearchSuite:
     yield
       beat.result should be (Success(null))
       counted.requests should be (2)
-      second should be (TermState(1, "node-a", 1, 1000))
+      second should be (TermState(1, "node-a", 1, 7000))
       granted should be (2)
-      state should be (TermState(2, "node-b", 1, 1000))
+      state should be (TermState(2, "node-b", 1, 7000))
 
   // ---- With Elasticsearch's heartbeat service ----
 

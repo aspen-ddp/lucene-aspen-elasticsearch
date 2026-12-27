@@ -1179,14 +1179,14 @@ the settings and the wiring are **planned**: nothing in the plugin uses the part
   carries, and its own acceptance commits a state, as each master makes itself the only voter. Voting exclusions do not
   count. Before a commit the record is read, and the commit fails if the term is another or the read fails: that stops a
   deposed master early, while `write.lock` is what keeps its writes out. A claim is given up after 30 s (Aspen reports
-  an unknown outcome after about 22 s), the check after 8 s, which with the 20 s of a state write stays within
-  Elasticsearch's 30 s publication timeout.
+  an unknown outcome after about 22 s), the check after 8 s: a publication that times out meanwhile
+  stays the current one until the check ends, and with the 20 s of a state write that is still within the 30 s timeout.
 - **Heartbeats (implemented, `AspenHeartbeatStore`).** For Elasticsearch's `StoreHeartbeatService`, which stands down
   after a failed write. So a write is tried again for one heartbeat interval; an attempt is given up after a third of it
   and overlapped by the next. A late one does no harm, as it requires a revision that is gone once a newer heartbeat
-  or a claim is written. A superseded term ends the retries. The service first reads the current term, and while that fails
-  it only asks again: an idle master outlasts an Aspen outage, unless another node claims a term, and one with a state
-  to write stands down.
+  or a claim is written. Each attempt records its own time. A superseded term ends the retries. The service first reads
+  the current term, and while that fails it only asks again: an idle master outlasts an Aspen outage, unless another
+  node claims a term, and one with a state to write stands down.
 - **Before the first heartbeat** of a new term other candidates may still stand and depose the claimant, as in
   Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this; an election that takes
   longer than `cluster.election.duration` (500 ms) needs more rounds.

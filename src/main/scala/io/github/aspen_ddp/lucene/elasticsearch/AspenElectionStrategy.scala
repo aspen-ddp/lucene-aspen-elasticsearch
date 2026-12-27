@@ -79,7 +79,8 @@ object AspenElectionStrategy:
     */
   private[elasticsearch] val ClaimLimit: FiniteDuration = 30.seconds
 
-  /** With the 20 s a state write may take, within Elasticsearch's 30 s publication timeout: a publication must not find
-    * itself committed after it was given up
+  /** Bounds how long a publication outlives its timeout. Elasticsearch counts it as committed once the check has begun,
+    * so the timeout does not end it: it stays the current one, and the master publishes nothing else, until the check
+    * ends. After a state write of 20 s, the longest there is, that is still within the default timeout of 30 s
     */
   private[elasticsearch] val CommitCheckLimit: FiniteDuration = 8.seconds
