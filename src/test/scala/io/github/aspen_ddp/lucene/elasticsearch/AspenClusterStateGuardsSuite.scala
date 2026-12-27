@@ -12,7 +12,7 @@ import org.elasticsearch.common.logging.Loggers
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.common.transport.TransportAddress
 import org.elasticsearch.common.util.concurrent.EsExecutors
-import org.elasticsearch.core.TimeValue
+import org.elasticsearch.core.{IOUtils, TimeValue}
 import org.elasticsearch.test.transport.MockTransportService
 import org.elasticsearch.threadpool.ThreadPool
 import org.elasticsearch.transport.{TransportResponseHandler, TransportService}
@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** What the cluster state mode refuses, on real nodes: node settings it cannot work with, a data path of the other kind
   * of cluster, and a cluster of nodes of both kinds. A refusal says which setting is wrong and what to do, and leaves
@@ -123,6 +124,62 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
 
   atest("a node that ran in the mode does not start with it off"):
     switched(first = true)("to true", "empty data path")
+
+  private def dataPaths(n: Int)(body: Array[Path] => org.scalatest.Assertion): org.scalatest.Assertion =
+    val root = Files.createTempDirectory("aspen-guards")
+    try body(Array.tabulate(n)(i => Files.createDirectories(root.resolve(s"data-$i"))))
+    finally IOUtils.rm(root)
+
+  private def named(cluster: String, inMode: Boolean = true): Settings =
+    Settings.builder().put(mode(inMode)).put("cluster.name", cluster).build()
+
+  test("a data path marked by another cluster is refused, whichever of the node's paths it is"):
+    dataPaths(2): paths =>
+      AspenClusterStateGuards.checkDataPaths(named("first"), paths)
+      AspenClusterStateGuards.mark(paths.take(1), "first")
+      AspenClusterStateGuards.mark(paths.drop(1), "second")
+      for name <- Seq("first", "second", "third") do
+        val e = intercept[IllegalStateException](AspenClusterStateGuards.checkDataPaths(named(name), paths))
+        e.getMessage should (include("cluster.name") and include("empty data path"))
+      AspenClusterStateGuards.checkDataPaths(named("first"), paths.take(1))
+      succeed
+
+  test("the mark is written unless every data path has it"):
+    dataPaths(2): paths =>
+      def marked(path: Path): Boolean =
+        Try(AspenClusterStateGuards.checkDataPaths(named("c", inMode = false), Array(path))).isFailure
+      AspenClusterStateGuards.mark(paths.take(1), "c")
+      paths.map(marked).toSeq shouldBe Seq(true, false)
+      // As when a path is added to path.data
+      AspenClusterStateGuards.mark(paths, "c")
+      paths.map(marked).toSeq shouldBe Seq(true, true)
+      val before = paths.map(files).toSeq
+      AspenClusterStateGuards.mark(paths, "c")
+      paths.map(files).toSeq shouldBe before
+
+  atest("a node that ran in the mode does not start with another cluster.name, and starts again with its own"):
+    @volatile var name = Option.empty[String]
+    withAspenCluster(1, settings = on, nodeSettings = _ =>
+        name.fold(Settings.EMPTY)(n => Settings.builder().put("cluster.name", n).build())): cluster =>
+      val uuid = cluster.state().metadata.clusterUUID
+      cluster.stopNode(0)
+      val data = cluster.home(0).resolve("data")
+      val before = files(data)
+      name = Some("renamed")
+      for _ <- 1 to 2 do
+        val e = intercept[IllegalStateException](cluster.startNode(0))
+        for part <- Seq("renamed", cluster.clusterName, data.toString, "cluster.name", "empty data path") do
+          e.getMessage should include(part)
+      files(data) shouldBe before
+      name = None
+      cluster.startNode(0)
+      cluster.state().metadata.clusterUUID shouldBe uuid
+      // On an empty data path the other name is a cluster of its own
+      cluster.stopNode(0)
+      cluster.wipeNode(0)
+      name = Some("renamed")
+      cluster.startNode(0)
+      cluster.state().metadata.clusterUUID should not be uuid
 
   // ---- Joins ----
 

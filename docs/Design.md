@@ -1218,8 +1218,8 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
 - **Settings (implemented, `AspenNodeSettings`).** `aspen.cluster_state.enabled` (false), chosen when a cluster is
   created and the same on every node, whatever its roles; `aspen.cluster_state.heartbeat_frequency` (15 s, at least 1 s)
   and `aspen.cluster_state.max_missed_heartbeats` (2). A cluster is found by its `cluster.name`, so clusters sharing an
-  Aspen system need different ones, and a node given another name starts a new, empty cluster without a warning; the old
-  state stays in Aspen under the old name. `cluster.initial_master_nodes` is not needed, and has no effect. A cluster
+  Aspen system need different ones, and the name is never changed: a node given another one on its old data path does
+  not start (see "Guards"). `cluster.initial_master_nodes` is not needed, and has no effect. A cluster
   that loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election.
 - **Wiring (implemented, `AspenCoordination`).** `AspenPlugin` is a `ClusterCoordinationPlugin`, and in the mode gives
   Elasticsearch's coordinator the parts below, with its own `AtomicRegisterPreVoteCollector`, `StoreHeartbeatService`
@@ -1236,6 +1236,11 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
     node whose data path holds a cluster state does not start. A node in the mode marks its data paths before it takes
     part in a cluster (`_state/aspen-cluster-state-<n>.st`, beside the node metadata file and written by the same
     Elasticsearch code, so it needs no entitlement), and does not start without the mode.
+  - The mark has the cluster's name. A node whose data path is marked with another name than `cluster.name` does not
+    start, as it would find no state under the new name and start a new, empty cluster. Setting the name back goes on
+    with the old cluster. An empty data path joins, recovers or starts the one of the new name; the old state stays in
+    Aspen under the old name. The mark is written unless every data path has it, so a path added later gets one too.
+    New machines have no mark, so recovery on empty disks is not affected.
   - Joins: the mode is published as the node attribute `aspen_cluster_state`, which may not be set by hand, and a join
     is refused unless the node and the master agree. Both check it, so one of them having the plugin is enough.
     Elasticsearch validates no join until the new master has a state to publish, so a node without the mode whose join
@@ -1384,8 +1389,8 @@ outlive the machines lost.
 5. Wait for a master: its log has `elected-as-master`, then `recovered [n] indices into cluster_state`. Logins fail
    until the security index is back, some seconds later.
 6. Check that it is the old cluster: `GET /` shows its `cluster_uuid`. A log line `recovered [0] indices` means a new,
-   empty one, in which the old users do not exist: stop the nodes, and correct `cluster.name` or the Aspen client
-   config. The old state is untouched.
+   empty one, in which the old users do not exist: stop the nodes, correct `cluster.name` or the Aspen client config,
+   and empty their data paths, which a wrong name has marked. The old state is untouched.
 7. Watch `GET _cluster/health`. An index filtered to nodes that are gone (by name, ID, address or attribute) stays
    unassigned, as in any cluster, until the filter is changed: `GET _cluster/allocation/explain` names it. Set transient
    settings again.

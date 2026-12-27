@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
 import org.apache.logging.log4j.LogManager
-import org.elasticsearch.cluster.ClusterState
+import org.elasticsearch.cluster.{ClusterName, ClusterState}
 import org.elasticsearch.cluster.metadata.AutoExpandReplicas
 import org.elasticsearch.cluster.node.{DiscoveryNode, DiscoveryNodeRole}
 import org.elasticsearch.common.settings.{Setting, Settings}
@@ -55,8 +55,9 @@ private[elasticsearch] object AspenClusterStateGuards:
         refuse(s"but ${autoExpand.getKey} is set, and Aspen indices cannot expand their replicas automatically: " +
           "remove it")
 
-  /** Fails if the node's data paths are of the other kind of cluster. To go on would start a new, empty cluster, as
-    * each kind of node looks for its cluster's state in one place only
+  /** Fails if the node's data paths are of the other kind of cluster, or, in the mode, of a cluster of another name. To
+    * go on would start a new, empty cluster, as each kind of node looks for its cluster's state in one place only, and
+    * in the mode by the cluster's name
     */
   def checkDataPaths(settings: Settings, dataPaths: Array[Path]): Unit =
     def paths = dataPaths.mkString(", ")
@@ -67,15 +68,23 @@ private[elasticsearch] object AspenClusterStateGuards:
           s"Set ${ClusterStateEnabled.getKey} to false to go on with that cluster, or, to join or create one " +
           "that keeps its state in Aspen, start the node with an empty data path and also either another " +
           "cluster.name, or discovery.seed_hosts that name no node of the old cluster")
+      val name = ClusterName.CLUSTER_NAME_SETTING.get(settings).value
+      for path <- dataPaths; marked <- cluster(Array(path)) if marked != name do
+        throw new IllegalStateException(s"cluster.name is $name, but this node, by its data path ($path), ran in the " +
+          s"cluster $marked, whose state is in Aspen under that name. Set cluster.name to $marked to go on in it, or " +
+          s"start the node with an empty data path to use it in the cluster $name, which is a new, empty one unless " +
+          s"Aspen holds a state of that name. The state of $marked stays in Aspen either way")
     else
       cluster(dataPaths).foreach: name =>
         throw new IllegalStateException(s"${ClusterStateEnabled.getKey} is not true, but this node, by its data path " +
           s"($paths), ran in the cluster $name, which keeps its state in Aspen. Set ${ClusterStateEnabled.getKey} to " +
           "true to go on in it, or start the node with an empty data path to use it in another cluster")
 
-  /** Marks the node's data paths as those of a node in the mode, in the cluster `clusterName` */
+  /** Marks the node's data paths, unless all of them are, as those of a node in the mode, in the cluster `clusterName`:
+    * the only one that `checkDataPaths` lets a marked path name
+    */
   def mark(dataPaths: Array[Path], clusterName: String): Unit =
-    if cluster(dataPaths).isEmpty then
+    if dataPaths.exists(path => cluster(Array(path)).isEmpty) then
       Marker.writeAndCleanup(clusterName, dataPaths*): Unit
 
   private def cluster(dataPaths: Array[Path]): Option[String] =
