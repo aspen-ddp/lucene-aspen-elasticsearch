@@ -66,6 +66,17 @@ object AspenStoreSettings:
   /** Whether an index of these settings is an Aspen index whose primary serves no searches */
   def isSeparated(settings: Settings): Boolean = !PrimarySearchable.get(settings) && Enabled.get(settings)
 
+  /** Whether `settings` have each of the three settings that make an Aspen index: `index.aspen.enabled`, the store type
+    * and the existing-shards allocator
+    */
+  private def marks(settings: Settings): Seq[Boolean] =
+    Seq(Enabled.get(settings).booleanValue,
+      IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType,
+      ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.get(settings) == AllocatorName)
+
+  /** Whether an index of these settings, its final ones, is a complete Aspen index */
+  def isAspen(settings: Settings): Boolean = marks(settings).forall(identity)
+
   /** Refuses a replica count that leaves a separated index with no copy to search */
   def checkReplicas(replicas: Int): Unit =
     if replicas == 0 then
@@ -78,9 +89,7 @@ object AspenStoreSettings:
     */
   def checkResize(settings: Settings): Unit =
     if IndexMetadata.INDEX_RESIZE_SOURCE_UUID.exists(settings) then
-      val aspen = Seq(Enabled.get(settings).booleanValue,
-        IndexModule.INDEX_STORE_TYPE_SETTING.get(settings) == AspenPlugin.StoreType,
-        ExistingShardsAllocator.EXISTING_SHARDS_ALLOCATOR_SETTING.get(settings) == AllocatorName)
+      val aspen = marks(settings)
       // Elasticsearch gives only a shrink's target nodes to start on; it sets the key to null for the others
       val shrink = settings.hasValue(IndexMetadata.INDEX_SHRINK_INITIAL_RECOVERY_KEY)
       if aspen.contains(true) && !shrink then
@@ -125,7 +134,17 @@ object AspenStoreSettings:
     * request's and templates' own settings seen: the temporary index that validates a component or legacy template has
     * a replica count of 0 when the template names none, and lacks what its sibling components set
     */
-  val provider: IndexSettingProvider = new IndexSettingProvider:
+  val provider: IndexSettingProvider = Provider(everyIndex = false)
+
+  /** `provider` for a cluster whose every index is in Aspen: it takes each for one that enables Aspen, which
+    * `AspenEveryIndex.provider` makes it. On a data stream's failure index too, where Elasticsearch drops what other
+    * providers add. A composable template under validation gets only what it asks for itself
+    */
+  val everyIndexProvider: IndexSettingProvider = Provider(everyIndex = true)
+
+  private final class Provider(everyIndex: Boolean) extends IndexSettingProvider:
+    override def keepsSettingsOnFailureIndices(): Boolean = everyIndex
+
     override def affectedSettings(): java.util.Set[String] =
       java.util.Set.of(StoreTypeKey, AllocatorKey, NodeLeftDelayKey, ReplicasKey, WaitForActiveShardsKey)
 
@@ -134,11 +153,16 @@ object AspenStoreSettings:
                                            resolvedAt: Instant, indexTemplateAndCreateRequestSettings: Settings,
                                            combinedTemplateMappings: java.util.List[CompressedXContent],
                                            indexVersion: IndexVersion, additionalSettings: Settings.Builder): Unit =
-      val input = indexTemplateAndCreateRequestSettings
+      val asked = indexTemplateAndCreateRequestSettings
+      val input =
+        if everyIndex then
+          Settings.builder().put(asked).put(Enabled.getKey, true).build()
+        else
+          asked
       checkSeparatedIsAspen(input)
       if isSeparated(input) && input.hasValue(ReplicasKey) then
         checkReplicas(IndexMetadata.INDEX_NUMBER_OF_REPLICAS_SETTING.get(input))
-      if Enabled.get(input) then
+      if Enabled.get(if AspenEveryIndex.isTemplateValidation(indexName) then asked else input) then
         if !input.keySet.contains(StoreTypeKey) then
           additionalSettings.put(StoreTypeKey, AspenPlugin.StoreType)
         additionalSettings.put(AllocatorKey, AllocatorName)

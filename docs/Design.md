@@ -146,7 +146,8 @@ explains each in full.
   elected by its own vote alone can so leave out nodes of another cluster, whose master the request would depose.
 - **Provider settings kept on failure indices (implemented).** `IndexSettingProvider.keepsSettingsOnFailureIndices`: a
   provider may declare that its settings stay on a data stream's failure index, where Elasticsearch otherwise drops all
-  but a fixed list. It is for keeping every index in Aspen; the plugin's providers do not declare it yet (planned).
+  but a fixed list. The plugin's providers declare it when the cluster state is in Aspen, to keep every index there (see
+  "Every index in Aspen").
 - **Non-blocking engine reset (not needed, stage 3).** A hand-off aborted after the swap fails the shard instead of
   reopening a writer, so no engine reset is involved.
 
@@ -647,7 +648,9 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   adds `index.store.type: aspen` (when unset), `index.allocation.existing_shards_allocator: aspen`,
   `index.unassigned.node_left.delayed_timeout: 0` and `index.number_of_replicas: 0` (when unset). A separated index
   (`index.aspen.primary_searchable: false`, below) gets 1 replica instead, and `index.write.wait_for_active_shards: 0`
-  (when unset). A template may enable Aspen alone. Indices without it, system indices included, get nothing. The `aspen`
+  (when unset). A template may enable Aspen alone. Indices without it, system indices included, get nothing, unless the
+  cluster state is in Aspen (see "Every index in Aspen"). A data stream's failure store is such an index even when its
+  template enables Aspen, as Elasticsearch does not apply that setting of a template to it. The `aspen`
   allocator also gives the index a 5 s `index.refresh_interval` default (fork change 15) instead of 1 s; the provider
   does not write the setting, which would make it explicit and stop an idle primary from skipping refreshes.
   `index.aspen.replica_fallback_poll_interval` (time, index scope, dynamic, default 30 s, at least 1 s; read by each
@@ -783,7 +786,8 @@ listed by prefix):
   abandon comes too late for a create in flight), when the cleaner probes before that create registers.
 - **A restore setting `index.auto_expand_replicas`** on an Aspen snapshot's index (through `index_settings`) gives a
   red index rather than a refusal: the settings check first runs when each shard is created and fails it. A restore
-  changing `index.number_of_replicas` is accepted.
+  changing `index.number_of_replicas` is accepted. A restore may also change or drop the existing-shards allocator, and
+  the index then cannot recover as an Aspen index does. With the cluster state in Aspen all of these are refused.
 - **A hung open holds a recovery slot.** While Aspen is slow or unreachable, an Aspen shard's recovery waits for its
   open (up to the 30 s connection wait, then the open's outer bound) instead of failing within 10 s as before.
   Recoveries in progress count toward the node's `cluster.routing.allocation.node_initial_primaries_recoveries` (4)
@@ -1171,12 +1175,12 @@ indexing, and each side scales and fails on its own. Spec:
 
 The limits are listed under "Key trade-offs".
 
-## Cluster state in Aspen (implemented; every index in Aspen is planned)
+## Cluster state in Aspen (implemented)
 
 An opt-in mode that keeps the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
-by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. **Planned:** in the mode every
-index will be an Aspen index, system indices included; until then an index that does not ask for `index.aspen.enabled`
-is on local disks, and is lost with them.
+by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. In the mode every index is an
+Aspen index, system indices included (see "Every index in Aspen"). **Planned:** the tests that lose every node, on the
+in-memory system and on a real one.
 
 - **Settings (implemented, `AspenNodeSettings`).** `aspen.cluster_state.enabled` (false), chosen when a cluster is
   created and the same on every node, whatever its roles; `aspen.cluster_state.heartbeat_frequency` (15 s, at least 1 s)
@@ -1286,6 +1290,46 @@ is on local disks, and is lost with them.
   complete on Elasticsearch's generic pool, in the caller's thread context: they may wait for that mutex, and must send
   requests in the system context. Only the write of a state blocks the caller, as the coordinator needs its outcome. A
   call's limit includes the wait for a connection to Aspen, so node startup never waits.
+
+### Every index in Aspen
+
+In the mode an index on local disks would be lost with the machines, though the cluster comes back. So every index is an
+Aspen index, or is refused with a message that names the mode or the Aspen setting at fault (`AspenEveryIndex`). Without
+the mode none of this is there.
+
+- **New indices.** A second setting provider, which overrules templates and requests, writes `index.aspen.enabled: true`
+  and `index.auto_expand_replicas: false`; the first one, which does not, then adds what it adds to any Aspen index: the
+  store type, the allocator, no node-left delay, and 0 replicas unless a request or template sets a count. This holds
+  for created, auto-created and rolled over indices, data streams, system indices and system data streams.
+- **Failure stores.** Elasticsearch drops providers' settings from a failure index, so both providers declare that
+  theirs stay (`keepsSettingsOnFailureIndices`). Its own request for one asks for `auto_expand_replicas: 0-1`, which
+  only an overruling provider changes.
+- **`auto_expand_replicas` is written on every index,** not only over another value. An enrich policy's run updates its
+  index to `0-all` but keeps existing values, so the `false` stands and the write block of the same update applies. An
+  update that would turn it on is refused, as for any Aspen index, on open and closed indices.
+- **Another store is refused, not overruled,** so that whoever asked for it learns of it: `index.aspen.enabled: false`,
+  or an `index.store.type` other than `aspen`. In a composable template too, when it is put. Elasticsearch asks no
+  provider about a component or legacy template, so there it is the first index made from it that is refused.
+- **Templates that expand replicas are accepted,** as many of Elasticsearch's own do. When it validates a composable
+  template, Elasticsearch lets the template's values win over even an overruling provider's, so with the mode's settings
+  added such a template would be an Aspen index's with replicas that expand, and refused. The providers therefore add
+  nothing of the mode's for `MetadataIndexTemplateService.VALIDATE_INDEX_NAME`.
+- **The net.** `beforeIndexAddedToCluster`, which Elasticsearch calls on the master with a new index's final settings,
+  refuses one that is not an Aspen index. It covers resizes, for which no provider runs, and whatever else a provider
+  misses.
+- **Restores.** Only the snapshot of an Aspen index restores, and it must keep the store type and the allocator, and not
+  gain replicas that expand. So mounting a searchable snapshot is refused, and with it ILM's `searchable_snapshot` and
+  the data stream lifecycle's move to frozen, which keep the index in Aspen and report the failure. (That move first
+  clones an index that has replicas, which is refused too.) Following another cluster's index is a restore as well. If
+  the leader is not in Aspen it is refused for that. If it is, the follower would be an Aspen index, but both plugins
+  would supply its engine and no shard could start, so it is refused by name.
+- **Dangling indices** are not imported: a `MappedActionFilter` refuses the request.
+- **Split and clone** are refused as for any Aspen index, and a shrink gives an Aspen index.
+- **An index that is there already.** Should the state loaded hold an index that is not in Aspen, from before these
+  checks or past them, the elected master warns of it, once per index (`AspenPlainIndexWarning`), and it goes on working
+  from the local disks.
+- `cluster.system_indices.auto_expand_replicas` wins over every provider. A node with it does not start (see "Guards");
+  set in a running cluster, it makes the creation of system indices fail, naming `index.auto_expand_replicas`.
 
 ## Constraints
 
@@ -1491,6 +1535,11 @@ over the in-memory system, the cleaner's deletion steps: unforced retries, the f
 losing mastership), an empty primary forced while the crashed holder's lease lives, snapshots and restores, and no
 Aspen call on the cluster applier thread (`AspenApplierSuite`, through a recorder on every directory call and open of
 the test system).
+
+Every index in Aspen: `AspenEveryIndexSuite` brings indices into a cluster in the mode in each way its test classpath
+allows, a failure store with a failed document among them, and checks that they are in Aspen and not on disk, or
+refused. It puts a plain index into the cluster state past the checks, to try the net, a restore and the warning. Enrich
+and cross-cluster replication are not on that classpath: their requests are imitated.
 
 Shrink: `AspenShrinkSuite` shrinks indices whose documents are in no commit: updates and deletes kept, the target
 intact once its source is deleted and the node restarted; on a node holding only the source's replicas, hot or not;

@@ -26,6 +26,7 @@ import org.elasticsearch.plugins.{ActionPlugin, ClusterCoordinationPlugin, Clust
   IndexStorePlugin, Plugin}
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
 import org.elasticsearch.action.{ActionListener, ActionRequest, ActionResponse, ActionType}
+import org.elasticsearch.action.support.MappedActionFilter
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
 import org.elasticsearch.client.internal.Client
 import org.elasticsearch.common.util.concurrent.ThreadContext
@@ -153,10 +154,15 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
       : java.util.Collection[AllocationDecider] =
     Collections.singletonList(AspenCopiesDecider())
 
-  /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings` */
+  /** Makes `index.aspen.enabled` select the `aspen` store type and allocator, see `AspenStoreSettings`; with the
+    * cluster state in Aspen, makes every index an Aspen index (`AspenEveryIndex`)
+    */
   override def getAdditionalIndexSettingProviders(parameters: IndexSettingProvider.Parameters)
       : java.util.Collection[IndexSettingProvider] =
-    Collections.singletonList(AspenStoreSettings.provider)
+    if clusterStateInAspen then
+      java.util.List.of(AspenStoreSettings.everyIndexProvider, AspenEveryIndex.provider)
+    else
+      Collections.singletonList(AspenStoreSettings.provider)
 
   /** Checks an index's settings (`AspenStoreSettings.check`), and refuses split and clone involving an Aspen index, and
     * a shrink between stores (`AspenStoreSettings.checkResize`): `MetadataCreateIndexService`
@@ -168,6 +174,9 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     // A resize target inherits its source's settings: refused as a resize first, so the message says what was refused
     AspenStoreSettings.checkResize(settings)
     AspenStoreSettings.check(settings)
+    if clusterStateInAspen then
+      // Not checked right here, where the settings may be a template's, or those of an index that is in the cluster
+      indexModule.addIndexEventListener(AspenEveryIndex.creationCheck)
     if AspenStoreSettings.Enabled.get(settings) then
       // A shard closed while its directory's open is pending (its recovery holding the store open): the open must not
       // create the shard's Aspen index, and the recovery should end now (`AspenPendingDirectory.abandon`). A closing
@@ -197,6 +206,7 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     nodeClient = Some((services.client(), services.threadPool().getThreadContext))
     startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
     if clusterStateInAspen then
+      services.clusterService().addListener(AspenPlainIndexWarning())
       // The guards made sure of a connection
       coordination = aspenConnection.map(c => AspenCoordination(services.environment().settings, () => c.connected(),
         services.nodeEnvironment(), services.threadPool())(using aspenContext))
@@ -343,11 +353,21 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
         aspenOpenDirectory, hot = () => nodeMirror.isDefined))
 
   /** Refuses, before anything changes, a restore that would give an Aspen index another store type
-    * (`AspenStoreSettings.checkRestore`)
+    * (`AspenStoreSettings.checkRestore`), and, with the cluster state in Aspen, one of an index that is not in Aspen
+    * (`AspenEveryIndex.checkRestore`)
     */
   override def getRestoredIndexMetadataValidators: java.util.Collection[RestoredIndexMetadataValidator] =
     Collections.singletonList[RestoredIndexMetadataValidator]((_, snapshot, restored) =>
+      if clusterStateInAspen then
+        AspenEveryIndex.checkRestore(snapshot, restored)
       AspenStoreSettings.checkRestore(snapshot, restored))
+
+  /** With the cluster state in Aspen, refuses the import of dangling indices */
+  override def getMappedActionFilters: java.util.Collection[MappedActionFilter] =
+    if clusterStateInAspen then
+      Collections.singletonList(AspenEveryIndex.DanglingImportFilter)
+    else
+      Collections.emptyList()
 
   /** `SEARCH_ONLY` replicas for Aspen indices, `DEFAULT` copies for every other index (`AspenRoleStrategy`).
     * Elasticsearch refuses to start with two plugins' strategies
