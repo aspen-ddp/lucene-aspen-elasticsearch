@@ -1501,12 +1501,16 @@ the mode none of this is there.
   reindexed, which copies nothing from shards that are not active. The remedies are tested:
   - The store type: `PUT <index>/_settings?reopen=true` with `index.store.type: aspen`, or without `reopen` while the
     index is closed.
-  - The allocator is a private setting, which no update can set. If a primary is not active, `POST _cluster/reroute`
-    with `allocate_stale_primary` and `accept_data_loss: true` opens it from Aspen with every document, on a node that
-    had it (Elasticsearch asks for the shard's local metadata, so after losing every disk no node will do, and only an
-    earlier snapshot helps). Never `allocate_empty_primary`, which empties it. Then snapshot the index, and restore it
-    under another name with `index.allocation.existing_shards_allocator: aspen` in `index_settings`. The old index can
-    be deleted once the restored one is green and has every document.
+  - The allocator is a private setting, which no update can set. For each primary that is not active, first make sure
+    that the node that last held it is stopped or back in the cluster: two live primaries can lose acknowledged updates
+    (see "Allocation"). Under that condition `POST _cluster/reroute` with `allocate_stale_primary` and
+    `accept_data_loss: true`, on a node that had the shard, opens it from Aspen with every document. Elasticsearch asks
+    for the shard's local metadata, so after losing every disk no node will do: leave the index as it is. Its data is
+    intact in Aspen, but no supported command opens it, and only an earlier snapshot helps, restored under another name,
+    as a restore over the closed index keeps its UUID and so overwrites its Aspen data. Never use
+    `allocate_empty_primary`, which erases the data in Aspen. Once every primary is active, snapshot the index, and
+    restore it under another name with `index.allocation.existing_shards_allocator: aspen` in `index_settings`. The old
+    index can be deleted once the restored one is green and has every document.
   - Both: the store type first.
 - `cluster.system_indices.auto_expand_replicas` wins over every provider. A node with it does not start (see "Guards");
   set in a running cluster, it makes the creation of system indices fail, naming `index.auto_expand_replicas`.

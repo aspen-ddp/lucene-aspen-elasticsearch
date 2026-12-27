@@ -191,6 +191,10 @@ class AspenSettingsUpdateSuite extends AspenElasticsearchSuite:
           include("index_settings") and not include Store)
         warning("neither") should (include(s"lacks $Store: aspen and $Allocator: aspen.") and include("reopen=true") and
           include("allocate_stale_primary") and include("index_settings"))
+        for name <- Seq("no-allocator", "neither") do
+          warning(name) should (include("NEVER use allocate_empty_primary: it erases the data in Aspen") and
+            include("If no node has it, leave the index as it is") and
+            include("make sure that the node that last held the primary is stopped or back in the cluster"))
       count(cluster, "whole") shouldBe 5
       metadata(cluster, "no-store").getSettings.get(Store) shouldBe null
       metadata(cluster, "no-allocator").getSettings.get(Allocator) shouldBe null

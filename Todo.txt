@@ -48,3 +48,9 @@ published locally (sbt publishLocal). Each item lists them under "Needs from luc
    node, the first election comes later by that interval. It does not help against a node with a clock far ahead that
    stands before it has discovered any other.
    Test: three nodes, restart the master, and the allocation IDs of the other nodes' shards are unchanged.
+
+6. An index that lost its allocator, and then every disk, cannot be opened
+   Its data is intact in Aspen, but no supported command can open it: its allocator is a private setting,
+   allocate_stale_primary needs a node with the shard's local metadata, and allocate_empty_primary erases the data. No
+   update can take the allocator any more, so it needs a state written before that check, or by an older master during a
+   rolling upgrade. See docs/Design.md, "Every index in Aspen".

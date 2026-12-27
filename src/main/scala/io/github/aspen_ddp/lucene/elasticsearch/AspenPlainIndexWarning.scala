@@ -39,13 +39,16 @@ private[elasticsearch] final class AspenPlainIndexWarning extends ClusterStateLi
     else
       val remedies = lost.map: (key, value) =>
         if key == AspenStoreSettings.AllocatorKey then
-          s"$key is private, so no update can set it: if a primary of the index is not active, start it with the " +
-            "reroute command allocate_stale_primary, with accept_data_loss: true, on a node that had it; then " +
-            s"snapshot the index and restore it under another name, with $key: $value in index_settings. Delete this " +
-            "one only once the restored one is green and has every document"
+          s"$key is private, so no update can set it. For each primary that is not active, first make sure that the " +
+            "node that last held the primary is stopped or back in the cluster, as two live primaries can lose " +
+            "acknowledged updates. Then start it with the reroute command allocate_stale_primary, with " +
+            "accept_data_loss: true, on a node that had it. If no node has it, leave the index as it is. NEVER use " +
+            "allocate_empty_primary: it erases the data in Aspen. Once every primary is active, snapshot the index " +
+            s"and restore it under another name, with $key: $value in index_settings. Delete this one only once the " +
+            "restored one is green and has every document."
         else
-          s"set $key to $value by an update of its settings, with reopen=true or while it is closed"
+          s"Set $key to $value by an update of its settings, with reopen=true or while it is closed."
       s"has ${AspenStoreSettings.Enabled.getKey} but lacks ${lost.map((k, v) => s"$k: $v").mkString(" and ")}. Its " +
         "data is in Aspen, but its shards are not recovered from there: do NOT delete it or reindex it, as deleting " +
-        "it deletes the data, and a reindex copies nothing from shards that are not active. To bring it back, " +
-        remedies.mkString("; then, ")
+        "it deletes the data, and a reindex copies nothing from shards that are not active. To bring it back: " +
+        remedies.mkString(" ")
