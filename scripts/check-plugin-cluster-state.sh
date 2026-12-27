@@ -45,7 +45,7 @@ group=(0 "" "" "" "") # each node's process group
 writers=()
 cleanup() {
   local stopping=() i
-  touch "$scratch/stop-load"
+  touch "$scratch/stop-load" || true # or set -e ends the cleanup here, with everything running
   for i in 1 2 3 4; do
     if [ -n "${group[i]}" ]; then stop "${group[i]}" & stopping+=($!); fi
   done
@@ -127,8 +127,10 @@ done
 
 start_node() { # node-number other-node-number. Not in $(...): it sets group
   local i="$1"
-  mkdir -p "$scratch/logs/$i"
-  ES_JAVA_OPTS="-Xms1g -Xmx1g" setsid "$scratch/node-$i/bin/elasticsearch" -Enode.name="node-$i" \
+  mkdir -p "$scratch/logs/$i" "$scratch/node-$i/tmp"
+  # Without ES_TMPDIR a node makes a directory in /tmp and leaves it there
+  ES_TMPDIR="$scratch/node-$i/tmp" ES_JAVA_OPTS="-Xms1g -Xmx1g" setsid "$scratch/node-$i/bin/elasticsearch" \
+    -Enode.name="node-$i" \
     -Ehttp.port="${http[i]}" -Etransport.port="${transport[i]}" -Epath.logs="$scratch/logs/$i" \
     -Ediscovery.seed_hosts="127.0.0.1:${transport[$2]}" > "$scratch/logs/$i/stdout" 2>&1 &
   group[i]=$!
@@ -166,7 +168,7 @@ green() { # node: waits until every index is green
     | grep -v STARTED; fail "the cluster did not go green"; }
 }
 every_index_in_aspen() { # node home...: every index in the cluster state, system and hidden ones too
-  local node="$1" all aspen
+  local node="$1" all aspen local_folders
   shift
   as elastic "$node" GET "_cluster/state/metadata?filter_path=metadata.indices.*.settings.index.uuid" \
     | grep -o '"uuid":"[^"]*"' | sort > "$scratch/uuids.out" || true
@@ -175,9 +177,10 @@ every_index_in_aspen() { # node home...: every index in the cluster state, syste
     | grep -o '"type":"aspen"' | wc -l || true)"
   [ "$all" -gt 0 ] || fail "no index in the cluster state"
   [ "$all" = "$aspen" ] || fail "of $all indices $aspen are in Aspen"
-  if find "$@" -path '*/data/indices/*' \( -name index -o -name translog \) | grep .; then
-    fail "a local index or translog folder exists under a shard path"
-  fi
+  # The output alone decides: a node may delete a file while find reads its folder, which makes find fail
+  local_folders="$(find "$@" -path '*/data/indices/*' \( -name index -o -name translog \))" || true
+  [ -z "$local_folders" ] \
+    || { echo "$local_folders"; fail "a local index or translog folder exists under a shard path"; }
   echo "All $all indices are in Aspen, and no node has a local index or translog folder"
 }
 # The security index itself, so that a login after the loss shows that it came back from there

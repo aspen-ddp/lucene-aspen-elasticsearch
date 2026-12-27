@@ -1249,8 +1249,12 @@ system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cl
     term, and brings it to its own master when it joins that; a master that has not published a state yet takes the term
     of a foreign node that asks to join; and candidates without the mode still ask nodes in it. Such an election can
     also put a node in the mode into the first state of a cluster without it, for a moment. A small cluster may then
-    keep it as a voter after it has gone, and so need more of its other nodes for a quorum; `POST
-    _cluster/voting_config_exclusions?node_names=<name>` there removes it. No data is lost in any of these. Another
+    keep it as a voter after it has gone, and so need more of its other nodes for a quorum. To remove it there, find its
+    node ID: `metadata.cluster_coordination.last_committed_config` in `GET _cluster/state/metadata` lists the voters'
+    IDs, and `GET _cat/nodes?full_id=true&h=id,name` those of the nodes present. Then `POST
+    _cluster/voting_config_exclusions?node_ids=<id>` retires it, and `DELETE _cluster/voting_config_exclusions` clears
+    the exclusion afterwards. By name it does not work: the request succeeds, but Elasticsearch cannot tell the ID of a
+    node that has gone, and the voter stays. No data is lost in any of these. Another
     `cluster.name`, or seed hosts of which none, on either side, is the other cluster's, ends all of it. So the refusal
     of a data path with a cluster state asks for one of them besides an empty data path.
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
@@ -1348,13 +1352,17 @@ old disk, name or address, and no `cluster.initial_master_nodes`.
 
 ### Recovering a lost cluster
 
-**Back up, apart from Aspen,** what a node needs before it reaches Aspen, or keeps only in files:
+**Back up, apart from Aspen,** the whole config directory of a node of each kind. It has what a node needs before it
+reaches Aspen, or keeps only in files:
 
 - `elasticsearch.yml`: at least `cluster.name`, the Aspen settings and the security settings;
 - the keystore, with the passwords of the certificates and of anything else kept there;
 - the certificates and keys that `elasticsearch.yml` names;
 - the Aspen client config that `aspen.client.config` names;
-- the users, roles and role mappings kept in files (`users`, `users_roles`, `roles.yml`, `role_mapping.yml`), if used.
+- the users, roles and role mappings kept in files (`users`, `users_roles`, `roles.yml`, `role_mapping.yml`), if used;
+- the files that analyzers read: synonyms, stop words and other word lists, hyphenation patterns, `hunspell`
+  dictionaries. The cluster state has only their paths, and an index whose analyzer misses its file cannot start its
+  shards.
 
 Native users, roles and API keys, passwords included, are in the security indices, so in Aspen. So is the password of
 `elastic` once it has been set through the API; until then it is the keystore's `bootstrap.password`. Nodes that
@@ -1365,8 +1373,8 @@ outlive the machines lost.
 **Then:**
 
 1. Check that Aspen is up. Old nodes that still run need not be stopped: they are fenced once replaced.
-2. Install Elasticsearch and the plugin on the new machines, in the versions the cluster last ran or newer, with empty
-   data paths. An older version is refused.
+2. Install Elasticsearch, this plugin and every other plugin the cluster used on the new machines, in the versions the
+   cluster last ran or newer, with empty data paths. An older version is refused.
 3. Put the backed-up files in place. Keep `cluster.name` exactly as it was. Point `discovery.seed_hosts` at the new
    nodes. Node names and addresses may change. Leave `cluster.initial_master_nodes` out.
 4. Start the nodes. One that is master-eligible and holds data is enough to begin.

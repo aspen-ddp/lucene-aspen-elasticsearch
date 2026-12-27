@@ -46,8 +46,10 @@ home="$scratch/es"
 
 # Security off: this checks loading only, and a first start with security on would generate certificates and passwords.
 # A 1 GB heap: Elasticsearch otherwise sizes its heap from the machine's memory, which on a busy development machine
-# gets the node killed for memory
-ES_JAVA_OPTS="-Xms1g -Xmx1g" "$home/bin/elasticsearch" -Ediscovery.type=single-node -Expack.security.enabled=false \
+# gets the node killed for memory. Without ES_TMPDIR the node makes a directory in /tmp and leaves it there
+mkdir "$home/tmp"
+ES_TMPDIR="$home/tmp" ES_JAVA_OPTS="-Xms1g -Xmx1g" "$home/bin/elasticsearch" \
+  -Ediscovery.type=single-node -Expack.security.enabled=false \
   -Ehttp.port=$port -Etransport.port=$transport -Ecluster.name=check-plugin-loads -Enode.name=check-node \
   -Epath.data="$scratch/data" -Epath.logs="$scratch/logs" > "$scratch/stdout.log" 2>&1 &
 pid=$!

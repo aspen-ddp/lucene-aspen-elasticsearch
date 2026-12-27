@@ -81,7 +81,6 @@ and recovering, relocating or adding a copy of a shard is a matter of opening it
   no data, receives no writes and copies no files. Replicas are optional: the primary searches too.
 - **Failover in seconds, and moves without copying.** A lost primary is allocated on any node at once; relocations
   hand the writer role over without copying data.
-
 - **A cluster that outlives its nodes**, if you choose: with its state in Aspen too, new, empty nodes bring back the
   whole cluster.
 
@@ -107,7 +106,8 @@ aspen.cluster_state.enabled: true
 ```
 
 `cluster.initial_master_nodes` is not needed, and any one master-eligible node can run the cluster. Back up what is not
-in Aspen: `elasticsearch.yml`, the keystore, the certificates, the Aspen client config, and file-realm users and roles.
+in Aspen, the whole config directory of a node: `elasticsearch.yml`, the keystore, the certificates, the Aspen client
+config, file-realm users and roles, and the word lists and dictionaries that analyzers read from files.
 
 What it costs:
 
@@ -154,7 +154,7 @@ have been run, so nothing here claims that one is faster.
 |---|---|---|
 | Storage | A bucket in S3, Google Cloud Storage or Azure (or a shared file system) | Aspen pools on drives and machines you choose, which can be the Elasticsearch machines |
 | Redundancy | Set by the object store and its storage class | Set per pool: replication or erasure coding, its width and its thresholds |
-| Scope | The whole cluster; data nodes are either `index` or `search` nodes | Per index (`index.aspen.enabled`), beside ordinary indices in the same cluster |
+| Scope | The whole cluster; data nodes are either `index` or `search` nodes | Per index (`index.aspen.enabled`), beside ordinary indices in the same cluster; or the whole cluster, with its state in Aspen (`aspen.cluster_state.enabled`) |
 | Smallest searchable index | A primary and a search replica, on two nodes | A primary alone, which also searches |
 | Making a write durable | Each node batches its shards' operations into one upload, every 200 ms or 16 MB by default | Each shard appends to its own log in Aspen, one transaction per batch; no local translog |
 | Showing a refresh to replicas | The primary announces a commit; replicas read what is not uploaded yet from the indexing node | The primary publishes the refresh to Aspen; replicas read it there |

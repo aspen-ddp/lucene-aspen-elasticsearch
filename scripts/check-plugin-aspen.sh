@@ -88,7 +88,9 @@ mkdir -p "$scratch/repo"
 start_node() { # home name http-port transport-port extra-settings...
   local node_home="$1" name="$2" http="$3" tp="$4"
   shift 4
-  ES_JAVA_OPTS="-Xms1g -Xmx1g" exec setsid "$node_home/bin/elasticsearch" -Ehttp.port="$http" -Etransport.port="$tp" \
+  mkdir -p "$node_home/tmp" # without ES_TMPDIR a node makes a directory in /tmp and leaves it there
+  ES_TMPDIR="$node_home/tmp" ES_JAVA_OPTS="-Xms1g -Xmx1g" exec setsid "$node_home/bin/elasticsearch" \
+    -Ehttp.port="$http" -Etransport.port="$tp" \
     -Ecluster.name=check-plugin-aspen -Enode.name="$name" -Expack.security.enabled=false \
     -Ediscovery.seed_hosts="127.0.0.1:$transport,127.0.0.1:$transport2" \
     -Ecluster.initial_master_nodes=check-node -Epath.repo="$scratch/repo" \
@@ -127,7 +129,11 @@ count() { # index: the hit count of a match-all search
   curl -s --max-time 30 "$h/$1/_search?size=0&track_total_hits=true" | sed -n 's/.*"total":{"value":\([0-9]*\),.*/\1/p'
 }
 no_local_folders() { # uuid: no index or translog folder under the index's shard paths, on either node
-  ! find "$scratch/es/data" "$scratch/es2/data" -path "*/indices/$1/*" \( -name index -o -name translog \) | grep -q .
+  # The output alone decides: a node may delete a file while find reads its folder, which makes find fail
+  local found
+  found="$(find "$scratch/es/data" "$scratch/es2/data" -path "*/indices/$1/*" \
+    \( -name index -o -name translog \))" || true
+  [ -z "$found" ]
 }
 
 curl -s --max-time 120 -XPUT "$h/aspen-check" "${json[@]}" \
@@ -367,7 +373,7 @@ for _ in $(seq 1 30); do
 done
 [ "$mirrored" -eq 1 ] || { cat "$scratch/hot-file-sizes.out"; mirror_sizes | tr '\n' ' '; \
   fail "the mirror under $hot_mirror is not the shard's $stats_count files plus its commit"; }
-! find "$scratch/es/data" -name aspen-mirror | grep -q . || fail "the first node has an aspen-mirror folder"
+[ -z "$(find "$scratch/es/data" -name aspen-mirror || true)" ] || fail "the first node has an aspen-mirror folder"
 [ "$(count aspen-hot)" = "10" ] || fail "the hot index does not have its 10 documents"
 echo "Hot index $hot_uuid: its shard on check-node-2 is mirrored" \
   "($stats_count files and their commit, $stats_bytes bytes and the commit's);" \
