@@ -10,13 +10,19 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import scala.jdk.CollectionConverters.*
 
 /** The messages logged by `cls`'s logger (on every node in this JVM) while `body` runs, at info and above: the logger's
-  * level is lowered to info meanwhile (the test configuration logs warnings only)
+  * level is lowered to info meanwhile (the test configuration logs warnings only). Suites run in parallel in one JVM,
+  * so other suites' nodes log here too: with `onlyThisThread`, only what the calling thread logs counts, for code that
+  * logs on its caller's thread
   */
 object LogCapture:
-  def apply[T](cls: Class[?])(body: (() => Seq[String]) => T): T =
+  def apply[T](cls: Class[?], onlyThisThread: Boolean = false)(body: (() => Seq[String]) => T): T =
     val messages = ConcurrentLinkedQueue[String]()
+    val caller = Thread.currentThread
     val appender = new AbstractAppender(s"capture-${cls.getSimpleName}", null, null, true, Property.EMPTY_ARRAY):
-      override def append(event: LogEvent): Unit = messages.add(event.getMessage.getFormattedMessage)
+      // Called on the thread that logs
+      override def append(event: LogEvent): Unit =
+        if !onlyThisThread || (Thread.currentThread eq caller) then
+          messages.add(event.getMessage.getFormattedMessage)
     appender.start()
     val logger = LogManager.getLogger(cls).asInstanceOf[Logger]
     val level = logger.getLevel

@@ -146,6 +146,10 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
         plugin.aspenNode() shouldBe None
         attempts.get shouldBe 0
 
+  /** What `startAspen` logs, which it does on its caller's thread: other suites' nodes log to the same logger */
+  private def startCapture[T](body: (() => Seq[String]) => T): T =
+    LogCapture(classOf[AspenPlugin], onlyThisThread = true)(body)
+
   private def tier(nodeEnv: NodeEnvironment): Path = nodeEnv.nodeDataPaths()(0).resolve(AspenNodeCache.DiskFolder)
 
   atest("with cache settings, the node's directories carry one cache, the same across connection retries"):
@@ -181,7 +185,7 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
 
   atest("cache settings on a node without an Aspen client are ignored with a warning"):
     blockingly:
-      LogCapture(classOf[AspenPlugin]): logged =>
+      startCapture: logged =>
         withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()),
           Settings.builder().put("aspen.cache.memory_size", "8mb").put("aspen.cache.disk_size", "8mb")):
           (plugin, nodeEnv) =>
@@ -194,7 +198,7 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
   atest("a node without an Aspen client warns about tier settings it sets, not derived ones"):
     blockingly:
       def warnings(builder: Settings.Builder) =
-        LogCapture(classOf[AspenPlugin]): logged =>
+        startCapture: logged =>
           withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()), builder)((_, _) => ())
           logged().filter(_.contains("aspen.node.tier"))
       warnings(Settings.builder().putList("node.roles", "master", "data_hot")) shouldBe empty
@@ -206,7 +210,7 @@ class AspenNodeConnectionSuite extends AspenElasticsearchSuite:
   atest("a hot node's shards mirror under their shard folders, and its tier is logged with its source"):
     blockingly:
       def started(builder: Settings.Builder): (Option[AspenNode], Seq[String], Path) =
-        LogCapture(classOf[AspenPlugin]): logged =>
+        startCapture: logged =>
           withPluginOn(TestPlugin(AtomicBoolean(false), AtomicInteger()), builder): (plugin, nodeEnv) =>
             (plugin.aspenNode(), logged().filter(_.contains("tier is hot")), nodeEnv.nodeDataPaths()(0))
       val (fromSetting, settingLog, root) = started(configured.put("aspen.node.tier", "hot"))

@@ -333,7 +333,8 @@ class AspenSearchEngineSuite extends AspenElasticsearchSuite:
           engine.refreshNeeded() shouldBe true
           engine.refreshForAnnouncement()
           waitUntil(10.seconds)(count(search) == 10)
-          engine.refreshNeeded() shouldBe false
+          // The engine records what it shows just after the new reader has become searchable
+          waitUntil(10.seconds)(!engine.refreshNeeded())
           // An older announcement, arriving late, is already shown
           engine.announced(term, version - 1) shouldBe false
         finally search.close()
