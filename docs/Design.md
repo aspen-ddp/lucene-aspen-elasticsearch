@@ -626,7 +626,10 @@ section differ, this section is current.
   lower the threshold, so an Aspen shard flushes more often there, never less. No fork change is needed.
 - **Durability.** An append joins the log's open batch; `ensureSynced` waits until a global-checkpoint record after
   the location is durable in Aspen, so under `index.translog.durability: request` a write is acknowledged only once
-  its batch is. `close` syncs first, as `Translog.close` does.
+  its batch is. `close` syncs first, as `Translog.close` does. A write can find that the log broke before it asked for
+  its sync (another write, or the sync of the global checkpoint, met the failure). `ensureSynced` then fails with an
+  `IOException`, not the `AlreadyClosedException` every other call on a broken translog gets: `InternalEngine` takes
+  that one for a translog that synced everything as it closed, and would acknowledge a write that is lost.
 - **Fencing.** `AspenEngineFactory` sets the directory's lock token to the config's primary term and takes and
   releases `write.lock` before `InternalEngine`'s constructor, which reads the last commit and opens the translog before
   its `IndexWriter` takes `write.lock`: a live older writer could otherwise commit and trim the log after that read,

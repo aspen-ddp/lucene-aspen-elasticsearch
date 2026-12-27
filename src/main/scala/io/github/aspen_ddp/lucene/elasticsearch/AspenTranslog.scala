@@ -74,8 +74,9 @@ import scala.util.{Failure, Success, Try}
   *
   * '''Failure.''' A failed batch breaks the log, and a sync that times out is treated alike: the cause becomes the
   * tragic exception, thrown as is by the call that met it, and the translog is no longer open; every later call
-  * throws `AlreadyClosedException` with it as the cause, and the engine fails the shard, as with `Translog`. A failed
-  * or timed-out trim of the log does not break it (the records stay), but is thrown to the engine.
+  * throws `AlreadyClosedException` with it as the cause, and the engine fails the shard, as with `Translog`; but
+  * `ensureSynced` throws an `IOException`, so that no write waiting for it is acknowledged. A failed or timed-out trim
+  * of the log does not break it (the records stay), but is thrown to the engine.
   *
   * @param readWindowBytes how many bytes of the most recently added records are kept for `readOperation`
   */
@@ -230,16 +231,33 @@ final class AspenTranslog(directory: AspenDirectory, config: EngineConfig, trans
 
   /** As `Translog.ensureSynced`: syncs unless a durable global-checkpoint record already follows `location`'s position
     * and the last synced global checkpoint is at least `globalCheckpointToPersist`. A location from an earlier
-    * translog on the history syncs through its position. True if this call synced
+    * translog on the history syncs through its position. True if this call synced.
+    *
+    * A broken translog fails with an `IOException` here, never `AlreadyClosedException`: the engine takes that one for
+    * a translog that synced everything as it closed, and acknowledges the writes waiting. What was synced before the
+    * translog broke still is
     */
   override def ensureSynced(location: Translog.Location, globalCheckpointToPersist: Long): Boolean =
+    try syncThrough(TranslogRecords.position(location), globalCheckpointToPersist)
+    catch
+      case e: AlreadyClosedException if tragic != null =>
+        val covered = state.synchronized(coveredLocked(TranslogRecords.position(location), globalCheckpointToPersist))
+        if covered then
+          false
+        else
+          throw new IOException(s"The translog of $shardId broke before location $location was synced", tragic)
+
+  /** Under `state`: a durable global-checkpoint record follows `p`, or is at it (a reopened translog's last write),
+    * and the last synced global checkpoint is at least `gcp`
+    */
+  private def coveredLocked(p: LogPosition, gcp: Long): Boolean =
+    syncedThrough.exists(s => Ordering[LogPosition].gteq(s, p)) && lastSyncedGlobalCheckpoint >= gcp
+
+  private def syncThrough(p: LogPosition, globalCheckpointToPersist: Long): Boolean =
     ensureOpen()
-    val p = TranslogRecords.position(location)
     val waitFor = state.synchronized:
       loaded()
-      // A location at the durable checkpoint record itself (a reopened translog's last write) is that record
-      val covered = syncedThrough.exists(s => Ordering[LogPosition].gteq(s, p))
-      if covered && lastSyncedGlobalCheckpoint >= globalCheckpointToPersist then
+      if coveredLocked(p, globalCheckpointToPersist) then
         None
       else
         openSync match

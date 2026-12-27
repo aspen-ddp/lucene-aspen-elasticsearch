@@ -269,18 +269,22 @@ class AspenTranslogSuite extends AspenTranslogSuiteBase:
         try
           fixture.bootstrap()
           val translog = fixture.open()
-          translog.add(op("doc-0", 0))
+          val durable = translog.add(op("doc-0", 0))
           translog.sync()
           // A newer primary takes write.lock at once, fencing this writer
           other.setLockToken(2)
           val lock = other.obtainLock(AspenDirectory.WriteLock)
           try
-            translog.add(op("doc-1", 1))
+            val lost = translog.add(op("doc-1", 1))
             intercept[Exception](translog.sync())
             translog.isOpen shouldBe false
             assert(translog.getTragicException != null)
             intercept[AlreadyClosedException](translog.add(op("doc-2", 2)))
-            succeed
+            // Not AlreadyClosedException, which the engine takes for "synced when it was closed", and acknowledges
+            val e = intercept[IOException](translog.ensureSynced(lost, fixture.globalCheckpoint.get))
+            e.getCause shouldBe translog.getTragicException
+            // What was durable before is acknowledged
+            translog.ensureSynced(durable, fixture.globalCheckpoint.get) shouldBe false
           finally lock.close()
         finally
           Try(fixture.close())

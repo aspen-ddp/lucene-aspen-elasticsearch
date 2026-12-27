@@ -185,7 +185,8 @@ class AspenEngineCrashSuite extends AspenElasticsearchSuite:
     * doc-0 to doc-9; then `body` runs with a fixture at `newTerm` on directory `b` (`lockWait` 10 s) over the same
     * index, with its global checkpoint loaded, and the old side
     */
-  private def withTerms(oldTerm: Long, newTerm: Long, wrap: AspenDirectory => Directory = identity)
+  private def withTerms(oldTerm: Long, newTerm: Long, wrap: AspenDirectory => Directory = identity,
+                        durability: Translog.Durability = Translog.Durability.REQUEST)
                        (body: (Old, EngineFixture) => Unit): Future[Assertion] =
     for
       index <- newIndex()
@@ -193,7 +194,7 @@ class AspenEngineCrashSuite extends AspenElasticsearchSuite:
         val pool = new TestThreadPool("aspen-engine-crash")
         val a = open(index)
         val b = open(index, fast.copy(lockWait = 10.seconds))
-        val oldFixture = EngineFixture(wrap(a), pool, Translog.Durability.REQUEST)
+        val oldFixture = EngineFixture(wrap(a), pool, durability)
         val newFixture = EngineFixture(b, pool, Translog.Durability.REQUEST)
         oldFixture.primaryTerm.set(oldTerm)
         newFixture.primaryTerm.set(newTerm)
@@ -228,6 +229,22 @@ class AspenEngineCrashSuite extends AspenElasticsearchSuite:
         // operation, which meets the translog's tragic exception
         intercept[Exception](old.fixture.index(old.engine, "zombie-2"))
         assert(!old.fixture.failures.isEmpty, "the old engine was not failed")
+        newFixture.found(newEngine, "zombie") shouldBe false
+      finally newEngine.close()
+
+  atest("a write whose log broke before its sync was asked for is not acknowledged"):
+    // ASYNC only so that the test asks for the syncs itself, at the worst moment
+    withTerms(1L, 2L, durability = Translog.Durability.ASYNC): (old, newFixture) =>
+      val newEngine = newFixture.openEngine()
+      try
+        val location = old.fixture.index(old.engine, "zombie").getTranslogLocation
+        // The log breaks on its own: the fenced writer's batch fails with nobody waiting for it
+        val deadline = 10.seconds.fromNow
+        while Try(old.fixture.index(old.engine, "zombie-2")).isSuccess do
+          assert(deadline.hasTimeLeft(), "the old engine was not fenced")
+          Thread.sleep(20)
+        val failure = intercept[Exception](old.fixture.sync(old.engine, location))
+        assert(causes(failure).exists(_.isInstanceOf[WriterFenced]), s"not fenced: $failure")
         newFixture.found(newEngine, "zombie") shouldBe false
       finally newEngine.close()
 
