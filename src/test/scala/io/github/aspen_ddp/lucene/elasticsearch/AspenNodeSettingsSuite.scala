@@ -32,7 +32,8 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     assert(AspenNodeSettings.all.map(_.getKey) == Seq("aspen.client.config", "aspen.index.metadata_allocator",
       "aspen.index.content_allocator", "aspen.index.chunk_size", "aspen.cache.memory_size", "aspen.cache.disk_size",
       "aspen.prewarm.max_bytes", "aspen.prewarm.timeout", "aspen.node.tier", "aspen.mirror.serve_first",
-      "aspen.mirror.wait_timeout", "aspen.node.copies"))
+      "aspen.mirror.wait_timeout", "aspen.node.copies", "aspen.cluster_state.enabled",
+      "aspen.cluster_state.heartbeat_frequency", "aspen.cluster_state.max_missed_heartbeats"))
     assert(!AspenNodeSettings.all.exists(_.isDynamic))
     assert(AspenNodeSettings.ClientConfig.get(Settings.EMPTY) == "")
     assert(AspenNodeSettings.ChunkSize.get(Settings.EMPTY).getBytes == IndexConfig.DefaultChunkSize)
@@ -111,6 +112,17 @@ class AspenNodeSettingsSuite extends AnyFunSuite:
     val s = Settings.builder().put("aspen.prewarm.timeout", "1s").put("aspen.cache.memory_size", "8mb")
       .put("aspen.index.chunk_size", "1mb").build()
     assert(AspenNodeSettings.clientOnlySettingsSet(s) == Seq("aspen.cache.memory_size", "aspen.prewarm.timeout"))
+
+  test("the cluster state settings default to off, 15 s and 2"):
+    assert(!AspenNodeSettings.ClusterStateEnabled.get(Settings.EMPTY))
+    assert(AspenNodeSettings.HeartbeatFrequency.get(Settings.EMPTY) == TimeValue.timeValueSeconds(15))
+    assert(AspenNodeSettings.MaxMissedHeartbeats.get(Settings.EMPTY) == 2)
+    for (key, value) <- Seq("aspen.cluster_state.heartbeat_frequency" -> "999ms",
+        "aspen.cluster_state.max_missed_heartbeats" -> "0") do
+      val s = Settings.builder().put(key, value).build()
+      val e = intercept[IllegalArgumentException](
+        AspenNodeSettings.HeartbeatFrequency.get(s) -> AspenNodeSettings.MaxMissedHeartbeats.get(s))
+      assert(e.getMessage.contains(key))
 
   private def copies(value: String): Settings = Settings.builder().put("aspen.node.copies", value).build()
 

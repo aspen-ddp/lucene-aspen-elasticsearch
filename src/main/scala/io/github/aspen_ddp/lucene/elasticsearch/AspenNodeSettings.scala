@@ -15,10 +15,11 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
-/** The node settings of the store: the node's Aspen client, where new shard indexes are created, and the node's block
-  * cache and warming limits. Every node that may host Aspen shards, or be elected master, needs the same client and
-  * index values. See "One Aspen client per node" in docs/superpowers/specs/2026-12-18-store-design.md, and
-  * docs/Design.md, "Caches and warming"
+/** The plugin's node settings: the node's Aspen client, where new shard indexes are created, the node's block cache and
+  * warming limits, its tier and copies, and whether the cluster state is in Aspen. Every node that may host Aspen
+  * shards, or be elected master, needs the same client and index values. See "One Aspen client per node" in
+  * docs/superpowers/specs/2026-12-18-store-design.md, and docs/Design.md, "Caches and warming" and "Cluster state in
+  * Aspen"
   */
 object AspenNodeSettings:
   /** Path of an Aspen client config file, as Aspen's command-line client takes, under the node's config directory:
@@ -157,8 +158,26 @@ object AspenNodeSettings:
       case "all" => Settings.EMPTY
       case copies => Settings.builder().put(key, copies).build()
 
+  /** Whether the cluster keeps its state in Aspen, false unless set: chosen when a cluster is created, and the same on
+    * every node of it, whatever its roles. `AspenClusterStateGuards` checks what it needs. See "Cluster state in Aspen"
+    * in docs/Design.md
+    */
+  val ClusterStateEnabled: Setting[java.lang.Boolean] =
+    Setting.boolSetting("aspen.cluster_state.enabled", false, Setting.Property.NodeScope)
+
+  /** How often the master of a cluster in the mode writes a heartbeat to Aspen; 15s unless set */
+  val HeartbeatFrequency: Setting[TimeValue] = Setting.timeSetting("aspen.cluster_state.heartbeat_frequency",
+    TimeValue.timeValueSeconds(15), TimeValue.timeValueSeconds(1), Setting.Property.NodeScope)
+
+  /** After how many heartbeat intervals without one another node may stand for election; 2 unless set. It also bounds
+    * from below how long a cluster is without a master after losing one
+    */
+  val MaxMissedHeartbeats: Setting[Integer] =
+    Setting.intSetting("aspen.cluster_state.max_missed_heartbeats", 2, 1, Setting.Property.NodeScope)
+
   def all: Seq[Setting[?]] = Seq(ClientConfig, MetadataAllocator, ContentAllocator, ChunkSize, CacheMemorySize,
-    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout, NodeCopies)
+    CacheDiskSize, PrewarmMaxBytes, PrewarmTimeout, NodeTier, MirrorServeFirst, MirrorWaitTimeout, NodeCopies,
+    ClusterStateEnabled, HeartbeatFrequency, MaxMissedHeartbeats)
 
   def isHot(settings: Settings): Boolean = NodeTier.get(settings) == "hot"
 

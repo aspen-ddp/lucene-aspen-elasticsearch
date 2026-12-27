@@ -31,7 +31,9 @@ class TestAspenPlugin(nodeSettings: Settings) extends AspenPlugin(nodeSettings):
     (super.getSettings.asScala.toSeq :+ TestAspenPlugin.SystemSetting).asJava
 
   override protected def newAspenNode(settings: Settings, environment: Environment, nodeId: String): Option[AspenNode] =
-    val system = TestAspenSystems.get(TestAspenPlugin.SystemSetting.get(settings))
+    val systemId = TestAspenPlugin.SystemSetting.get(settings)
+    TestAspenSystems.beforeConnect(systemId, Node.NODE_NAME_SETTING.get(settings))
+    val system = TestAspenSystems.get(systemId)
     val node = nodeDirectoryOptions(nodeId)
     Some(new AspenNode(system.client, system.config,
       system.options.copy(holder = nodeId, blockCache = node.blockCache, prewarm = node.prewarm),
@@ -95,6 +97,31 @@ object TestAspenSystems:
     openFailures.remove(id)
     outputFailures.remove(id)
     nodeOpenFailures.keySet.removeIf(_._1 == id)
+    unreachable.remove(id)
+    refusedConnections.keySet.removeIf(_._1 == id)
+
+  /** The systems nodes cannot connect to now */
+  private val unreachable = ConcurrentHashMap.newKeySet[String]()
+
+  /** The connection attempts that failed so, by system id and node name */
+  private val refusedConnections =
+    new ConcurrentHashMap[(String, String), java.util.concurrent.atomic.AtomicInteger]()
+
+  /** Whether nodes that are not connected to system `systemId` yet can connect to it. Those that are stay connected: to
+    * cut them off, silence the network
+    */
+  def setReachable(systemId: String, reachable: Boolean): Unit =
+    if reachable then unreachable.remove(systemId) else unreachable.add(systemId)
+
+  /** How many attempts of node `nodeName` to connect to system `systemId` were refused */
+  def connectionsRefused(systemId: String, nodeName: String): Int =
+    Option(refusedConnections.get((systemId, nodeName))).fold(0)(_.get)
+
+  private[elasticsearch] def beforeConnect(systemId: String, nodeName: String): Unit =
+    if unreachable.contains(systemId) then
+      refusedConnections.computeIfAbsent((systemId, nodeName), _ => new java.util.concurrent.atomic.AtomicInteger())
+        .incrementAndGet()
+      throw new IOException("simulated: Aspen is unreachable")
 
   /** What reached Aspen on a cluster applier thread, by system id: each a description and the thread's name */
   private val applierCalls = new ConcurrentHashMap[String, ConcurrentLinkedQueue[String]]()

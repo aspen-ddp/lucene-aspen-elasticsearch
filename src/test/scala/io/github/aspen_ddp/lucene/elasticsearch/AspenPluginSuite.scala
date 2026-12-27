@@ -38,6 +38,14 @@ class AspenPluginSuite extends AnyFunSuite:
     assert(new AspenPlugin(settings).additionalSettings == AspenNodeSettings.copiesAttribute(settings))
     assert(new AspenPlugin(settings).additionalSettings.get("node.attr.aspen_copies") == "search")
 
+  test("without aspen.cluster_state.enabled the plugin leaves the cluster's coordination to Elasticsearch"):
+    val plugin = AspenPlugin()
+    assert(plugin.getElectionStrategies.isEmpty)
+    val hooks = Seq(plugin.getElectionStrategyName, plugin.getPersistedClusterStateServiceFactory,
+      plugin.getPersistedStateFactory(m => m), plugin.getReconfiguratorFactory, plugin.getPreVoteCollectorFactory,
+      plugin.getLeaderHeartbeatService(Settings.EMPTY))
+    assert(hooks.forall(_.isEmpty), hooks)
+
   test("the entitlement policy grants only what the plugin's libraries need"):
     // Each grant needs an observed or documented need (CLAUDE.md): the block cache's disk tier and the hot tier's
     // mirrors and their trash, the files under the data path

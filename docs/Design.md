@@ -131,8 +131,7 @@ explains each in full.
   on indexing nodes only in stateless mode; a separated index's primary needs it left out too.
 - **An election strategy named by a plugin (implemented).** `ClusterCoordinationPlugin.getElectionStrategyName()` wins
   over `cluster.election.strategy`, which the voting-only node plugin already sets and two plugins may not both set.
-  This and the next four are for cluster state in Aspen, which is planned
-  (see "Cluster state in Aspen"); nothing in the plugin uses them yet.
+  This and the next four are for cluster state in Aspen (see "Cluster state in Aspen").
 - **How a failed cluster state commit surfaces (implemented).** `PersistedClusterStateService.onCommitFailure` lets a
   service throw an ordinary exception where the default `IOError` stops the node.
 - **Cluster state writes open to plugins (implemented).** `Writer.writeIncrementalStateAndCommit` and
@@ -1166,12 +1165,39 @@ indexing, and each side scales and fails on its own. Spec:
 
 The limits are listed under "Key trade-offs".
 
-## Cluster state in Aspen (planned; all but its settings and wiring is implemented)
+## Cluster state in Aspen (implemented; every index in Aspen is planned)
 
-An opt-in mode that will keep the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
-by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The settings and the wiring are
-**planned**: nothing in the plugin uses the parts below yet.
+An opt-in mode that keeps the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
+by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. **Planned:** in the mode every
+index will be an Aspen index, system indices included; until then an index that does not ask for `index.aspen.enabled`
+is on local disks, and is lost with them.
 
+- **Settings (implemented, `AspenNodeSettings`).** `aspen.cluster_state.enabled` (false), chosen when a cluster is
+  created and the same on every node, whatever its roles; `aspen.cluster_state.heartbeat_frequency` (15 s, at least 1 s)
+  and `aspen.cluster_state.max_missed_heartbeats` (2). A cluster is found by its `cluster.name`, so clusters sharing an
+  Aspen system need different ones. `cluster.initial_master_nodes` is not needed, and has no effect. A cluster that
+  loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election.
+- **Wiring (implemented, `AspenCoordination`).** `AspenPlugin` is a `ClusterCoordinationPlugin`, and in the mode gives
+  Elasticsearch's coordinator the parts below, with its own `AtomicRegisterPreVoteCollector`, `StoreHeartbeatService`
+  and `SingleNodeReconfigurator`. They share one term record, opened or created when the first election asks for it,
+  over the node's one connection: an attempt under way is shared, a success kept, and a failure tried again by the next
+  call. So nodes start while Aspen is unreachable and elect a master once it answers. Without the mode only the
+  validator of joins is there.
+- **Guards (implemented, `AspenClusterStateGuards`).** Each names the setting at fault and what to do, and changes
+  nothing.
+  - In the mode a node does not start without `aspen.client.config` and both allocators, with the role `voting_only`
+    (the election strategy replaces the one that keeps such nodes from being elected), or with
+    `cluster.system_indices.auto_expand_replicas` set (it would override what Aspen indices need).
+  - A data path belongs to one kind of cluster, as the other kind of node would start a new, empty one. In the mode, a
+    node whose data path holds a cluster state does not start. A node in the mode marks its data paths before it takes
+    part in a cluster (`_state/aspen-cluster-state-<n>.st`, beside the node metadata file and written by the same
+    Elasticsearch code, so it needs no entitlement), and does not start without the mode.
+  - Joins: the mode is published as the node attribute `aspen_cluster_state`, which may not be set by hand, and a join
+    is refused unless the node and the master agree. Both check it, so one of them having the plugin is enough.
+    Elasticsearch validates no join made before there is a master. A node without the mode that a candidate found by
+    then is therefore in the first state the new master publishes. It refuses that state itself, which is why the
+    validator is there without the mode too, and the master drops it after `cluster.follower_lag.timeout` (90 s). A node
+    without this plugin would not refuse.
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
   It holds the highest term granted, the node it was granted to and the last heartbeat, in this plugin's own format
   (a format byte, then the fields). It is registered as `elasticsearch-cluster/<cluster name>` in the registry namespace
@@ -1203,8 +1229,18 @@ by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-desig
   the current term, and while that fails it only asks again: an idle master outlasts an Aspen outage, unless another
   node claims a term, and one with a state to write stands down.
 - **Before the first heartbeat** of a new term other candidates may still stand and depose the claimant, as in
-  Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this; an election that takes
-  longer than `cluster.election.duration` (500 ms) needs more rounds.
+  Elasticsearch's stateless mode. Elasticsearch's growing, random election delays end this. `cluster.election.duration`
+  keeps its default (500 ms), as 5 s made no election faster and many slower. Measured in process with three candidates,
+  five runs each, with a delay added to every Aspen transaction and read, one after the other: the time to form a
+  cluster, and to replace a lost master once its heartbeat has expired.
+
+  | Delay per transaction, read | 500 ms: form | 500 ms: replace | 5 s: form | 5 s: replace |
+  |---|---|---|---|---|
+  | none | 0.2 to 0.7 s, once 6.3 s | 0.1 to 0.5 s | 0.1 s | 4.9 to 5.1 s |
+  | 10 ms, 2 ms | 2.4 to 2.5 s, once 8.4 s | 1.6 to 1.9 s | 2.4 to 2.5 s | 1.5 to 1.8 s |
+  | 40 ms, 5 ms | 6.8 to 6.9 s | 3.9 to 4.8 s | 10.6 to 20.9 s | 4.4 to 9.4 s |
+  | 100 ms, 10 ms | 15.5 to 23.2 s | 8.8 to 10.1 s | 18.3 s (one run) | 12.4 s (one run) |
+
 - **The persisted state (implemented: `AspenPersistedState`, `AspenStateTenure`, `AspenClusterStateService`).** Only the
   elected master stores states, in the state index, in Elasticsearch's own format. Every other node keeps its term and
   its accepted state in memory and restarts at term 0 with no state, which is safe as terms are granted by the record.
@@ -1214,10 +1250,11 @@ by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-desig
 - **Loading.** A new master takes the index's `write.lock` with its term as the lock token, then reads: from then on no
   earlier master can commit, so what it reads is the last state stored: lucene-aspen's reads under the lock are
   settled, where ordinary ones can miss a commit that some stores have not applied yet. It checks the index with
-  `CheckIndex` (a read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the state as a node's start does (unknown settings are archived). It keeps the state it accepted
-  itself if that is as new or newer, by term, then version. Otherwise it takes the stored one, at the higher of the two
-  versions: a master may only publish versions above the one it last accepted, which a state that was never stored can
-  have raised. It replaces the voters stored, the last master's, with its own. Loading has 30 s.
+  `CheckIndex` (a read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the
+  state as a node's start does (unknown settings are archived). It keeps the state it accepted itself if that is as new
+  or newer, by term, then version. Otherwise it takes the stored one, at the higher of the two versions: a master may
+  only publish versions above the one it last accepted, which a state that was never stored can have raised. It replaces
+  the voters stored, the last master's, with its own. Loading has 30 s.
   Any failure fails the election, and none passes for the absence of a state: only an index proven to have no commit is
   a new cluster, and not for a node that is already in one.
 - **Writing.** A term's first write stores the whole state, later ones what changed, each a Lucene commit, so a reader

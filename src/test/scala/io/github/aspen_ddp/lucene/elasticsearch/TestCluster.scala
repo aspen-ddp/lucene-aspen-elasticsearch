@@ -9,7 +9,7 @@ import org.elasticsearch.cluster.health.ClusterHealthStatus
 import org.elasticsearch.common.Priority
 import org.elasticsearch.common.logging.LogConfigurator
 import org.elasticsearch.common.settings.Settings
-import org.elasticsearch.core.TimeValue
+import org.elasticsearch.core.{IOUtils, TimeValue}
 import org.elasticsearch.index.shard.ShardId
 import org.elasticsearch.node.MockNode
 import org.elasticsearch.plugins.Plugin
@@ -19,8 +19,8 @@ import org.elasticsearch.transport.netty4.Netty4Plugin
 import java.net.{InetAddress, ServerSocket}
 import java.nio.file.{Files, Path}
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Random, Try}
@@ -28,12 +28,16 @@ import scala.util.{Random, Try}
 /** A cluster of Elasticsearch nodes in this JVM. `ESIntegTestCase`'s `InternalTestCluster` cannot run outside
   * Elasticsearch's randomized runner, so this starts `MockNode`s itself. Every node is master-eligible and a data node,
   * with the plugins `AspenPlugin` (or `TestAspenPlugin`, over an in-memory Aspen system), `Netty4Plugin`
-  * (Elasticsearch's own transport) and `MockHttpTransport.TestPlugin` (no HTTP server). Each node has a fixed transport port, chosen free at construction and kept across restarts, so
-  * `discovery.seed_hosts` lists every node's address. Node `i` is named `node-<i>`, its home is `baseDir/node-<i>` and
-  * its data path `baseDir/node-<i>/data`, so a restarted node keeps its name, node id and data.
+  * (Elasticsearch's own transport) and `MockHttpTransport.TestPlugin` (no HTTP server). Each node has a fixed transport
+  * port, chosen free at construction and kept across restarts, so `discovery.seed_hosts` lists every node's address.
+  * Node `i` is named `node-<i>`, its home is `baseDir/node-<i>` and its data path
+  * `baseDir/node-<i>/data`, so a restarted node keeps its name, node id and data.
   *
   * The randomized runner is left off the test classpath (see `build.sbt`): with it there, Elasticsearch's `Randomness`
   * fails on every node thread. `log4j2-test.properties` drops the few warnings every node start logs.
+  *
+  * With `aspen.cluster_state.enabled` in `settings`, no node has `cluster.initial_master_nodes`: the cluster is formed
+  * through its term record in Aspen.
   *
   * The constructor starts all nodes and waits until they form a cluster. The calls block: in an
   * `AspenElasticsearchSuite` they run inside `blockingly`, and `close` too
@@ -44,21 +48,30 @@ import scala.util.{Random, Try}
   * @param systemId the in-memory Aspen system (`TestAspenSystems`) the nodes use: then they run `TestAspenPlugin`
   *                 instead of `AspenPlugin`, with the Aspen node settings pointing at it. Without one, nodes have no
   *                 Aspen client
+  * @param firstNodes how many nodes the constructor starts, the first ones; `startNode` starts the others
+  * @param await whether the constructor waits for a cluster of them (`awaitCluster`)
   */
 final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Settings.EMPTY,
                         nodeSettings: Int => Settings = _ => Settings.EMPTY,
                         plugins: Seq[Class[? <: Plugin]] = Seq.empty,
-                        val systemId: Option[String] = None)
+                        val systemId: Option[String] = None,
+                        firstNodes: Option[Int] = None, await: Boolean = true)
     extends AutoCloseable:
   require(dataNodes > 0, s"dataNodes ($dataNodes) must be positive")
 
-  private val clusterName = s"aspen-test-${UUID.randomUUID()}"
+  val clusterName: String = s"aspen-test-${UUID.randomUUID()}"
+
+  /** The group of every thread the nodes start, themselves or through others: a thread belongs to its creator's */
+  private val threads = TestCluster.NodeThreads(clusterName)
+
   private val ports: IndexedSeq[Int] = TestCluster.freePorts(dataNodes)
   private val nodes: Array[Option[MockNode]] = Array.fill(dataNodes)(None)
+  private val first: Range = 0 until firstNodes.getOrElse(dataNodes)
 
   try
-    TestCluster.inParallel((0 until dataNodes).map(i => () => startNode(i, bootstrap = i == 0)))
-    waitForNodes()
+    inParallel(first.map(i => () => launch(i, bootstrap = i == 0)))
+    if await then
+      awaitCluster()
   catch
     case e: Throwable =>
       Try(close())
@@ -79,6 +92,12 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
 
   /** The root of `fs` snapshot repositories, shared by every node (`path.repo`) */
   def repoPath: Path = baseDir.resolve("repo")
+
+  /** What escaped a thread of a node so far, and would have ended its process: Elasticsearch's handler of uncaught
+    * exceptions exits on an `Error`, and some of its code rethrows one that it caught, or found as a cause, on a new
+    * thread (`ExceptionsHelper.maybeDieOnAnotherThread`)
+    */
+  def fatalErrors: Seq[Throwable] = threads.fatal.asScala.toSeq
 
   /** Node `i`'s applied cluster state */
   def state(i: Int = running.head): ClusterState = clusterService(i).state()
@@ -147,13 +166,26 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
     synchronized:
       nodes(i) = None
     if await && running.nonEmpty then
-      waitForNodes()
+      awaitCluster()
 
-  /** Starts node `i` again, with its name, port and data path, and waits until it has joined the cluster */
-  def startNode(i: Int): Unit =
-    require(!isRunning(i), s"${nodeName(i)} is already running")
-    startNode(i, bootstrap = false)
-    waitForNodes()
+  /** Starts node `i` again, with its name, port and data path, and, with `await`, waits until it has joined the cluster
+    */
+  def startNode(i: Int, await: Boolean = true): Unit =
+    startNodes(Seq(i), await)
+
+  /** Starts `nodes` together, as `startNode` does */
+  def startNodes(nodes: Seq[Int], await: Boolean = true): Unit =
+    nodes.foreach(i => require(!isRunning(i), s"${nodeName(i)} is already running"))
+    inParallel(nodes.map(i => () => launch(i, bootstrap = false)))
+    if await then
+      awaitCluster()
+
+  /** Deletes the home of node `i`, which must be stopped, data path included: started again, it is a new machine's
+    * node, with a new node ID
+    */
+  def wipeNode(i: Int): Unit =
+    require(!isRunning(i), s"${nodeName(i)} is running")
+    IOUtils.rm(home(i))
 
   /** Closes every running node. `baseDir` is the caller's (`withCluster`'s) */
   override def close(): Unit =
@@ -161,14 +193,21 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
       val n = nodes(i).get
       nodes(i) = None
       n
-    TestCluster.inParallel(open.map(n => () => TestCluster.closeNode(n)))
+    inParallel(open.map(n => () => TestCluster.closeNode(n)))
 
-  /** Node `i`'s settings. `bootstrap`: it bootstraps the cluster, its first voting configuration being all nodes. As
-    * `InternalTestCluster` does, only one node has `cluster.initial_master_nodes`, so the first election has a single
-    * candidate (several candidates starting together collide, each warning that its publication failed)
+  private def inParallel(tasks: Seq[() => Unit]): Unit = TestCluster.inParallel(threads, tasks)
+
+  /** Node `i`'s home, which holds its data path */
+  def home(i: Int): Path = baseDir.resolve(nodeName(i))
+
+  /** Node `i`'s settings. `bootstrap`: it bootstraps the cluster, its first voting configuration being the first nodes.
+    * As `InternalTestCluster` does, only one node has `cluster.initial_master_nodes`, so the first election has a
+    * single candidate (several candidates starting together collide, each warning that its publication failed)
     */
   private def settingsOf(i: Int, bootstrap: Boolean): Settings =
-    val home = baseDir.resolve(nodeName(i))
+    val home = this.home(i)
+    // In the mode, the term record elects the first master
+    val bootstraps = bootstrap && !AspenNodeSettings.ClusterStateEnabled.get(settings)
     Settings.builder()
       .put("cluster.name", clusterName)
       .put("node.name", nodeName(i))
@@ -178,7 +217,7 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
       .put("transport.port", ports(i))
       .putList("discovery.seed_hosts", ports.map(p => s"${TestCluster.Host}:$p")*)
       .putList("cluster.initial_master_nodes",
-        (if bootstrap then (0 until dataNodes).map(nodeName) else Seq.empty).asJava)
+        (if bootstraps then first.map(nodeName) else Seq.empty).asJava)
       .put("discovery.find_peers_interval", "100ms")
       .put("cluster.routing.allocation.disk.threshold_enabled", false)
       // Every node shares one file system snapshot repository root
@@ -202,9 +241,9 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
         .put(TestAspenPlugin.SystemSetting.getKey, id)
         .build()
 
-  private def startNode(i: Int, bootstrap: Boolean): Unit =
+  private def launch(i: Int, bootstrap: Boolean): Unit =
     TestCluster.Timeout // initializes the companion, and so Elasticsearch's logging, before the first node
-    Files.createDirectories(baseDir.resolve(nodeName(i)))
+    Files.createDirectories(home(i))
     val aspenPlugin = if systemId.isDefined then classOf[TestAspenPlugin] else classOf[AspenPlugin]
     val n = new MockNode(settingsOf(i, bootstrap), ((aspenPlugin +: TestCluster.Plugins) ++ plugins).asJava)
     try
@@ -216,16 +255,16 @@ final class TestCluster(dataNodes: Int, baseDir: Path, settings: Settings = Sett
     synchronized:
       nodes(i) = Some(n)
 
-  /** Waits until every running node is in the cluster, with an elected master */
-  private def waitForNodes(): Unit =
+  /** Waits until every running node is in the cluster, with an elected master, failing after `timeout` */
+  def awaitCluster(timeout: FiniteDuration = TestCluster.Timeout): Unit =
     val expected = running.size
-    val health = client(running.head).admin().cluster().prepareHealth(TestCluster.timeValue(TestCluster.Timeout))
+    val health = client(running.head).admin().cluster().prepareHealth(TestCluster.timeValue(timeout))
       .setWaitForNodes(expected.toString)
       .setWaitForEvents(Priority.LANGUID)
-      .setTimeout(TestCluster.timeValue(TestCluster.Timeout))
+      .setTimeout(TestCluster.timeValue(timeout))
       .get()
     if health.isTimedOut then
-      throw new AssertionError(s"The cluster did not reach $expected nodes within ${TestCluster.Timeout}: it has " +
+      throw new AssertionError(s"The cluster did not reach $expected nodes within $timeout: it has " +
         s"${health.getNumberOfNodes}")
 
 object TestCluster:
@@ -263,16 +302,25 @@ object TestCluster:
     if !n.awaitClose(Timeout.toSeconds, TimeUnit.SECONDS) then
       throw new AssertionError(s"${n.settings().get("node.name")} did not close within $Timeout")
 
-  /** Runs `tasks` in parallel threads (a node's start blocks until it joins a cluster, which needs the others),
-    * rethrowing the first failure, with the others suppressed
+  /** The threads of a cluster's nodes, recording the `Error`s that nothing caught */
+  private final class NodeThreads(name: String) extends ThreadGroup(name):
+    val fatal = ConcurrentLinkedQueue[Throwable]()
+
+    override def uncaughtException(t: Thread, e: Throwable): Unit =
+      if e.isInstanceOf[Error] then
+        fatal.add(e)
+      super.uncaughtException(t, e)
+
+  /** Runs `tasks` in parallel threads of `group` (a node's start blocks until it joins a cluster, which needs the
+    * others), rethrowing the first failure, with the others suppressed
     */
-  private def inParallel(tasks: Seq[() => Unit]): Unit =
-    val failures = java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+  private def inParallel(group: ThreadGroup, tasks: Seq[() => Unit]): Unit =
+    val failures = ConcurrentLinkedQueue[Throwable]()
     val threads = tasks.zipWithIndex.map: (task, i) =>
       val run: Runnable = () =>
         try task()
         catch case e: Throwable => failures.add(e)
-      val t = new Thread(run, s"test-cluster-$i")
+      val t = new Thread(group, run, s"test-cluster-$i")
       t.start()
       t
     threads.foreach(_.join())

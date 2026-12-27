@@ -61,18 +61,22 @@ abstract class AspenElasticsearchSuite extends IntegrationTestSuite:
 
   /** Runs `body` on a `TestCluster` of `nodes` nodes over this test's in-memory Aspen system (shard indexes on the test
     * pool, with `chunkSize` chunks), in a scratch directory; then closes the cluster, forgets the system's registration
-    * and deletes the directory. All of it runs `blockingly`, so the in-memory system keeps running
+    * and deletes the directory. All of it runs `blockingly`, so the in-memory system keeps running. `firstNodes` and
+    * `await` are `TestCluster`'s; without `reachable`, the nodes start unable to connect to Aspen
+    * (`TestAspenSystems.setReachable`)
     */
   def withAspenCluster[T](nodes: Int, options: DirectoryOptions = clusterOptions(), chunkSize: Int = 64 * 1024,
                           settings: Settings = Settings.EMPTY, nodeSettings: Int => Settings = _ => Settings.EMPTY,
-                          plugins: Seq[Class[? <: Plugin]] = Seq.empty)
+                          plugins: Seq[Class[? <: Plugin]] = Seq.empty,
+                          firstNodes: Option[Int] = None, await: Boolean = true, reachable: Boolean = true)
                          (body: TestCluster => T): Future[T] =
     given ExecutionContext = executionContext
     val systemId = TestAspenSystems.register(client, IndexConfig(poolAllocatorId, poolAllocatorId, chunkSize), options)
+    TestAspenSystems.setReachable(systemId, reachable)
     blockingly:
       val dir = Files.createTempDirectory("aspen-test-cluster")
       try
-        val cluster = TestCluster(nodes, dir, settings, nodeSettings, plugins, Some(systemId))
+        val cluster = TestCluster(nodes, dir, settings, nodeSettings, plugins, Some(systemId), firstNodes, await)
         try body(cluster)
         finally cluster.close()
       finally

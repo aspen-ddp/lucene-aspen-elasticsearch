@@ -48,6 +48,11 @@ final class AspenNodeConnection(connect: () => AspenNode, retryFloor: FiniteDura
       case Some(Failure(e)) => throw unreachable(Some(e), within)
       case None => throw unreachable(lastFailure, within)
 
+  /** The node, once it is connected: the attempt in progress, or a new one as `node()` starts it, which may fail. Never
+    * blocks
+    */
+  def connected(): Future[AspenNode] = attempt()
+
   /** Releases the node if it connected, now or later, best-effort; no new attempt starts afterwards */
   def close(): Unit =
     closed = true

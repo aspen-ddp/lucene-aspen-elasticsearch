@@ -13,14 +13,17 @@ import org.elasticsearch.cluster.node.DiscoveryNode
 import org.apache.lucene.store.{Directory, FilterDirectory}
 import org.elasticsearch.index.shard.{IndexEventListener, IndexShard, ShardId, ShardPath}
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
-import org.elasticsearch.cluster.NamedDiff
+import org.elasticsearch.cluster.{ClusterState, NamedDiff}
+import org.elasticsearch.cluster.coordination.{ElectionStrategy, LeaderHeartbeatService, PreVoteCollector}
+import org.elasticsearch.cluster.coordination.stateless.SingleNodeReconfigurator
 import org.elasticsearch.cluster.service.ClusterService
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry
 import org.elasticsearch.xcontent.{NamedXContentRegistry, ParseField, XContentParser}
 import org.elasticsearch.snapshots.RestoredIndexMetadataValidator
-import org.elasticsearch.plugins.{ActionPlugin, ClusterPlugin, EnginePlugin, IndexStorePlugin, Plugin}
+import org.elasticsearch.plugins.{ActionPlugin, ClusterCoordinationPlugin, ClusterPlugin, EnginePlugin,
+  IndexStorePlugin, Plugin}
 import org.elasticsearch.plugins.ActionPlugin.ActionHandler
 import org.elasticsearch.action.{ActionListener, ActionRequest, ActionResponse, ActionType}
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction
@@ -32,10 +35,12 @@ import org.elasticsearch.indices.recovery.{RecoverySettings, StatelessPrimaryRel
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.function.{BiConsumer, UnaryOperator}
 import java.util.{Collections, Optional}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.jdk.OptionConverters.*
 import scala.util.{Try, Using}
 
 /** The plugin that stores shards of Aspen indices in Aspen through lucene-aspen. Its parts (the translog, the store,
@@ -43,12 +48,13 @@ import scala.util.{Try, Using}
   * `index.store.type` is `aspen` it supplies the engine factory and the translog provider; for any other index,
   * nothing, so Elasticsearch's own apply. Its shard role strategy makes an Aspen index's replicas search replicas,
   * which its actions recover copy-free and keep searchable. Each node has one connection to Aspen
-  * (`AspenNodeConnection`), started in the background of node startup when `aspen.client.config` is set.
+  * (`AspenNodeConnection`), started in the background of node startup when `aspen.client.config` is set. With
+  * `aspen.cluster_state.enabled`, the cluster state is in Aspen too (`AspenCoordination`).
   *
   * Elasticsearch constructs it with the node's settings, through its one public constructor
   */
 class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with EnginePlugin with IndexStorePlugin
-    with ClusterPlugin with ActionPlugin:
+    with ClusterPlugin with ClusterCoordinationPlugin with ActionPlugin:
   LinkageCheck.run()
 
   /** Primary engines read their shard's assigned search copies from the node's applied cluster state
@@ -120,6 +126,11 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     */
   @volatile private var nodeMirror: Option[ShardPath => MirrorOptions] = None
 
+  /** With `aspen.cluster_state.enabled`, what the coordinator gets from this plugin, set once by `createComponents` */
+  @volatile private var coordination: Option[AspenCoordination] = None
+
+  private val clusterStateInAspen: Boolean = AspenNodeSettings.ClusterStateEnabled.get(nodeSettings)
+
   /** Runs connection attempts, and is the `ExecutionContext` of the node's directories */
   private lazy val aspenPool = Executors.newCachedThreadPool(AspenPlugin.daemonThreads("aspen-node"))
 
@@ -131,8 +142,12 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
     (Seq(AspenStoreSettings.Enabled, AspenStoreSettings.PrimarySearchable,
       AspenStoreSettings.ReplicaFallbackPollInterval) ++ AspenNodeSettings.all).asJava
 
-  /** Publishes `aspen.node.copies` to the master, for `AspenCopiesDecider` */
-  override def additionalSettings: Settings = AspenNodeSettings.copiesAttribute(nodeSettings)
+  /** Publishes `aspen.node.copies` to the master, for `AspenCopiesDecider`, and whether the node keeps the cluster
+    * state in Aspen to the nodes it meets (`AspenClusterStateGuards.checkJoin`)
+    */
+  override def additionalSettings: Settings =
+    Settings.builder().put(AspenNodeSettings.copiesAttribute(nodeSettings))
+      .put(AspenClusterStateGuards.attribute(nodeSettings)).build()
 
   override def createAllocationDeciders(settings: Settings, clusterSettings: ClusterSettings)
       : java.util.Collection[AllocationDecider] =
@@ -175,9 +190,16 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
           (_: Integer) => (), (n: Integer) => AspenStoreSettings.checkReplicas(n))
 
   override def createComponents(services: Plugin.PluginServices): java.util.Collection[?] =
+    AspenClusterStateGuards.checkSettings(services.environment().settings)
+    AspenClusterStateGuards.checkDataPaths(services.environment().settings,
+      services.nodeEnvironment().nodeDataPaths())
     clusterService = Some(services.clusterService())
     nodeClient = Some((services.client(), services.threadPool().getThreadContext))
     startAspen(services.environment(), services.nodeEnvironment(), services.clusterService().getClusterSettings)
+    if clusterStateInAspen then
+      // The guards made sure of a connection
+      coordination = aspenConnection.map(c => AspenCoordination(services.environment().settings, () => c.connected(),
+        services.nodeEnvironment(), services.threadPool())(using aspenContext))
     // On every node; it acts only while the node is the elected master
     val cleaner = AspenIndexCleaner(services.clusterService(), services.threadPool(), () => aspenNode())
     services.clusterService().addListener(cleaner)
@@ -353,6 +375,37 @@ class AspenPlugin(nodeSettings: Settings = Settings.EMPTY) extends Plugin with E
   /** The `aspen` existing-shards allocator, which Aspen indices name (`AspenShardsAllocator`) */
   override def getExistingShardsAllocators: java.util.Map[String, ExistingShardsAllocator] =
     Collections.singletonMap(AspenStoreSettings.AllocatorName, AspenShardsAllocator())
+
+  // ---- ClusterCoordinationPlugin: nothing without aspen.cluster_state.enabled, but for the validator of joins ----
+
+  /** On a node without the mode too: one that a candidate in the mode found before there was a master is in the first
+    * state the new master publishes, though no join of it was validated, and must refuse that state itself
+    */
+  override def getJoinValidator: BiConsumer[DiscoveryNode, ClusterState] = AspenClusterStateGuards.checkJoin
+
+  override def getElectionStrategies: java.util.Map[String, ElectionStrategy] =
+    coordination.map(c => AspenElectionStrategy.Name -> c.electionStrategy).toMap.asJava
+
+  /** Wins over `cluster.election.strategy`, which the voting-only plugin sets */
+  override def getElectionStrategyName: Optional[String] = coordination.map(_ => AspenElectionStrategy.Name).toJava
+
+  override def getPersistedClusterStateServiceFactory
+      : Optional[ClusterCoordinationPlugin.PersistedClusterStateServiceFactory] =
+    Option.when(clusterStateInAspen)(AspenCoordination.stateServiceFactory).toJava
+
+  override def getPersistedStateFactory(metadataUpgrade: UnaryOperator[Metadata])
+      : Optional[ClusterCoordinationPlugin.PersistedStateFactory] =
+    coordination.map(_.persistedStateFactory(metadataUpgrade)).toJava
+
+  /** The voting configuration is always the master alone */
+  override def getReconfiguratorFactory: Optional[ClusterCoordinationPlugin.ReconfiguratorFactory] =
+    coordination.map[ClusterCoordinationPlugin.ReconfiguratorFactory](_ => new SingleNodeReconfigurator(_, _)).toJava
+
+  override def getPreVoteCollectorFactory: Optional[PreVoteCollector.Factory] =
+    coordination.map(_.preVoteCollectorFactory).toJava
+
+  override def getLeaderHeartbeatService(settings: Settings): Optional[LeaderHeartbeatService] =
+    coordination.map[LeaderHeartbeatService](_.heartbeatService).toJava
 
   /** Releases the node's Aspen client if it connected, then closes the node's own block cache (never
     * `BlockCache.shared`), best-effort: crash-only, nothing depends on either (a dead process's disk tier lock is

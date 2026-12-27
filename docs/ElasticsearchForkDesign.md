@@ -83,9 +83,8 @@ apart from their data-set size. Those hooks are open to any plugin. What they as
    service that writes it and the election strategy, which is how stateless mode keeps cluster state in an object
    store. But a plugin can select its strategy only through a setting the voting-only plugin also sets, a failed
    commit stops the node, the incremental write is closed to other packages, and a state the plugin loads itself skips
-   the version check and the metadata upgrade. Sections 17 to 21 lift these. The plugin's side,
-   cluster state in Aspen, is planned
-   (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`).
+   the version check and the metadata upgrade. Sections 17 to 21 lift these. The plugin's side is
+   its opt-in mode `aspen.cluster_state.enabled` (Design.md, "Cluster state in Aspen").
 
 Nothing in the fork mentions Aspen. Any store that can give several nodes one fenced index could use the same
 extension points.
