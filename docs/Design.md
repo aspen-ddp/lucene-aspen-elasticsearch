@@ -35,7 +35,9 @@ distribution with entitlements enforced, and an in-process test cluster. Stage 1
 (`docs/superpowers/specs/2026-12-18-translog-design.md`): the fork's translog provider, the translog over an `AspenLog`,
 and the engine factory, tested at the engine level. Stage 2 (`docs/superpowers/specs/2026-12-18-store-design.md`): the
 `aspen` store, its settings and interim refusals, the allocator, deletion, snapshots and restores, tested in process and
-against a real Aspen system. Nothing more is scheduled (`Todo.txt`); ideas for later are in `Backlog.txt`.
+against a real Aspen system. After the stages, a cluster can keep its state in Aspen and come back after losing every
+node (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`, fork changes 17 to 23, see "Cluster state in
+Aspen"). Nothing more is scheduled; known gaps are in `Todo.txt` and ideas for later in `Backlog.txt`.
 
 ## What it is
 
@@ -711,6 +713,8 @@ copy-free search replicas lifted its replica refusal, and its replicas and prima
   several times before its `IndexWriter` takes it. So a primary's directory (a relocation target's and an index-only
   primary's included) is opened with `settledReads`, which settles them without the lock (`AspenPrimaryReadsSuite`). A
   search replica's is not: it polls, so the next poll finds what one missed, and it must not wait for a silent store.
+  The search engine that a hand-off leaves on the old primary keeps that primary's directory, so it polls with settled
+  reads until the shard closes.
 - **No Aspen I/O on the cluster applier thread.** `newDirectory` runs there, and a node still applying a cluster state
   after `cluster.follower_lag.timeout` (90 s) is removed from the cluster, its other indices with it. So it only makes
   its check (a node without `aspen.client.config`) and returns an `AspenShardDirectory` over an
@@ -1134,10 +1138,11 @@ stops writing at its close, and Elasticsearch then removes the folder.
   waiting and its reads end local; hot to warm and index deletion remove the mirror folder, a move mid-download
   included; a restarted hot node reuses its files; closing and reopening an index on a hot node keeps its mirror,
   downloading nothing; a node restarted from hot to warm deletes its leftover mirror; the cluster info records a
-  mirrored shard's local size; serve-first off: a relocation hands off only once the copy is local, a primary relocation's wait happens before the source swaps, a cancelled relocation ends its wait, the copy
-  serves at the limit with a warning, the wait follows a dynamic update of `indices.recovery.recovery_activity_timeout`,
-  a lost primary's placement is never delayed, a primary placed while the newest commit's download is held keeps every
-  acknowledged write, and a hot replica whose downloads the floor holds keeps showing new writes.
+  mirrored shard's local size; serve-first off: a relocation hands off only once the copy is local, a primary
+  relocation's wait happens before the source swaps, a cancelled relocation ends its wait, the copy serves at the limit
+  with a warning, the wait follows a dynamic update of `indices.recovery.recovery_activity_timeout`, a lost primary's
+  placement is never delayed, a primary placed while the newest commit's download is held keeps every acknowledged
+  write, and a hot replica whose downloads the floor holds keeps showing new writes.
 - `AspenNodeSettingsSuite`: the tier from the node's roles (`data_hot`, `data_hot` with `data_content`: hot; default
   roles, `data_warm`, `data_content`: warm), the setting overriding both ways, an invalid value refused, the mirror
   settings' defaults, `effectiveWait`, and the settings reported on a node without a client.
@@ -1145,8 +1150,8 @@ stops writing at its close, and Elasticsearch then removes the folder.
   trash and never while a mirror is open or opening, the sweep, a custom data path), `AspenServeFirstWaitSuite` (which
   recoveries wait, the warning, the pool's thread free between steps, an abandoned open ending the wait, a rejected
   step) and `AspenDirectoryFactorySuite` (a hot shard's open returns while its download is held, a closed index's shard
-  keeps its mirror and a reopened one reuses it, custom data paths and warm nodes open remote, `estimateSizeInBytes` through the store's wrappers and 0 while the open is
-  pending).
+  keeps its mirror and a reopened one reuses it, custom data paths and warm nodes open remote, `estimateSizeInBytes`
+  through the store's wrappers and 0 while the open is pending).
 - `scripts/check-plugin-aspen.sh`: the hot node's mirror holds every file of the shard whole, within 30 s, with
   entitlements enforced; the moves by `_tier_preference` and back; the restart as warm deleting the leftover. It is
   where the two entitlements in "Packaging" (below) were observed. ILM itself is x-pack and is in neither test.
@@ -1204,13 +1209,15 @@ The limits are listed under "Key trade-offs".
 An opt-in mode that keeps the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
 by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. In the mode every index is an
 Aspen index, system indices included (see "Every index in Aspen"). Losing every node is tested on the in-memory Aspen
-system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the same on a real one.
+system (`AspenClusterRecoverySuite`) and on a real one (`scripts/check-plugin-cluster-state.sh`). For operators:
+"Recovering a lost cluster" and "What the mode costs", below.
 
 - **Settings (implemented, `AspenNodeSettings`).** `aspen.cluster_state.enabled` (false), chosen when a cluster is
   created and the same on every node, whatever its roles; `aspen.cluster_state.heartbeat_frequency` (15 s, at least 1 s)
   and `aspen.cluster_state.max_missed_heartbeats` (2). A cluster is found by its `cluster.name`, so clusters sharing an
-  Aspen system need different ones. `cluster.initial_master_nodes` is not needed, and has no effect. A cluster that
-  loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election.
+  Aspen system need different ones, and a node given another name starts a new, empty cluster without a warning; the old
+  state stays in Aspen under the old name. `cluster.initial_master_nodes` is not needed, and has no effect. A cluster
+  that loses its master, in a crash or a clean stop, has none for up to frequency times misses, then holds an election.
 - **Wiring (implemented, `AspenCoordination`).** `AspenPlugin` is a `ClusterCoordinationPlugin`, and in the mode gives
   Elasticsearch's coordinator the parts below, with its own `AtomicRegisterPreVoteCollector`, `StoreHeartbeatService`
   and `SingleNodeReconfigurator`. They share one term record, opened or created when the first election asks for it,
@@ -1237,10 +1244,13 @@ system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the sa
     which makes a master stand down before any join is checked. So a candidate in the mode asks only nodes that are in
     the mode too (`shouldSendStartJoinRequest`, by the same rule as joins), and logs a warning, once per node, for each
     one it leaves out. The other cluster keeps its master and its term.
-  - What remains of such a wrong setup: terms can still cross, which can cost either cluster an extra election, but no
-    data. It takes an election or a restart under way: a node without a master that finds the other cluster's master
-    takes over its term, and brings it to its own master when it joins that; a master that has not published a state yet
-    takes the term of a foreign node that asks to join; and candidates without the mode still ask nodes in it. Another
+  - What remains of such a wrong setup: terms can still cross, which can cost either cluster an extra election. It takes
+    an election or a restart under way: a node without a master that finds the other cluster's master takes over its
+    term, and brings it to its own master when it joins that; a master that has not published a state yet takes the term
+    of a foreign node that asks to join; and candidates without the mode still ask nodes in it. Such an election can
+    also put a node in the mode into the first state of a cluster without it, for a moment. A small cluster may then
+    keep it as a voter after it has gone, and so need more of its other nodes for a quorum; `POST
+    _cluster/voting_config_exclusions?node_names=<name>` there removes it. No data is lost in any of these. Another
     `cluster.name`, or seed hosts of which none, on either side, is the other cluster's, ends all of it. So the refusal
     of a data path with a cluster state asks for one of them besides an empty data path.
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
@@ -1256,10 +1266,11 @@ system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the sa
   require the same revision, so only one can commit. A claim not settled within `ioTimeout` fails, and at worst its term
   is granted to nobody.
 - **Creation.** The state index first, then the record, each only once the registry has proved it absent; a timeout or
-  any other failure creates nothing. Nodes racing to create end with the same two, and an index left without a record by
-  a crash is completed by the next call. A record without its index is damage (`ClusterStateMissing`), never a new
-  cluster. So is an index with files but no record (`ClusterStateDamaged`), as only a master writes them, at a term of
-  the record: with a new record terms would start again from 1.
+  any other failure starts no create. (One already under way at the deadline may still commit; the next call finds and
+  uses it.) Nodes racing to create end with the same two, and an index left without a record by a crash is completed by
+  the next call. A record without its index is damage (`ClusterStateMissing`), never a new cluster. So is an index with
+  files but no record (`ClusterStateDamaged`), as only a master writes them, at a term of the record: with a new record
+  terms would start again from 1.
 - **Elections (implemented, `AspenElectionStrategy`, named `aspen`).** A candidate claims a term and stands at the term
   granted; without a grant there is no election. Its own vote then elects it, whatever voting configuration the state
   carries, and its own acceptance commits a state, as each master makes itself the only voter. Voting exclusions do not
@@ -1293,15 +1304,16 @@ system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the sa
   with an uncommitted cluster UUID, which becomes the cluster's if it starts one. Data paths get the node metadata file
   only, for the node's ID.
 - **Loading.** A new master takes the index's `write.lock` with its term as the lock token, then reads: from then on no
-  earlier master can commit, so what it reads is the last state stored: lucene-aspen's reads under the lock are
-  settled, where ordinary ones can miss a commit that some stores have not applied yet. It checks the index with
-  `CheckIndex` (a read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the
-  state as a node's start does (unknown settings are archived). It keeps the state it accepted itself if that is as new
-  or newer, by term, then version. Otherwise it takes the stored one, at the higher of the two versions: a master may
-  only publish versions above the one it last accepted, which a state that was never stored can have raised. It replaces
-  the voters stored, the last master's, with its own. Loading has 30 s.
-  Any failure fails the election, and none passes for the absence of a state: only an index proven to have no commit is
-  a new cluster, and not for a node that is already in one.
+  earlier master can commit, so what it reads is the last state stored: lucene-aspen's reads under the lock are settled,
+  where ordinary ones can miss a commit that some stores have not applied yet. It checks the index with `CheckIndex` (a
+  read that fails there is reported as such, not as a corrupt index), and upgrades and prepares the state as a node's
+  start does (unknown settings are archived). It keeps the state it accepted itself if that is as new or newer, by term,
+  then version. Otherwise it takes the stored one, which then goes through Elasticsearch's gateway recovery as after a
+  full restart, with every shard allocated afresh, even if the data nodes kept running. It takes it at the higher of the
+  two versions: a master may only publish versions above the one it last accepted, which a state that was never stored
+  can have raised. It replaces the voters stored, the last master's, with its own. Loading has 30 s. Any failure fails
+  the election, and none passes for the absence of a state: only an index proven to have no commit is a new cluster, and
+  not for a node that is already in one.
 - **Writing.** A term's first write stores the whole state, later ones what changed, each a Lucene commit, so a reader
   sees the old state or the new one. The coordinator waits at most 20 s. A write that failed or was given up ends the
   term's writes: the master stands down, and the writer is closed in the background. It may still commit, and the
@@ -1309,7 +1321,9 @@ system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the sa
   No failure of Aspen ends the process, as Elasticsearch's own handling of a failed commit does.
 - **Rolling upgrades.** A state written by a newer version is refused, as Elasticsearch refuses a newer data path. So
   once an upgraded node has been master, the older ones can no longer be elected: during a rolling upgrade, an upgraded
-  master-eligible node must stay up. There is no way back to the older version.
+  master-eligible node must stay up. There is no way back to the older version. Checks added by a newer plugin hold only
+  once the master has it: an older master may still accept a settings update that takes the store type or the allocator
+  from an Aspen index, and an upgraded node then fails that index's shards.
 - **Threads.** The coordinator calls with its mutex held, so a call only starts work on the plugin's executor. Listeners
   complete on Elasticsearch's generic pool, in the caller's thread context: they may wait for that mutex, and must send
   requests in the system context. Only the write of a state blocks the caller, as the coordinator needs its outcome. A
@@ -1317,8 +1331,8 @@ system (`AspenClusterRecoverySuite`; see "What comes back"). **Planned:** the sa
 
 ### What comes back
 
-Start new nodes with the cluster's name, the Aspen client config and the mode's settings. They need no old disk, name
-or address, and no `cluster.initial_master_nodes`; they take over once the last heartbeat and leases have expired.
+New nodes with the cluster's name, the Aspen client config and the mode's settings bring the cluster back. They need no
+old disk, name or address, and no `cluster.initial_master_nodes`.
 
 - **Back:** the cluster UUID; every acknowledged document of an index with `index.translog.durability: request`
   (flushed or not, updates, deletes and failure stores included) with its version, sequence number and term; and all
@@ -1331,6 +1345,77 @@ or address, and no `cluster.initial_master_nodes`; they take over once the last 
   Persistent tasks are kept and assigned to new nodes.
 - **An index deleted just before,** with its deletion stored but not yet its entry, leaves its Aspen index behind: the
   first of the "Known gaps" in deleting Aspen indexes, which losing every node hits as losing the master does.
+
+### Recovering a lost cluster
+
+**Back up, apart from Aspen,** what a node needs before it reaches Aspen, or keeps only in files:
+
+- `elasticsearch.yml`: at least `cluster.name`, the Aspen settings and the security settings;
+- the keystore, with the passwords of the certificates and of anything else kept there;
+- the certificates and keys that `elasticsearch.yml` names;
+- the Aspen client config that `aspen.client.config` names;
+- the users, roles and role mappings kept in files (`users`, `users_roles`, `roles.yml`, `role_mapping.yml`), if used.
+
+Native users, roles and API keys, passwords included, are in the security indices, so in Aspen. So is the password of
+`elastic` once it has been set through the API; until then it is the keystore's `bootstrap.password`. Nodes that
+configure their own security at their first start each make their own certificates, so give new nodes the backed-up
+ones. And Aspen's own data must have survived: if its hosts shared machines with Elasticsearch, its redundancy has to
+outlive the machines lost.
+
+**Then:**
+
+1. Check that Aspen is up. Old nodes that still run need not be stopped: they are fenced once replaced.
+2. Install Elasticsearch and the plugin on the new machines, in the versions the cluster last ran or newer, with empty
+   data paths. An older version is refused.
+3. Put the backed-up files in place. Keep `cluster.name` exactly as it was. Point `discovery.seed_hosts` at the new
+   nodes. Node names and addresses may change. Leave `cluster.initial_master_nodes` out.
+4. Start the nodes. One that is master-eligible and holds data is enough to begin.
+5. Wait for a master: its log has `elected-as-master`, then `recovered [n] indices into cluster_state`. Logins fail
+   until the security index is back, some seconds later.
+6. Check that it is the old cluster: `GET /` shows its `cluster_uuid`. A log line `recovered [0] indices` means a new,
+   empty one, in which the old users do not exist: stop the nodes, and correct `cluster.name` or the Aspen client
+   config. The old state is untouched.
+7. Watch `GET _cluster/health`. An index filtered to nodes that are gone (by name, ID, address or attribute) stays
+   unassigned, as in any cluster, until the filter is changed: `GET _cluster/allocation/explain` names it. Set transient
+   settings again.
+
+A message that the state is damaged or missing (`ClusterStateDamaged`, `ClusterStateMissing`) means that Aspen lost
+data or that something deleted it. No new cluster is started over it, and nothing is changed.
+
+**How long it takes,** measured by `scripts/check-plugin-cluster-state.sh` on one machine: one Aspen host with three
+replicas on one NVMe drive, two new nodes installed beforehand and started at once, about 10 small indices, default
+heartbeats and leases. From the `kill -9` of the old nodes, in 7 runs:
+
+| Until | Time |
+|---|---|
+| a new master is elected | 20 to 31 s |
+| the user can log in | 33 to 50 s |
+| every index is green | 40 to 61 s |
+
+- **The master.** The wait is for the last heartbeat to be 30 s old. It was up to 15 s old at the kill, so this is 15 to
+  30 s and an election. Starting a node took about 18 s, which passed during that wait.
+- **The shards.** They need not wait for the old nodes' leases, as each primary has a higher term. A primary with
+  nothing to replay took about 1 s. One with operations to replay, 1 or 250 of them, took 9 to 27 s, as Elasticsearch
+  flushes them first and each small file of that commit takes several Aspen transactions (`Backlog.txt` item 15). More
+  or larger shards take longer: a node recovers four primaries at a time by default.
+- **Sometimes 30 s more.** A candidate can win a second term while it still loads the state for the first. When that
+  first load fails, Elasticsearch makes the node a candidate even though it is the master of the newer term by then. Its
+  heartbeat is fresh, so nobody stands until it expires. 4 of 12 new clusters formed by two nodes started together took
+  50 to 51 s for this, the others 21 to 25 s. None of the recoveries timed here met it, but nothing rules it out there.
+  It loses nothing. `Todo.txt` has the change it needs in the fork.
+
+### What the mode costs
+
+- **An Aspen outage can stop the whole cluster.** Every index is in Aspen, and a master that has a state to write
+  stands down when it cannot.
+- **Each cluster state update waits for Aspen:** about 117 ms at the median for one commit with 10 to 5,000 indices, on
+  one machine (the spec has the measurements), where a local disk took 64 to 81 ms.
+- **Replacing a lost master waits for its heartbeat to expire,** 30 s after the last one by default, in a crash or a
+  clean stop. Without the mode the other nodes notice a closed connection at once.
+- **The state has one logical copy,** protected by Aspen's redundancy, instead of one on each master-eligible node.
+  Snapshots remain the protection against logical damage.
+- **The restrictions of "Every index in Aspen",** below, and of rolling upgrades, above.
+- **A dead cluster's state stays in Aspen** until it is removed by hand. There is no tool for it.
 
 ### Every index in Aspen
 
@@ -1350,11 +1435,14 @@ the mode none of this is there.
   update that would turn it on is refused, as for any Aspen index, on open and closed indices.
 - **Another store is refused, not overruled,** so that whoever asked for it learns of it: `index.aspen.enabled: false`,
   or an `index.store.type` other than `aspen`. In a composable template too, when it is put. Elasticsearch asks no
-  provider about a component or legacy template, so there it is the first index made from it that is refused.
+  provider about a component or legacy template by itself. A component template is refused through the composable
+  templates that use it: when one of them is put, or when the component is updated. With a legacy one it is the first
+  index made from it that is refused.
 - **Templates that expand replicas are accepted,** as many of Elasticsearch's own do. When it validates a composable
   template, Elasticsearch lets the template's values win over even an overruling provider's, so with the mode's settings
   added such a template would be an Aspen index's with replicas that expand, and refused. The providers therefore add
-  nothing of the mode's for `MetadataIndexTemplateService.VALIDATE_INDEX_NAME`.
+  nothing of the mode's for `MetadataIndexTemplateService.VALIDATE_INDEX_NAME`. A template that sets
+  `index.aspen.enabled: true` itself and expands replicas is still refused, as without the mode.
 - **The net.** `beforeIndexAddedToCluster`, which Elasticsearch calls on the master with a new index's final settings,
   refuses one that is not an Aspen index. It covers resizes, for which no provider runs, and whatever else a provider
   misses.
@@ -1369,8 +1457,9 @@ the mode none of this is there.
 - **Dangling indices** are not imported: a `MappedActionFilter` refuses the request.
 - **Split and clone** are refused as for any Aspen index, and a shrink gives an Aspen index.
 - **An index that is there already.** Should the state loaded hold an index that is not in Aspen, from before these
-  checks or past them, the elected master warns of it, once per index (`AspenPlainIndexWarning`), and it goes on working
-  from the local disks. It warns too of one that has `index.aspen.enabled` but has lost its store type or allocator.
+  checks or past them, the elected master warns of it (`AspenPlainIndexWarning`), once per index for as long as its
+  process runs, and it goes on working from the local disks. It warns too of one that has `index.aspen.enabled` but has
+  lost its store type or allocator.
 - `cluster.system_indices.auto_expand_replicas` wins over every provider. A node with it does not start (see "Guards");
   set in a running cluster, it makes the creation of system indices fail, naming `index.auto_expand_replicas`.
 
@@ -1464,6 +1553,18 @@ the mode none of this is there.
   deleted (through the trash folder). The hot node runs with this plugin's logger at debug, for the mirror's
   messages. It fails on any entitlement failure and records the native libraries loaded. Everything is in a scratch
   directory and every process is stopped on exit.
+- **Losing a cluster on a real Aspen system.** `scripts/check-plugin-cluster-state.sh ../elasticsearch ../aspen` runs
+  the full default distribution with security on and the cluster state in Aspen. Two nodes form a cluster; a role, a
+  user, an API key, templates, a setting, a script, ILM and SLM policies, a snapshot repository, documents (some
+  unflushed), a data stream from Elasticsearch's own `logs` template and an enrich policy are made. The policy is used,
+  before and after the loss, on the node that does not hold its index's primary: in an ingest pipeline, in ES|QL and by
+  a search. While six clients index and one updates a counter, both nodes' process groups are killed with `kill -9` and
+  their homes deleted. Two new nodes, with other names, ports and homes, get only the backed-up files ("Recovering a
+  lost cluster"), with no user's password among them. The user and the API key then log in, the cluster UUID, every
+  index and the metadata above are the same, every acknowledged document is found by ID, and the cluster takes new
+  documents, an index, a user, a policy run and an SLM snapshot. All along every index, the security index included, is
+  in Aspen, and no node has an `index/` or `translog/` folder. It fails on an entitlement failure or an index outside
+  Aspen, and prints the times and this plugin's warnings. HTTP is without TLS, on the loopback address.
 
 ## Testing (implemented)
 
@@ -1593,6 +1694,9 @@ new nodes: its states and documents are refused once it is replaced, what it ack
 follower. One test has it store a state between the new master's claim of its term and its lock on the state index,
 which fails if the state is read before the lock is taken.
 
+On a real Aspen system `scripts/check-plugin-cluster-state.sh` does the same with `kill -9` (see "Packaging", "Losing
+a cluster on a real Aspen system").
+
 Shrink: `AspenShrinkSuite` shrinks indices whose documents are in no commit: updates and deletes kept, the target
 intact once its source is deleted and the node restarted; on a node holding only the source's replicas, hot or not;
 a flush of the primary that fails and a copy that fails midway, both retried; a separated index gathered on a search
@@ -1673,4 +1777,5 @@ listener have unit tests in `AspenStoreSettingsSuite`, `AspenNodeSettingsSuite`,
 
 ## Open work
 
-All five stages are built, and no further item is scheduled (`Todo.txt`). `Backlog.txt` holds ideas for later.
+All five stages and the cluster state in Aspen are built, and no further item is scheduled. `Todo.txt` lists known gaps
+and `Backlog.txt` holds ideas for later.

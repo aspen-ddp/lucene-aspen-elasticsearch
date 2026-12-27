@@ -161,3 +161,13 @@ an item moves there when it is decided.
    Advantages: a slow shard holds at most one refresh thread for wakes, however many replicas and retries it has.
    Drawbacks: the wake becomes asynchronous on the primary's node, and a queued wake waits for the running one, so a
    slow publish delays the next wake's answer by as much again.
+
+15. Group a shard's small files, for faster recoveries
+   Today: a shard's directory writes each Lucene file by itself, in several Aspen transactions one after another. A
+   primary that replays operations flushes them before it starts, so it took 9 to 27 s with 1 to 250 operations on the
+   machine of docs/Design.md, "Recovering a lost cluster", where one with nothing to replay took about 1 s. Thread
+   dumps show it waiting for those transactions, not for a lease. A failover waits as long.
+   Possible behaviour: lucene-aspen's DirectoryOptions.smallFiles, which the cluster state index uses, for shards too.
+   Advantages: far fewer transactions for each small flush, refresh and recovery.
+   Drawbacks: the feature refuses mirror mode, so hot nodes need more of lucene-aspen; what is not yet durable stays in
+   memory, on many shards at once; unmeasured for shards.

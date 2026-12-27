@@ -823,7 +823,7 @@ None of its own: `PersistedClusterStateServiceTests` and `GatewayMetaStatePersis
 
 ## 20. Node metadata from a commit's user data
 
-**Commit:** `Read node metadata from commit user data`.
+**Commits:** `Read node metadata from commit user data`, `Name the unreadable version in commit user data`.
 
 ### The problem
 
@@ -837,8 +837,8 @@ commits are in another `Directory` could not make this check.
 
 `public static NodeMetadata nodeMetadata(Map<String, String> userData)` reads it from the user data of any commit, and
 the path version uses it for the first path that has a commit. User data without the node ID or the node version, or
-with a version that is not readable, is a `CorruptStateException`. A missing oldest index version is still
-`IndexVersions.ZERO`, since older versions did not record it.
+with a version that is not readable, is a `CorruptStateException` naming the key, and the value if it has one. A missing
+oldest index version is still `IndexVersions.ZERO`, since older versions did not record it.
 
 ### Why it is built this way
 
@@ -861,7 +861,8 @@ tests, there and in `OverrideNodeVersionCommandTests` and `NodeEnvironmentTests`
 
 ## 21. The metadata upgrade for a plugin's persisted state
 
-**Commit:** `Let plugins upgrade the metadata they load`.
+**Commits:** `Let plugins upgrade the metadata they load`; `Name the unreadable version in commit user data` corrects
+the javadoc.
 
 ### The problem
 

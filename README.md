@@ -27,7 +27,9 @@ A hot node keeps a local mirror of each Aspen shard it hosts, under the shard's 
 preference, not a guarantee), and counts it in Elasticsearch's disk accounting; a warm node reads from Aspen through the
 block cache. An index moves between tiers by `_tier_preference` (ILM's `migrate`) as an ordinary copy-free relocation. A
 hot node needs local disk for its shards' full size, below the high watermark. An Aspen index can be shrunk (so ILM's
-`shrink` works), copying its data; split and clone are refused. Ideas for what may come next are in
+`shrink` works), copying its data; split and clone are refused. A cluster can also keep its state in Aspen, so that it
+comes back after losing every Elasticsearch node and disk: see
+[Keeping the whole cluster in Aspen](#keeping-the-whole-cluster-in-aspen). Ideas for what may come next are in
 [Backlog.txt](Backlog.txt). Everything below the next heading describes what those stages build, the same as
 lucene-aspen-opensearch offers on OpenSearch today.
 
@@ -80,8 +82,46 @@ and recovering, relocating or adding a copy of a shard is a matter of opening it
 - **Failover in seconds, and moves without copying.** A lost primary is allocated on any node at once; relocations
   hand the writer role over without copying data.
 
+- **A cluster that outlives its nodes**, if you choose: with its state in Aspen too, new, empty nodes bring back the
+  whole cluster.
+
 The costs are reads that may go over the network, an Aspen transaction per durable write, another system to run, and a
 fork of Elasticsearch. [The design document](docs/Design.md), "Key trade-offs", has the details.
+
+## Keeping the whole cluster in Aspen
+
+By default an Aspen index survives the loss of every node, but the cluster around it does not: its metadata is on the
+master-eligible nodes' disks. With `aspen.cluster_state.enabled: true` the cluster state is in Aspen as well, and so is
+every index, system indices included. After losing every node, start new ones with the same configuration, and they
+recover the cluster by themselves: its documents, templates, settings, users and API keys.
+
+Turn it on when you create the cluster, in `elasticsearch.yml` on every node, whatever its roles. An existing cluster
+cannot be moved into or out of it.
+
+```yaml
+cluster.name: my-cluster                          # finds the state in Aspen: unique there, and never changed
+aspen.client.config: aspen-client.yaml            # in the config directory
+aspen.index.metadata_allocator: "pool:<pool id>"
+aspen.index.content_allocator: "pool:<pool id>"
+aspen.cluster_state.enabled: true
+```
+
+`cluster.initial_master_nodes` is not needed, and any one master-eligible node can run the cluster. Back up what is not
+in Aspen: `elasticsearch.yml`, the keystore, the certificates, the Aspen client config, and file-realm users and roles.
+
+What it costs:
+
+- **While Aspen is unreachable the cluster can lose its master**, and changes to it fail. Its indices are all in Aspen
+  anyway.
+- **Each change of the cluster state waits for Aspen**: about 0.12 s at the median, measured on one machine.
+- **A lost master is replaced more slowly**, once its last heartbeat is 30 s old by default.
+- **No index can be on local disks.** Restores of snapshots of other indices, searchable snapshots and followers in
+  cross-cluster replication are refused, and `auto_expand_replicas` is always false.
+- **The state has one logical copy**, protected by Aspen's redundancy. That must outlive the machines you may lose, if
+  they also host Aspen. Snapshots remain the protection against mistakes.
+- **During a rolling upgrade, an upgraded master-eligible node must stay up**, as older ones cannot take over from it.
+
+[The design document](docs/Design.md), "Cluster state in Aspen", has the recovery steps and the details.
 
 ## How this compares with Elasticsearch's stateless mode
 
@@ -120,7 +160,7 @@ have been run, so nothing here claims that one is faster.
 | Showing a refresh to replicas | The primary announces a commit; replicas read what is not uploaded yet from the indexing node | The primary publishes the refresh to Aspen; replicas read it there |
 | Refresh interval | At least 5 s for ordinary indices | 5 s by default; 1 s is allowed |
 | Local copies | A shared block cache | A block cache on warm nodes; a full local mirror of each searchable shard on hot nodes |
-| Cluster state | In the object store too | On the master-eligible nodes, as in stock Elasticsearch |
+| Cluster state | In the object store too | On the master-eligible nodes, as in stock Elasticsearch, or in Aspen (`aspen.cluster_state.enabled`) |
 | Licence | Elastic License 2.0 code that needs an Enterprise licence | LGPL-2.1 plugin; the fork's changes are under Elasticsearch's own licences |
 
 ### What Aspen's operational model adds
@@ -190,8 +230,10 @@ relocates no shards. Stateless mode also separates the two, but storage placemen
   cross the network, as a pool's data is spread over its machines.
 - **Many small writes to many shards cost more transactions.** Stateless mode batches the translog per node; here
   each shard writes its own.
-- **Cluster state is not in shared storage.** Shard data survives the loss of every Elasticsearch node, but the
-  cluster's metadata still depends on a quorum of master-eligible nodes, their disks, and snapshots.
+- **Cluster state is not in shared storage by default.** Shard data survives the loss of every Elasticsearch node, but
+  without `aspen.cluster_state.enabled` the cluster's metadata still depends on a quorum of master-eligible nodes, their
+  disks, and snapshots. With it this drawback is gone, for the costs listed above, but it has to be chosen when the
+  cluster is created.
 - **A lost primary interrupts searches on its shard**, even with replicas, until a new one starts, normally in seconds.
 - **Fewer features around it.** Stateless mode can split an index's shards in place and gathers metrics for autoscaling;
   here splitting is refused, and there is no autoscaling support.
@@ -213,7 +255,9 @@ against locally published jars:
 3. Here: `sbt test` runs the tests (they also need the fork's local distribution, for Elasticsearch's native
    libraries); `sbt pluginZip` builds `target/lucene-aspen-elasticsearch-<version>.zip`
 
-`scripts/check-plugin-loads.sh ../elasticsearch` checks that the zip installs and loads in the fork's distribution.
+`scripts/check-plugin-loads.sh ../elasticsearch` checks that the zip installs and loads in the fork's distribution. Two
+scripts run it on a real Aspen system: `scripts/check-plugin-aspen.sh ../elasticsearch ../aspen`, and
+`scripts/check-plugin-cluster-state.sh ../elasticsearch ../aspen`, which loses a whole cluster and brings it back.
 See `CLAUDE.md` and `docs/Design.md` for details.
 
 ## License

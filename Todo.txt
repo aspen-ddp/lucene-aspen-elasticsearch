@@ -1,12 +1,46 @@
 lucene-aspen-elasticsearch: what is left, in order
 
 Stages 0 to 5 are built, as are search-idle primaries without search copies, the 5 s refresh default, pushed refreshes
-to search replicas, indexing and search separated per index, shrink, and group-wide search idling (docs/Design.md, its
-"Status"; their specs and plans are in docs/superpowers/).
+to search replicas, indexing and search separated per index, shrink, group-wide search idling, and the cluster state in
+Aspen (docs/Design.md, its "Status"; their specs and plans are in docs/superpowers/).
 
-No item is scheduled. Ideas, with their reasoning, are in Backlog.txt; one moves here when it is decided. Each item gets
-its own spec and plan in docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested.
+Below are known gaps, none scheduled. Ideas, with their reasoning, are in Backlog.txt. An item that is taken on gets its
+own spec and plan in docs/superpowers/, updates docs/Design.md and docs/ElasticsearchForkDesign.md, and ends tested.
 
 lucene-aspen stays agnostic of its users: changes it needs for an item are made there when the item needs them, and
 published locally (sbt publishLocal). Each item lists them under "Needs from lucene-aspen", and fork changes under
 "Needs from the fork".
+
+1. A stale primary allocated while the old one is alive can lose an acknowledged update
+   Reroute's allocate_stale_primary on an Aspen index whose old primary still runs: if that primary flushes between the
+   new one's read of the last commit and the commit of its new history, the new history assigns some sequence numbers
+   again, silently, and a later recovery can drop an acknowledged update as older than the document it replaced. With
+   or without the cluster state in Aspen. The command already requires accept_data_loss. See docs/Design.md,
+   "Allocation".
+
+2. An index deleted just before every node is lost leaves its data in Aspen
+   The deletion is stored, and the nodes die before its aspen_deletions entry is: nothing deletes the index's Aspen
+   indexes afterwards. A master lost at that moment does the same. It costs space, not data. The remedy is an orphan
+   sweep by the master (Backlog.txt item 8; docs/Design.md, "Known gaps").
+
+3. Elasticsearch answers a cluster state task twice when the commit check fails on a one-node cluster
+   Publication calls the task's acknowledgement listener at the quorum, before ElectionStrategy.beforeCommit has
+   completed. If that check then fails, an acknowledged task's listener is completed twice: an AssertionError with
+   assertions on. Without them, by reading, never a false acknowledgement.
+   Needs from the fork: the order corrected in Publication; propose it upstream.
+
+4. After winning an election, a failed load of the state can end the node's newer term
+   A candidate can win a term, and before it has loaded the state, win the next one too. The first load then fails, as
+   it must, and Coordinator.getLatestStoredStateAfterWinningAnElection makes the node a candidate whatever term it is in
+   by then, so a master of the newer term stands down. Its heartbeat is fresh, so nobody stands for another 30 s. Seen
+   when two nodes form a cluster on a real Aspen system (docs/Design.md, "Recovering a lost cluster"). It delays; it
+   loses nothing.
+   Needs from the fork: that failure handled only if the node is still in the term it was for, as the failure of a
+   heartbeat is in the same class; propose it upstream.
+
+5. What the real-system run of a lost cluster does not cover (scripts/check-plugin-cluster-state.sh)
+   - Aspen on several hosts, or losing Aspen hosts together with the Elasticsearch nodes: one host, three stores.
+   - Nodes on several machines, with real network delay, and clocks that differ.
+   - A larger cluster: about 10 small indices, a few hundred documents and seven clients.
+   - A rolling upgrade; TLS on HTTP; Kibana, Fleet, machine learning jobs and transforms.
+   - A master lost while other nodes stay, and an old node that comes back: tested in process only.
