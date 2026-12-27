@@ -132,7 +132,7 @@ explains each in full.
 - **An election strategy named by a plugin (implemented).** `ClusterCoordinationPlugin.getElectionStrategyName()` wins
   over `cluster.election.strategy`, which the voting-only node plugin already sets and two plugins may not both set.
   This and the next two are for cluster state in Aspen, which is planned
-  (`docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`); nothing in the plugin uses them yet.
+  (see "Cluster state in Aspen"); nothing in the plugin uses them yet.
 - **How a failed cluster state commit surfaces (implemented).** `PersistedClusterStateService.onCommitFailure` lets a
   service throw an ordinary exception where the default `IOError` stops the node.
 - **Cluster state writes open to plugins (implemented).** `Writer.writeIncrementalStateAndCommit` and
@@ -1151,6 +1151,29 @@ indexing, and each side scales and fails on its own. Spec:
   `index.write.wait_for_active_shards: 0`.
 
 The limits are listed under "Key trade-offs".
+
+## Cluster state in Aspen (planned; the term record is implemented)
+
+An opt-in mode that will keep the cluster state in Aspen too, so a cluster that lost every Elasticsearch node comes back
+by itself. Spec: `docs/superpowers/specs/2026-12-26-cluster-state-in-aspen-design.md`. The election strategy, the
+heartbeats, the persisted state and the settings are **planned**: nothing in the plugin uses the term record yet.
+
+- **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
+  It holds the highest term granted, the node it was granted to and the last heartbeat, in this plugin's own format
+  (a format byte, then the fields). It is registered as `elasticsearch-cluster/<cluster name>` in the registry namespace
+  `lucene-aspen-elasticsearch`; the state index has the same name in lucene-aspen's.
+- **A term is granted once, to one claim.** Nodes will forget their votes, so safety rests on this. Every write requires
+  the object revision it read: of the writes based on one revision at most one commits, so terms only rise, and a
+  claim and a heartbeat cannot overwrite each other. A heartbeat at another term is refused (`TermSuperseded`).
+- **A claim of unknown outcome** is settled by reading the record again. The owner recorded proves nothing, as the same
+  node may have claimed twice; the revision of the term's key does, being the id of the transaction that wrote it. If it
+  is not this claim's, the claim is tried again, which is safe even if the first attempt is still under way: both
+  require the same revision, so only one can commit. A claim not settled within `ioTimeout` fails, and at worst its term
+  is granted to nobody.
+- **Creation.** The state index first, then the record, each only once the registry has proved it absent; a timeout or
+  any other failure creates nothing. Nodes racing to create end with the same two, and an index left without a record by
+  a crash is completed by the next call. A record without its index is damage (`ClusterStateMissing`), never a new
+  cluster. A record removed by hand while its index holds a state is not detected: terms would start again from 1.
 
 ## Constraints
 
