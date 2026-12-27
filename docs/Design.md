@@ -1197,10 +1197,21 @@ is on local disks, and is lost with them.
     Elasticsearch code, so it needs no entitlement), and does not start without the mode.
   - Joins: the mode is published as the node attribute `aspen_cluster_state`, which may not be set by hand, and a join
     is refused unless the node and the master agree. Both check it, so one of them having the plugin is enough.
-    Elasticsearch validates no join made before there is a master. A node without the mode that a candidate found by
-    then is therefore in the first state the new master publishes. It refuses that state itself, which is why the
-    validator is there without the mode too, and the master drops it after `cluster.follower_lag.timeout` (90 s). A node
-    without this plugin would not refuse.
+    Elasticsearch validates no join until the new master has a state to publish, so a node without the mode whose join
+    arrives just then is in the first states published. It refuses them itself, which is why the validator is there
+    without the mode too, and the master drops it after `cluster.follower_lag.timeout` (90 s). A node without this
+    plugin would not refuse.
+  - Elections: a node in the mode that is given the `cluster.name` and seed hosts of a cluster without it is refused
+    there, and elects itself, as its own vote is enough. Elasticsearch's candidates ask every node they found to join,
+    which makes a master stand down before any join is checked. So a candidate in the mode asks only nodes that are in
+    the mode too (`shouldSendStartJoinRequest`, by the same rule as joins), and logs a warning, once per node, for each
+    one it leaves out. The other cluster keeps its master and its term.
+  - What remains of such a wrong setup: terms can still cross, which can cost either cluster an extra election, but no
+    data. It takes an election or a restart under way: a node without a master that finds the other cluster's master
+    takes over its term, and brings it to its own master when it joins that; a master that has not published a state yet
+    takes the term of a foreign node that asks to join; and candidates without the mode still ask nodes in it. Another
+    `cluster.name`, or seed hosts of which none, on either side, is the other cluster's, ends all of it. So the refusal
+    of a data path with a cluster state asks for one of them besides an empty data path.
 - **The term record (implemented, `AspenTermRecord`).** One Aspen key-value object per cluster that elects the master.
   It holds the highest term granted, the node it was granted to and the last heartbeat, in this plugin's own format
   (a format byte, then the fields). It is registered as `elasticsearch-cluster/<cluster name>` in the registry namespace

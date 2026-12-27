@@ -2,22 +2,25 @@ package io.github.aspen_ddp.lucene.elasticsearch
 
 import io.github.aspen_ddp.lucene.elasticsearch.AspenClusterOps.eventually
 import org.apache.logging.log4j.{Level, LogManager}
+import org.elasticsearch.action.ActionListener
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService
 import org.elasticsearch.cluster.coordination.{ClusterFormationFailureHelper, Coordinator, JoinHelper,
-  JoinRequest}
+  JoinRequest, StartJoinRequest}
 import org.elasticsearch.cluster.node.{DiscoveryNode, DiscoveryNodes, VersionInformation}
 import org.elasticsearch.cluster.{ClusterName, ClusterState}
 import org.elasticsearch.common.logging.Loggers
 import org.elasticsearch.common.settings.Settings
 import org.elasticsearch.common.transport.TransportAddress
+import org.elasticsearch.common.util.concurrent.EsExecutors
 import org.elasticsearch.core.TimeValue
 import org.elasticsearch.test.transport.MockTransportService
 import org.elasticsearch.threadpool.ThreadPool
-import org.elasticsearch.transport.TransportService
+import org.elasticsearch.transport.{TransportResponseHandler, TransportService}
 
 import java.net.InetAddress
 import java.nio.file.{Files, Path}
-import scala.concurrent.Future
+import java.util.concurrent.ConcurrentLinkedQueue
+import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -27,8 +30,9 @@ import scala.jdk.CollectionConverters.*
   */
 class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
   // What nodes that cannot join, or cannot reach Aspen, log
-  List(classOf[ClusterFormationFailureHelper], classOf[StoreHeartbeatService], classOf[AspenNodeConnection]).foreach:
-    c => Loggers.setLevel(LogManager.getLogger(c), Level.OFF)
+  List(classOf[ClusterFormationFailureHelper], classOf[StoreHeartbeatService], classOf[AspenNodeConnection],
+    classOf[AspenElectionStrategy]).foreach: c =>
+      Loggers.setLevel(LogManager.getLogger(c), Level.OFF)
 
   private val Enabled = "aspen.cluster_state.enabled"
 
@@ -77,11 +81,16 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
         .map(f => dir.relativize(f).toString -> Files.readAllBytes(f).toSeq).toMap
     finally walk.close()
 
-  /** The node's vote for itself reaches it half a second late: long after the others' */
-  private def holdOwnVote(transport: TransportService): Unit =
+  /** The node's vote for itself reaches it half a second late: long after that of `other`, which this asks to join in
+    * the same election
+    */
+  private def voteAfter(other: DiscoveryNode, transport: TransportService): Unit =
     transport.asInstanceOf[MockTransportService].addRequestHandlingBehavior[JoinRequest](JoinHelper.JOIN_ACTION_NAME,
       (handler, request, channel, task) =>
         if request.getSourceNode == transport.getLocalNode then
+          transport.sendRequest(other, JoinHelper.START_JOIN_ACTION_NAME,
+            new StartJoinRequest(transport.getLocalNode, request.getTerm),
+            TransportResponseHandler.empty(EsExecutors.DIRECT_EXECUTOR_SERVICE, ActionListener.noop[Void]()))
           val pool = transport.getThreadPool
           pool.schedule(() => handler.messageReceived(request, channel, task), TimeValue.timeValueMillis(500),
             pool.executor(ThreadPool.Names.CLUSTER_COORDINATION)): Unit
@@ -110,7 +119,7 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
       cluster.nodeId(0) shouldBe id
 
   atest("a node with a cluster state of its own on disk does not start with the mode on"):
-    switched(first = false)("empty data path")
+    switched(first = false)("empty data path", "cluster.name", "discovery.seed_hosts")
 
   atest("a node that ran in the mode does not start with it off"):
     switched(first = true)("to true", "empty data path")
@@ -135,6 +144,13 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
       List(Enabled, "the-node", "the-master", s"to ${!same}").foreach(e.getMessage should include(_))
     succeed
 
+  test("a candidate in the mode asks only nodes in the mode to join"):
+    val strategy = AspenElectionStrategy(() => Future.never, null)(using executionContext)
+    def asked(inMode: Boolean): Boolean =
+      strategy.shouldSendStartJoinRequest(discoveryNode("candidate", true), discoveryNode("other", inMode))
+    asked(true) shouldBe true
+    asked(false) shouldBe false
+
   /** Node 1, of the other kind than node 0's running cluster, keeps asking to join and is refused */
   private def joinRefused(cluster: Boolean): Future[org.scalatest.Assertion] =
     withAspenCluster(2, settings = if cluster then on else Settings.EMPTY, firstNodes = Some(1), nodeSettings = i =>
@@ -158,9 +174,50 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
   atest("a node in the mode cannot join a cluster without it"):
     joinRefused(cluster = false)
 
+  atest("a master-eligible node in the mode, started against a cluster without it, elects itself and leaves it alone"):
+    withAspenCluster(2, firstNodes = Some(1), nodeSettings = i =>
+        if i == 0 then
+          Settings.EMPTY
+        else
+          Settings.builder().put(mode(true)).put("aspen.cluster_state.heartbeat_frequency", "1s")
+            .put("discovery.initial_state_timeout", "0s").build()): c =>
+      LogCapture(classOf[AspenElectionStrategy]): logged =>
+        val stock = c.nodeId(0)
+        val term = c.state(0).term
+        val disturbed = ConcurrentLinkedQueue[String]()
+        c.clusterService(0).addListener: event =>
+          if event.state.nodes.getMasterNodeId != stock || event.state.term != term then
+            disturbed.add(s"master ${event.state.nodes.getMasterNodeId}, term ${event.state.term}")
+        def electedAbove(least: Long): Unit =
+          def elected: Boolean = c.state(1).nodes.getMasterNodeId == c.nodeId(1) && c.state(1).term > least
+          eventually(30.seconds)(elected || !disturbed.isEmpty)
+          disturbed.asScala shouldBe empty
+          elected shouldBe true
+        c.startNode(1, await = false)
+        electedAbove(0)
+        // The intruder loses its term, waits until there is no heartbeat, and is elected again
+        val node = AspenNode(client, TestAspenSystems.get(c.systemId.get).config, clusterOptions())(
+          using executionContext)
+        val claimed = Await.result(AspenTermRecord.openOrCreate(node, c.clusterName)
+          .flatMap(_.claim(term + 10, "nobody"))(using executionContext), 30.seconds)
+        electedAbove(claimed)
+        // A deposed master is elected again in a higher term, if not at once
+        eventually(3.seconds)(!disturbed.isEmpty)
+        disturbed.asScala shouldBe empty
+        val timeout = TestCluster.timeValue(TestCluster.Timeout)
+        val note = Settings.builder().put("cluster.metadata.note", "on")
+        c.client(0).admin().cluster().prepareUpdateSettings(timeout, timeout)
+          .setPersistentSettings(note).get().isAcknowledged shouldBe true
+        (c.state(0).nodes.getMasterNodeId, c.state(0).term, c.state(0).nodes.size) shouldBe (stock, term, 1)
+        val told = logged().filter(_.contains(stock))
+        told should have size 1
+        told.head should include(Enabled)
+      c.fatalErrors shouldBe empty
+
   atest("a node without the mode, found by candidates in it before there is a master, never follows the one elected"):
-    // Its answer to the candidate's election is a join that is not validated. It is in the new master's first state if
-    // it is there before the candidate's own vote, which is held back
+    // A join is not validated before the new master has a state to publish, and one that arrives just then is in it. To
+    // make that certain, the test asks the node to join in the election, which the candidate does not, and holds back
+    // the candidate's own vote
     withAspenCluster(3, settings = on, reachable = false, await = false,
       plugins = Seq(classOf[MockTransportService.TestPlugin]), nodeSettings = i =>
         val s = Settings.builder().put("discovery.initial_state_timeout", "0s")
@@ -176,7 +233,8 @@ class AspenClusterStateGuardsSuite extends AspenElasticsearchSuite:
         cluster.clusterService(i).addListener: event =>
           if event.state.nodes.getMasterNodeId != null && event.state.nodes.nodeExists(cluster.nodeId(0)) then
             inState = true
-        holdOwnVote(cluster.node(i).injector().getInstance(classOf[TransportService]))
+        voteAfter(cluster.clusterService(0).localNode(),
+          cluster.node(i).injector().getInstance(classOf[TransportService]))
       TestAspenSystems.setReachable(cluster.systemId.get, true)
       @volatile var followed = false
       cluster.clusterService(0).addListener: event =>

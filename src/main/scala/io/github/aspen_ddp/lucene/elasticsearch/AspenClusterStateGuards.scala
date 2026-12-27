@@ -64,8 +64,9 @@ private[elasticsearch] object AspenClusterStateGuards:
       if PersistedClusterStateService.nodeMetadata(dataPaths*) != null then
         throw new IllegalStateException(s"${ClusterStateEnabled.getKey} is true, but this node's data path ($paths) " +
           "holds a cluster state of its own: the node ran without the setting, and a cluster cannot be moved to it. " +
-          s"Set ${ClusterStateEnabled.getKey} to false to go on with that cluster, or start the node with an empty " +
-          "data path to join, or create, one that keeps its state in Aspen")
+          s"Set ${ClusterStateEnabled.getKey} to false to go on with that cluster, or, to join or create one " +
+          "that keeps its state in Aspen, start the node with an empty data path and also either another " +
+          "cluster.name, or discovery.seed_hosts that name no node of the old cluster")
     else
       cluster(dataPaths).foreach: name =>
         throw new IllegalStateException(s"${ClusterStateEnabled.getKey} is not true, but this node, by its data path " +
@@ -80,14 +81,19 @@ private[elasticsearch] object AspenClusterStateGuards:
   private def cluster(dataPaths: Array[Path]): Option[String] =
     Option(Marker.loadLatestState(log, NamedXContentRegistry.EMPTY, dataPaths*))
 
+  private def inMode(node: DiscoveryNode): Boolean =
+    java.lang.Boolean.parseBoolean(node.getAttributes.get(Attribute))
+
+  /** Whether two nodes can be in one cluster: both are in the mode, or neither is */
+  def sameKind(a: DiscoveryNode, b: DiscoveryNode): Boolean = inMode(a) == inMode(b)
+
   /** Fails unless `node` and the master of `state` are both in the mode, or neither is. Elasticsearch asks this on the
     * master, of a node that joins it, and on the node, of the master's first state. Only the master counts: it decides
     * where the state is kept, and `state` may name another node that is still to be refused. A node without this plugin
     * counts as one without the mode
     */
   def checkJoin(node: DiscoveryNode, state: ClusterState): Unit =
-    def inMode(n: DiscoveryNode): Boolean = java.lang.Boolean.parseBoolean(n.getAttributes.get(Attribute))
-    Option(state.nodes.getMasterNode).filter(inMode(_) != inMode(node)).foreach: master =>
+    Option(state.nodes.getMasterNode).filterNot(sameKind(_, node)).foreach: master =>
       throw new IllegalStateException(s"node ${node.descriptionWithoutAttributes} cannot join the cluster of master " +
         s"${master.descriptionWithoutAttributes}: ${ClusterStateEnabled.getKey} is ${inMode(node)} on the node and " +
         s"${inMode(master)} on the master, and must be the same on every node of a cluster. Set it to " +

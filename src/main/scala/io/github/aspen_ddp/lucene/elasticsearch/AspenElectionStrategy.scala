@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene.elasticsearch
 
+import org.apache.logging.log4j.LogManager
 import org.elasticsearch.action.ActionListener
 import org.elasticsearch.cluster.ClusterState
 import org.elasticsearch.cluster.coordination.CoordinationMetadata.VotingConfiguration
@@ -8,6 +9,7 @@ import org.elasticsearch.cluster.coordination.{CoordinationStateRejectedExceptio
 import org.elasticsearch.cluster.node.DiscoveryNode
 import org.elasticsearch.threadpool.ThreadPool
 
+import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -23,6 +25,9 @@ final class AspenElectionStrategy(record: () => Future[AspenTermRecord], threadP
 
   private val calls = AspenTermCalls(record, threadPool)
 
+  /** The ids of the nodes left out of elections so far, each of which is logged once */
+  private val leftOut = ConcurrentHashMap.newKeySet[String]()
+
   /** Claims a term for the candidate and starts the election at the term granted, which is `proposedTerm` or higher. No
     * grant, no election: a failed claim only fails the listener, and Elasticsearch tries again
     */
@@ -30,6 +35,19 @@ final class AspenElectionStrategy(record: () => Future[AspenTermRecord], threadP
                              listener: ActionListener[StartJoinRequest]): Unit =
     calls(ClaimLimit, listener): (r, limit) =>
       r.claim(proposedTerm, candidate.getId, limit).map(granted => new StartJoinRequest(candidate, granted))
+
+  /** Not a node of the other kind of cluster, which could not join. Asked, it would take the election's term, and stand
+    * down if it is the master of its own cluster. The candidate needs no vote but its own
+    */
+  override def shouldSendStartJoinRequest(candidate: DiscoveryNode, discovered: DiscoveryNode): Boolean =
+    val ask = AspenClusterStateGuards.sameKind(candidate, discovered)
+    if !ask && leftOut.add(discovered.getId) then
+      val setting = AspenNodeSettings.ClusterStateEnabled.getKey
+      log.warn(s"found node ${discovered.descriptionWithoutAttributes}, which does not have $setting set to true as " +
+        "this node has, so they cannot be in one cluster, and it is left out of elections. If it belongs in this " +
+        s"cluster, set $setting to true on it; if not, give this node another cluster.name, or discovery.seed_hosts " +
+        "that do not name it")
+    ask
 
   /** Fails unless the record can be read and still holds `term`. This only stops a deposed master early: a claim may
     * follow the read at once. What keeps its writes out is the state index's `write.lock`
@@ -71,6 +89,8 @@ final class AspenElectionStrategy(record: () => Future[AspenTermRecord], threadP
       joinVotes: VoteCollection): Boolean = true
 
 object AspenElectionStrategy:
+  private val log = LogManager.getLogger(classOf[AspenElectionStrategy])
+
   /** The name it is registered under */
   val Name = "aspen"
 
